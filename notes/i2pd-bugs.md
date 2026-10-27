@@ -434,6 +434,53 @@ curl -x http://127.0.0.1:4445 --max-time 30 http://<b32-адрес из выво
 Что должно быть в логе: `ECIESx25519 session with static key ... already
 exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
 
+## 14. Exploratory-lookup без туннелей уходит как обычный RouterInfo-lookup (логика)
+
+- Файл: `libi2pd/NetDbRequests.cpp`,
+  `RequestedDestination::CreateRequestMessage(const IdentHash& floodfill)`
+  (строки 56-64); вызывается из `NetDbRequests::Explore` (строка 513),
+  когда exploratory-туннелей ещё нет.
+- Что не так: перегрузка для «прямой» отправки жёстко передаёт
+  `exploratory = false` в
+  `CreateRouterInfoDatabaseLookupMsg(m_Destination,
+  context.GetRouterInfo().GetIdentHash(), 0, false, &m_ExcludedPeers)`.
+  Парная перегрузка `CreateRequestMessage(router, replyTunnel)`
+  (строка 38) передаёт `m_IsExploratory` — то есть в прямой ветке флаг
+  просто потерян. В итоге lookup уходит с
+  `DATABASE_LOOKUP_TYPE_ROUTERINFO_LOOKUP` (0x08) вместо
+  `DATABASE_LOOKUP_TYPE_EXPLORATORY_LOOKUP` (0x0C).
+- Триггер: у роутера нет ни одного exploratory-туннеля
+  (`GetExploratoryPool() == nullptr` или не готов ни inbound, ни
+  outbound), поэтому `Explore` идёт по ветке
+  `transports.SendMessage(floodfill, dest->CreateRequestMessage(floodfill))`.
+  Это ровно состояние только что поднявшегося роутера и стенда.
+- Последствие:
+  1. принимающий флудфилл видит RouterInfo-lookup и отвечает по ветке
+     `GetClosestFloodfills` (или вообще `DatabaseStore`, если знает
+     цель), а не по `GetExploratoryNonFloodfill` (`NetDb.cpp:1008`).
+     Вместо адресов не-флудфиллов приходит список флудфиллов — netDb
+     не растёт;
+  2. на приёме `HandleDatabaseSearchReplyMsg` (`NetDbRequests.cpp:361`)
+     определяет тип по своему объекту запроса: `isExploratory = false`,
+     поэтому ветка «запросить все `m_DiscoveredRouterHashes`» не
+     срабатывает, и `SendNextRequest` повторяет тот же exploratory
+     запрос до `MAX_NUM_REQUEST_ATTEMPTS` (5), хотя ответ уже был;
+  3. срабатывает только на роутере без туннелей — то есть там, где
+     exploratory-выборка нужнее всего; после появления туннелей всё
+     работает как задумано.
+- Фикс в i2pd: не исправлено на `bbfd3485`. Правка — передавать
+  `m_IsExploratory` в прямой ветке (одно слово) плюс тест на `Explore`
+  без туннелей.
+- Живое подтверждение (2026-10-27, стенд `/tmp/opencode/i2pd-lab`,
+  i2pd `3.0.0-41-gbbfd3485` с `floodfill = true`): в логе i2pd
+  `NetDbReq: Exploring new 9 routers ...`, а наш роутер принимал эти
+  запросы как `lookup_type=RouterInfo` (`len=99`: 65 + 2 + 32, один
+  excluded, `reply_tunnel_id=0`), ответ уходил `DatabaseSearchReply`
+  с `num=0`. i2pd логировал
+  `NetDbReq: DatabaseSearchReply for <random target> num=0` и повторял
+  запрос на следующем тике. Полный разбор —
+  `notes/router-live-i2pd.md`, раздел про exploratory.
+
 ## Шаблон новой записи
 
 ```markdown

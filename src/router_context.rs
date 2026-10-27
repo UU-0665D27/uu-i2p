@@ -1092,11 +1092,11 @@ impl RouterContext {
 
     /// Ближайшие **не**-floodfill'ы к `target`, кроме `excluded`.
     ///
-    /// i2pd поддерживает для этого отдельный индекс
-    /// (`m_ExploratorySelection`), обновляемый раз в сутки по
-    /// расписанию. У нас пока netdb небольшой — делаем напрямую
-    /// через `closest_to` с фильтром. Когда роутеров станет много,
-    /// переделаем по образцу i2pd.
+    /// Порт `NetDb::GetExploratoryNonFloodfill` (`NetDb.cpp:1362`):
+    /// netdb держит кэш выборки на 82 с, а расстояние считает до
+    /// суточного routing key ([`create_routing_key`]), а не до
+    /// сырого `target`. См.
+    /// [`NetDb::exploratory_non_floodfills`].
     ///
     /// Недостижимые RI в ответ не попадают: отдавать пиру хеш роутера,
     /// до которого нельзя достучаться, бессмысленно (в i2pd
@@ -1108,13 +1108,7 @@ impl RouterContext {
         excluded: &HashSet<IdentHash>,
     ) -> Vec<IdentHash> {
         self.netdb
-            .closest_to(target, Self::LOOKUP_REPLY_PEER_COUNT, |ri| {
-                !ri.body().caps.is_floodfill() && self.netdb.is_reachable(ri)
-            })
-            .into_iter()
-            .filter(|ri| !excluded.contains(ri.ident_hash()))
-            .map(|ri| *ri.ident_hash())
-            .collect()
+            .exploratory_non_floodfills(target, Self::LOOKUP_REPLY_PEER_COUNT, excluded)
     }
 }
 

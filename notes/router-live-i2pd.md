@@ -412,3 +412,55 @@ Relay/Introduce — для них нужен второй роутер.
   включится, когда в netDb появится настоящий флудфилл.
 - `handle_peer_test: message not implemented yet` (msg 2/3/4) —
   PeerTest за пределами ветки «нет Charlie»; этап 3, пока фиксируем.
+
+## Exploratory-lookup и ответ `DatabaseSearchReply` (2026-10-27)
+
+Проверка порта `NetDb::GetExploratoryNonFloodfill` (`NetDb.cpp:1362`,
+итерация 3) на живом i2pd. Стенд — лабораторный i2pd
+`3.0.0-41-gbbfd3485` под ASan (`/tmp/opencode/i2pd-lab`), поднятый
+флудфиллом, чтобы он сам шёл к нам с exploratory-запросами:
+
+```sh
+# floodfill = true в ssu2.conf, пустой netDb/peerProfiles
+/tmp/opencode/i2pd-lab/... i2pd --conf .../ssu2.conf --datadir .../datadir ...
+
+rm -f /tmp/opencode/expl-live.log
+UU_I2P_LIVE_RI=/tmp/opencode/i2pd-lab/datadir/router.info \
+UU_I2P_LIVE_SSU2=127.0.0.1:13345 UU_I2P_SECS=125 RUST_LOG=uu_i2p=debug \
+    target/debug/examples/uu-i2p-router-i2pd > /tmp/opencode/expl-live.log 2>&1
+```
+
+Прогона на 40 с **не хватает**: `ScheduleExploratory` ставит первый тик на
+`EXPLORATORY_REQUEST_INTERVAL` (55 с, `NetDbRequests.h:32`), затем интервал
+`(55 + rand%55)/2` при `numRouters < 2500`. Нужно ~120 с.
+
+i2pd (`i2pd.log`):
+
+```text
+NetDbReq: Exploring new 9 routers ...
+NetDbReq: DatabaseSearchReply for rEW8kQPmmXkGaXc0WdxWPCft5XoyREuwVzXYGSywxL8= num=0
+... (по строке на каждый из 9 запросов, затем повтор на следующем тике)
+```
+
+Обе стороны сошлись на 9 запросах в тик, наш роутер их разобрал и ответил
+(`expl-live.log`):
+
+```text
+router: принято I2NP transport=SSU2 peer=sJ~chki... msg_type="DatabaseLookup" len=99
+router: DatabaseLookup peer=sJ~chki... key=vrc3zei... lookup_type=RouterInfo
+router: ответ на DatabaseLookup peer=sJ~chki... key=vrc3zei... tunnel_id=0
+```
+
+`num=0` в ответе — правильное поведение для этого стенда: в netDb нашего
+роутера только сам i2pd (`RI в netDb=1`), а он флудфилл, поэтому
+exploratory-выборка не-флудфиллов пуста. Непустой ответ живьём не увидеть
+без netDb с не-флудфиллами; он покрыт тестами `tests/netdb.rs` (выборка) и
+`tests/router_context.rs::lookup_exploratory_returns_non_floodfills` (тело
+`DatabaseSearchReply`).
+
+Побочная находка: **i2pd шлёт такие запросы с флагом
+`ROUTERINFO_LOOKUP` (0x08), а не `EXPLORATORY_LOOKUP` (0x0C)** — у прямого
+`CreateRequestMessage(const IdentHash&)` в `NetDbRequests.cpp:56` потерян
+`m_IsExploratory`. Отсюда `lookup_type=RouterInfo` в нашем логе, ответ по
+ветке «ближайшие флудфиллы» вместо exploratory и повтор запроса до
+`MAX_NUM_REQUEST_ATTEMPTS`. Разбор — `notes/i2pd-bugs.md`, пункт 14.

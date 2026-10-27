@@ -38,8 +38,12 @@
 
 use crate::IdentHash;
 use crate::config::DEFAULT_NET_ID;
+use crate::ident_metrics::create_routing_key;
 use crate::router_info::FullRouterInfo;
+use crate::timestamp::{date_string, now_ms};
+use rand::seq::SliceRandom;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Политика «этот RI недостижим» для выбора из netDb.
@@ -133,6 +137,35 @@ pub const NETDB_EXPIRATION_TIMEOUT_THRESHOLD: Duration = Duration::from_mins(2);
 /// (`NetDb.hpp:58`).
 pub const NETDB_MIN_ALLOWED_VERSION: u32 = 957;
 
+/// Максимальный размер суточной exploratory-выборки.
+///
+/// i2pd: `NETDB_MAX_EXPLORATORY_SELECTION_SIZE` (`NetDb.hpp:60`) —
+/// 500 не-флудфиллов, из которых потом выбираются ближайшие к
+/// `CreateRoutingKey` адресата.
+pub const NETDB_MAX_EXPLORATORY_SELECTION_SIZE: usize = 500;
+
+/// Как часто пересобирать exploratory-выборку.
+///
+/// i2pd: `NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL` (`NetDb.hpp:61`) —
+/// 82 секунды. Внутри интервала выборка не меняется, даже если netDb
+/// пополнился.
+pub const NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL: Duration = Duration::from_secs(82);
+
+/// Кэш exploratory-выборки.
+///
+/// i2pd держит `std::vector<std::shared_ptr<RouterInfo>>
+/// m_ExploratorySelection` прямо в `NetDb`. Нам достаточно
+/// `IdentHash`: выборка всё равно живёт до следующего обновления
+/// (как и в i2pd), поэтому искать RI в `entries` на каждом запросе
+/// не нужно.
+#[derive(Debug, Default)]
+struct ExploratorySelection {
+    /// Отобранные не-флудфиллы (до 500).
+    idents: Vec<IdentHash>,
+    /// Когда выборка собрана; `None` — ещё не собиралась.
+    updated_ms: Option<u64>,
+}
+
 /// Хранилище `RouterInfo` других роутеров.
 ///
 /// ## Инварианты
@@ -146,6 +179,13 @@ pub const NETDB_MIN_ALLOWED_VERSION: u32 = 957;
 pub struct NetDb {
     entries: HashMap<IdentHash, FullRouterInfo>,
     reachability: Box<dyn Reachability>,
+    /// Кэш exploratory-выборки (`m_ExploratorySelection` в i2pd).
+    ///
+    /// `Mutex`, потому что выборка обновляется лениво из `&self`
+    /// (как в i2pd, где `GetExploratoryNonFloodfill` — `const`-метод
+    /// с `mutable`-полем), а `NetDb` живёт в `RouterContext` без
+    /// `&mut` на пути ответа на `DatabaseLookup`.
+    exploratory: Mutex<ExploratorySelection>,
 }
 
 impl Default for NetDb {
@@ -168,6 +208,7 @@ impl NetDb {
         Self {
             entries: HashMap::new(),
             reachability: Box::new(reachability),
+            exploratory: Mutex::new(ExploratorySelection::default()),
         }
     }
 
@@ -365,7 +406,9 @@ impl NetDb {
         excluded: &HashSet<IdentHash>,
     ) -> Vec<&FullRouterInfo> {
         self.closest_to(target, n, |ri| {
-            ri.body().caps.is_floodfill() && !excluded.contains(ri.ident_hash()) && self.is_reachable(ri)
+            ri.body().caps.is_floodfill()
+                && !excluded.contains(ri.ident_hash())
+                && self.is_reachable(ri)
         })
     }
 
@@ -377,6 +420,82 @@ impl NetDb {
     #[must_use]
     pub fn closest_routers(&self, target: &IdentHash, n: usize) -> Vec<&FullRouterInfo> {
         self.closest_to(target, n, |ri| self.is_reachable(ri))
+    }
+
+    /// `n` ближайших **не**-флудфиллов для exploratory-ответа.
+    ///
+    /// Порт `NetDb::GetExploratoryNonFloodfill` (`NetDb.cpp:1362`):
+    ///
+    /// 1. выборка не-флудфиллов кэшируется на
+    ///    [`NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL`] (82 с) и
+    ///    ограничена [`NETDB_MAX_EXPLORATORY_SELECTION_SIZE`] (500);
+    /// 2. расстояние считается не до `target`, а до
+    ///    [`create_routing_key`] — `SHA256(target || YYYYMMDD)`, чтобы
+    ///    адресаты, как и в netDb, «переезжали» раз в сутки;
+    /// 3. `excluded` отбрасывается уже на этапе сортировки.
+    ///
+    /// Время — текущее системное; в тестах используйте
+    /// [`Self::exploratory_non_floodfills_at`].
+    #[must_use]
+    pub fn exploratory_non_floodfills(
+        &self,
+        target: &IdentHash,
+        n: usize,
+        excluded: &HashSet<IdentHash>,
+    ) -> Vec<IdentHash> {
+        self.exploratory_non_floodfills_at(target, n, excluded, now_ms())
+    }
+
+    /// [`Self::exploratory_non_floodfills`] с явным временем.
+    ///
+    /// Отдельный метод — шов для тестов кэша и суточной сортировки.
+    #[must_use]
+    pub fn exploratory_non_floodfills_at(
+        &self,
+        target: &IdentHash,
+        n: usize,
+        excluded: &HashSet<IdentHash>,
+        now_ms: u64,
+    ) -> Vec<IdentHash> {
+        if n == 0 || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let interval_ms = u64::try_from(NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL.as_millis())
+            .unwrap_or(u64::MAX);
+        let mut selection = self
+            .exploratory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stale = selection
+            .updated_ms
+            .is_none_or(|updated| now_ms > updated.saturating_add(interval_ms));
+        if stale {
+            let mut eligible: Vec<IdentHash> = self
+                .entries
+                .values()
+                .filter(|ri| !ri.body().caps.is_floodfill() && self.is_reachable(ri))
+                .map(|ri| *ri.ident_hash())
+                .collect();
+            if eligible.len() > NETDB_MAX_EXPLORATORY_SELECTION_SIZE {
+                // i2pd: `std::sample` из eligible в случайные 500.
+                eligible.shuffle(&mut rand::rng());
+                eligible.truncate(NETDB_MAX_EXPLORATORY_SELECTION_SIZE);
+            }
+            selection.idents = eligible;
+            selection.updated_ms = Some(now_ms);
+        }
+        let key = create_routing_key(target, &date_string(now_ms / 1000));
+        let mut sorted: Vec<(IdentHash, [u8; 32])> = selection
+            .idents
+            .iter()
+            .filter(|ident| !excluded.contains(ident))
+            .map(|ident| (*ident, xor_distance(&key, ident)))
+            .collect();
+        sorted.sort_by_key(|(_, distance)| *distance);
+        sorted.truncate(n);
+        let result = sorted.into_iter().map(|(ident, _)| ident).collect();
+        drop(selection);
+        result
     }
 }
 

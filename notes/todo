@@ -41,12 +41,10 @@ grep -n "andNextDay" /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
 
 ## Остаётся на потом
 
-- Недостижимые RI: i2pd не отдаёт их в `DatabaseLookup` и не выбирает
-  флудфиллами (`GetClosestFloodfill` проверяет `IsUnreachable`). У
-  `NetDb` пока нет учёта достижимости; TODO в
-  `RouterContext::build_lookup_reply`.
-- Суточная выборка exploratory-не-флудфиллов (`m_ExploratorySelection` в
-  i2pd) — у нас всё ещё линейный `closest_to`.
+- ~~Недостижимые RI~~ — сделано: `Reachability` + фильтрация в `NetDb`
+  и `RouterContext`.
+- ~~Суточная выборка exploratory-не-флудфиллов~~ — сделано:
+  `NetDb::exploratory_non_floodfills` (см. итерацию 3 ниже).
 
 ---
 
@@ -155,4 +153,63 @@ grep -n "ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE" /home/u_uu/FOR_LLM/libi2pd/Route
   только логируется; для непубликующего destination'а это пока не
   нужно, но шов `complete_sent_msg` там помечен.
 - Пересылка `DatabaseLookup`, когда мы не флудфилл.
-- Суточная выборка exploratory-не-флудфиллов (`m_ExploratorySelection`).
+- Суточная выборка exploratory-не-флудфиллов — сделано в итерации 3.
+
+---
+
+# Итерация 2026-10-27 (3): exploratory-выборка (`m_ExploratorySelection`)
+
+## Статус
+
+Реализовано `NetDb::exploratory_non_floodfills[_at]` — порт
+`NetDb::GetExploratoryNonFloodfill` (`NetDb.cpp:1362`).
+
+- Кэш не-флудфиллов: до 500 записей
+  (`NETDB_MAX_EXPLORATORY_SELECTION_SIZE`), пересборка раз в 82 с
+  (`NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL`, `NetDb.hpp:60-61`).
+  Внутри интервала выборка не меняется, даже если netDb пополнился.
+  Кэш — `Mutex` внутри `NetDb`, потому что ответ на `DatabaseLookup`
+  идёт через `&self` (в i2pd поле `mutable`).
+- Сортировка — по `CreateRoutingKey(target)` = `SHA256(target ||
+  YYYYMMDD)`, а не по сырому `target`: адресаты «переезжают» раз в
+  сутки, как объекты в netDb.
+- В выборку не попадают флудфиллы и недостижимые RI; `excluded`
+  отбрасывается на этапе сортировки.
+- `RouterContext::exploratory_non_floodfills` теперь делегирует в netdb
+  (раньше — линейный `closest_to`).
+
+Тесты `tests/netdb.rs`: только достижимые не-флудфиллы, порядок по
+суточному routing key, кэш до 82 с, `excluded` и лимит `n`.
+
+Живой прогон на лабораторном i2pd-флудфилле (`/tmp/opencode/i2pd-lab`,
+лог `expl-live.log`): i2pd раз в ~30-55 с делает
+`NetDbReq: Exploring new 9 routers ...`, мы разбираем 9
+`DatabaseLookup` и отвечаем `DatabaseSearchReply` (`num=0` — в netDb
+только сам i2pd-флудфилл, выборка пуста, это верно). Побочно найден баг
+i2pd: при прямой отправке (без туннелей) exploratory-lookup уходит с
+флагом `ROUTERINFO_LOOKUP` — `notes/i2pd-bugs.md`, пункт 14.
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -rn "exploratory_non_floodfills" src tests
+grep -n "ExploratorySelection" -A40 src/netdb.rs
+grep -n "fn exploratory_non_floodfills" -A20 src/router_context.rs
+
+# эталон i2pd
+grep -n "GetExploratoryNonFloodfill" -A45 /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
+grep -n "NETDB_MAX_EXPLORATORY_SELECTION_SIZE\|NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/NetDb.hpp
+grep -n "CreateRoutingKey" -A10 /home/u_uu/FOR_LLM/libi2pd/IdentMetrics.cpp
+```
+
+## Остаётся
+
+- Разброс интервала публикации RI (105 с) — нужен источник
+  случайности в `RouterPolicy`.
+- `DeliveryStatus` внутри garlic-clove'а (не прямым I2NP) —
+  `RouterContext::process_local_clove` пока только логирует.
+- Пересылка `DatabaseLookup`, когда мы не флудфилл (нужны туннели).
+- `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
+  i2pd при низком success rate туннелей дополнительно требует профиль
+  `IsReal`; у нас профилей пока нет.

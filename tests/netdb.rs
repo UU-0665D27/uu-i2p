@@ -4,9 +4,11 @@ mod tests {
 
     use uu_i2p::{
         I2PAddress, I2PTag, IdentHash, NetDb,
+        ident_metrics::create_routing_key,
         netdb::xor_distance,
         private_keys::I2PPrivateKeys,
         router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
+        timestamp::date_string,
     };
 
     /// Собирает «достижимый по правилам i2pd» RI: опубликованный
@@ -447,5 +449,90 @@ mod tests {
         let mut db = NetDb::with_net_id(42);
         db.insert(make_ri(1, 100, true));
         assert_eq!(db.closest_floodfills(&ident(0), 5).len(), 0);
+    }
+
+    // ---- exploratory-выборка --------------------------------------------
+
+    #[test]
+    fn exploratory_selection_returns_only_reachable_non_floodfills() {
+        let mut db = NetDb::new();
+        let wanted_ri = make_ri(1, 100, false);
+        let wanted = *wanted_ri.ident_hash();
+        db.insert(wanted_ri);
+        db.insert(make_ri(2, 100, true));
+        db.insert(make_unreachable_ri(100, false));
+
+        let got =
+            db.exploratory_non_floodfills_at(&ident(0), 10, &HashSet::new(), 1_700_000_000_000);
+        assert_eq!(got, vec![wanted], "только достижимые не-флудфиллы");
+    }
+
+    #[test]
+    fn exploratory_selection_sorts_by_daily_routing_key() {
+        let mut db = NetDb::new();
+        db.insert(make_ri(1, 100, false));
+        db.insert(make_ri(2, 100, false));
+        db.insert(make_ri(3, 100, false));
+        let all: Vec<IdentHash> = db.iter().map(|(h, _)| *h).collect();
+
+        let target = ident(0x77);
+        let now = 1_700_000_000_000u64;
+        let got = db.exploratory_non_floodfills_at(&target, all.len(), &HashSet::new(), now);
+
+        let key = create_routing_key(&target, &date_string(now / 1000));
+        let mut expected = all;
+        expected.sort_by_key(|h| xor_distance(&key, h));
+        assert_eq!(got, expected, "расстояние — до SHA256(target || YYYYMMDD)");
+    }
+
+    #[test]
+    fn exploratory_selection_is_cached_until_interval() {
+        let mut db = NetDb::new();
+        let first_ri = make_ri(1, 100, false);
+        let first = *first_ri.ident_hash();
+        db.insert(first_ri);
+        let now = 1_700_000_000_000u64;
+        let target = ident(0);
+
+        assert_eq!(
+            db.exploratory_non_floodfills_at(&target, 10, &HashSet::new(), now),
+            vec![first]
+        );
+
+        db.insert(make_ri(2, 100, false));
+        assert_eq!(
+            db.exploratory_non_floodfills_at(&target, 10, &HashSet::new(), now + 81_000),
+            vec![first],
+            "внутри 82 с выборка не пересобирается"
+        );
+
+        let refreshed =
+            db.exploratory_non_floodfills_at(&target, 10, &HashSet::new(), now + 82_001);
+        assert_eq!(refreshed.len(), 2, "после интервала видит новый RI");
+    }
+
+    #[test]
+    fn exploratory_selection_respects_excluded_and_limit() {
+        let mut db = NetDb::new();
+        let ri_a = make_ri(1, 100, false);
+        let ri_b = make_ri(2, 100, false);
+        let ri_c = make_ri(3, 100, false);
+        let a = *ri_a.ident_hash();
+        let b = *ri_b.ident_hash();
+        let c = *ri_c.ident_hash();
+        db.insert(ri_a);
+        db.insert(ri_b);
+        db.insert(ri_c);
+
+        let now = 1_700_000_000_000u64;
+        let target = ident(0);
+        let excluded: HashSet<IdentHash> = std::iter::once(a).collect();
+        let got = db.exploratory_non_floodfills_at(&target, 10, &excluded, now);
+        assert_eq!(got.len(), 2);
+        assert!(!got.contains(&a));
+        assert!(got.contains(&b) && got.contains(&c));
+
+        let limited = db.exploratory_non_floodfills_at(&target, 1, &HashSet::new(), now);
+        assert_eq!(limited.len(), 1);
     }
 }
