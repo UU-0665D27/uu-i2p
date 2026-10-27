@@ -449,3 +449,75 @@ grep -n "NETDB_MAX_EXPIRATION_TIMEOUT\|NETDB_CHECK_FOR_EXPIRATION_UPTIME" /home/
   неверен: i2pd дропает lookup на не-флудфилле (`HandleI2NPMessage`
   (`I2NPProtocol.cpp:452`) вызывает `HandleDatabaseLookupMsg` только у
   флудфилла). `TODO(step-3b)` и модульный TODO убраны.
+
+---
+
+# Итерация 2026-10-27 (8): исходящие exploratory-запросы
+
+## Статус
+
+Порт `NetDbRequests::HandleExploratoryTimer` + `NetDbRequests::Explore`
+(`NetDbRequests.cpp:478-551`): роутер сам заводит пачку поисков случайных
+ключей, чтобы флудфиллы рассказали ему о незнакомых роутерах.
+
+- `Router::next_exploratory_interval(num_routers)` — точный i2pd-расчёт:
+  при netDb меньше `EXPLORATORY_SMALL_NETDB_ROUTERS` (2500) интервал
+  `(55 + rng() % 55) / 2`, иначе `55 + rng() % 170`;
+- `Router::run_exploratory` — `exploratory_target_count` = `800/|netDb|`,
+  зажатое в `[1, 9]` (чистая функция, проверяется тестом), случайные
+  `target`'ы из `RouterPolicy::exploratory_targets`, регистрация через
+  `RouterContext::request_exploratory`; запросы уходят в том же тике
+  обычным `tick_netdb_requests`;
+- пустой netDb — пачка пропускается с `warn!` (i2pd пишет про неудачный
+  reseed);
+- срок пересчитывается после каждой пачки (свежий разброс), как i2pd
+  переставляет таймер в `ScheduleExploratory`.
+
+Швы `RouterPolicy`: `exploratory_interval`, `exploratory_interval_variance`,
+`exploratory_targets(count)`. В `TestPolicy` exploratory по умолчанию
+выключен (`NEVER_EXPLORATORY` = 24 ч) — иначе тесты, двигающие часы на
+минуты, получали бы лишние `DatabaseLookup`; `with_exploratory_interval` и
+`with_jitter` включают и фиксируют значения.
+
+Тесты `tests/router.rs`: `exploratory_target_count_matches_i2pd`,
+`next_exploratory_interval_halves_for_small_netdb`,
+`exploratory_requests_are_sent_after_interval` (9 запросов ровно в срок,
+`lookup_type=Exploratory`, повторный тик молчит),
+`exploratory_is_skipped_when_netdb_is_empty`.
+
+Живой прогон против i2pd-флудфилла (`/tmp/opencode/expl-out.log`,
+`notes/router-live-i2pd.md`): наш роутер отправил 9 exploratory-lookup'ов
+с `flags=12` (0x0C), i2pd разобрал их и ответил `Exploratory close to ...`
++ `DatabaseSearchReply` с `num=0` (в его netDb только он сам).
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -rn "next_exploratory_interval\|run_exploratory\|exploratory_target_count" src tests
+grep -n "next_exploratory_ms" -B3 -A3 src/router.rs
+grep -n "fn tick" -A45 src/router.rs
+
+# эталон i2pd
+grep -n "HandleExploratoryTimer" -A25 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
+grep -n "void NetDbRequests::Explore" -A45 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
+grep -n "EXPLORATORY_REQUEST_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.h
+```
+
+## Остаётся
+
+- `Explore` в i2pd шлёт флудфиллу ещё и `DatabaseStore` со своим RI, когда
+  идёт через туннели (`NetDbRequests.cpp:504-512`); у нас нет туннельной
+  ветки — прямая отправка этого не делает и в i2pd.
+- `IsOnline()`/`IsRunning()` проверка перед exploratory
+  (`NetDbRequests.cpp:538`) — у нас нет состояния «онлайн».
+- `NetDb::insert` принимает недостижимые RI (`TODO(floodfill)` в
+  `src/netdb.rs`) — в i2pd они отбрасываются на вставке.
+- Uptime-исключение из проверки свежести RI (см. итерацию 7).
+- `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
+  нужны профили роутеров.
+- Периодическая очистка netDb `ExpireRouterInfos` (`NETDB_MIN_ROUTERS` =
+  90, uptime > 10 мин) — нужны профили/uptime/транспорты.
+- Разброс интервала congestion-обновлений
+  (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL_VARIANCE` = 130 с) — самого
+  congestion-обновления у нас ещё нет.

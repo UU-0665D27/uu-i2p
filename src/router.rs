@@ -54,8 +54,17 @@
 //!
 //! Как в i2pd: если мы флудфилл (`caps` содержит `f`) — отвечаем из
 //! своего netDb ([`RouterContext::process_database_lookup`]). Если нет —
-//! запрос полагается переслать флудфиллу; пересылка требует туннелей и
-//! пока не сделана (`// TODO(name)` ниже).
+//! запрос молча дропаем: i2pd `HandleI2NPMessage` (`I2NPProtocol.cpp:452`)
+//! зовёт `NetDb::HandleDatabaseLookupMsg` только у флудфилла.
+//!
+//! ## Расширение netDb
+//!
+//! Раз в [`EXPLORATORY_REQUEST_INTERVAL_SECS`] + разброс роутер заводит
+//! пачку exploratory-поисков случайных ключей
+//! ([`Router::run_exploratory`], порт `NetDbRequests::Explore`): флудфилл
+//! отвечает `DatabaseSearchReply` со списком известных ему не-флудфиллов,
+//! и каждого из них мы потом просим отдельно
+//! ([`Router::handle_database_search_reply`]).
 //!
 //! ## Что TODO
 //!
@@ -151,6 +160,55 @@ pub const RI_PUBLISH_CONFIRMATION_TIMEOUT_MS: u64 = 1_600;
 /// (`RouterContext.h:39`); при переполнении список очищается и
 /// публикация начинается заново с ближайшего.
 pub const RI_PUBLISH_MAX_EXCLUDED: usize = 15;
+
+/// Интервал исходящих exploratory-запросов.
+///
+/// i2pd: `EXPLORATORY_REQUEST_INTERVAL` (`NetDbRequests.h:32`) — 55 с;
+/// первый запрос ставится на этот интервал от старта
+/// (`NetDbRequests::Start`, `NetDbRequests.cpp:126`).
+pub const EXPLORATORY_REQUEST_INTERVAL_SECS: u64 = 55;
+
+/// Разброс интервала exploratory-запросов.
+///
+/// i2pd: `EXPLORATORY_REQUEST_INTERVAL_VARIANCE` (`NetDbRequests.h:33`) —
+/// 170 с, используется только при netDb больше
+/// [`EXPLORATORY_SMALL_NETDB_ROUTERS`] (`HandleExploratoryTimer`,
+/// `NetDbRequests.cpp:534`).
+pub const EXPLORATORY_REQUEST_INTERVAL_VARIANCE_SECS: u64 = 170;
+
+/// Порог «маленького» netDb для exploratory-таймера.
+///
+/// i2pd `NetDbRequests.cpp:534`: пока роутеров меньше 2500, интервал
+/// до следующего опроса — `(55 + rng() % 55) / 2`, то есть netDb
+/// наполняется вдвое быстрее.
+pub const EXPLORATORY_SMALL_NETDB_ROUTERS: usize = 2500;
+
+/// Сколько роутеров просим за один exploratory-тик: `800 / |netDb|`,
+/// но не меньше [`EXPLORATORY_MIN_TARGETS`] и не больше
+/// [`EXPLORATORY_MAX_TARGETS`].
+///
+/// i2pd `HandleExploratoryTimer` (`NetDbRequests.cpp:541-543`).
+pub const EXPLORATORY_TARGET_BASE: usize = 800;
+
+/// Нижняя граница числа exploratory-целей за тик.
+pub const EXPLORATORY_MIN_TARGETS: usize = 1;
+
+/// Верхняя граница числа exploratory-целей за тик.
+pub const EXPLORATORY_MAX_TARGETS: usize = 9;
+
+/// Сколько целей просить за один exploratory-тик при таком размере
+/// netDb.
+///
+/// i2pd `NetDbRequests.cpp:541-543`: `800 / numRouters`, зажатое в
+/// `[1, 9]`. Отдельная функция — чтобы формулу можно было проверить
+/// тестом без запуска роутера.
+#[must_use]
+pub fn exploratory_target_count(num_routers: usize) -> usize {
+    if num_routers == 0 {
+        return EXPLORATORY_MIN_TARGETS;
+    }
+    (EXPLORATORY_TARGET_BASE / num_routers).clamp(EXPLORATORY_MIN_TARGETS, EXPLORATORY_MAX_TARGETS)
+}
 
 /// Размер очереди событий «транспорты → роутер».
 const EVENT_QUEUE: usize = 256;
@@ -642,6 +700,32 @@ pub trait RouterPolicy: Send + Sync {
     fn request_from_search_reply(&self) -> bool {
         true
     }
+
+    /// Интервал исходящих exploratory-запросов.
+    ///
+    /// i2pd: `EXPLORATORY_REQUEST_INTERVAL` (`NetDbRequests.h:32`).
+    fn exploratory_interval(&self) -> Duration {
+        Duration::from_secs(EXPLORATORY_REQUEST_INTERVAL_SECS)
+    }
+
+    /// Разброс интервала exploratory-запросов.
+    ///
+    /// i2pd: `EXPLORATORY_REQUEST_INTERVAL_VARIANCE` (`NetDbRequests.h:33`).
+    fn exploratory_interval_variance(&self) -> Duration {
+        Duration::from_secs(EXPLORATORY_REQUEST_INTERVAL_VARIANCE_SECS)
+    }
+
+    /// `target`'ы для одной пачки exploratory-запросов.
+    ///
+    /// i2pd берёт `RAND_bytes` (`NetDbRequests::Explore`,
+    /// `NetDbRequests.cpp:487`). Шов нужен тестам: с настоящим ГСЧ
+    /// нельзя проверить, что ушло ровно `count` запросов с разными
+    /// ключами.
+    fn exploratory_targets(&self, count: usize) -> Vec<IdentHash> {
+        (0..count)
+            .map(|_| IdentHash::from_array(rand::random()))
+            .collect()
+    }
 }
 
 /// Политика по умолчанию — значения i2pd.
@@ -791,6 +875,12 @@ pub struct Router {
     publish_deadline_ms: Option<u64>,
     /// Флудфиллы, которым уже отправляли RI и подтверждение не пришло.
     publish_excluded: HashSet<IdentHash>,
+    /// Когда пора слать следующую пачку exploratory-запросов.
+    ///
+    /// i2pd держит для этого отдельный `m_ExploratoryTimer`
+    /// (`NetDbRequests::ScheduleExploratory`, `NetDbRequests.cpp:522`).
+    /// Срок пересчитывается после каждой пачки (свежий разброс).
+    next_exploratory_ms: u64,
 }
 
 impl Router {
@@ -800,6 +890,9 @@ impl Router {
         let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
         let clock: Box<dyn Clock> = Box::new(SystemClock);
         let last_ri_publish_ms = clock.now_ms();
+        let next_exploratory_ms = last_ri_publish_ms.saturating_add(duration_ms(
+            Duration::from_secs(EXPLORATORY_REQUEST_INTERVAL_SECS),
+        ));
         Self {
             context,
             clock,
@@ -817,6 +910,7 @@ impl Router {
             publish_reply_token: 0,
             publish_deadline_ms: None,
             publish_excluded: HashSet::new(),
+            next_exploratory_ms,
         }
     }
 
@@ -824,6 +918,11 @@ impl Router {
     #[must_use]
     pub fn with_clock(mut self, clock: Box<dyn Clock>) -> Self {
         self.last_ri_publish_ms = clock.now_ms();
+        // Первый exploratory-запрос — через интервал от «сейчас»
+        // (i2pd `NetDbRequests::Start`, `NetDbRequests.cpp:126`).
+        self.next_exploratory_ms = clock
+            .now_ms()
+            .saturating_add(duration_ms(self.policy.exploratory_interval()));
         self.clock = clock;
         self
     }
@@ -832,6 +931,10 @@ impl Router {
     #[must_use]
     pub fn with_policy(mut self, policy: Box<dyn RouterPolicy>) -> Self {
         self.policy = policy;
+        self.next_exploratory_ms = self
+            .clock
+            .now_ms()
+            .saturating_add(duration_ms(self.policy.exploratory_interval()));
         self
     }
 
@@ -1077,6 +1180,15 @@ impl Router {
             debug!(expired, "router: просроченные LeaseSet удалены");
         }
 
+        // i2pd `NetDbRequests::HandleExploratoryTimer`
+        // (`NetDbRequests.cpp:529`): раз в 27-225 с заводим несколько
+        // поисков случайных ключей, чтобы флудфиллы рассказали нам о
+        // роутерах, которых у нас нет. Запросы заводятся до разноски
+        // действий, поэтому уходят в этом же тике.
+        if now_ms >= self.next_exploratory_ms {
+            self.run_exploratory(now_ms);
+        }
+
         for action in self.context.tick_netdb_requests(now_ms) {
             let to = action.to;
             if let Err(error) = self.send(&action.to, action.message).await {
@@ -1231,6 +1343,63 @@ impl Router {
         self.policy
             .tick_interval()
             .saturating_add(self.policy.jitter(variance))
+    }
+
+    /// Интервал до следующей пачки exploratory-запросов при таком
+    /// размере netDb.
+    ///
+    /// i2pd `NetDbRequests::HandleExploratoryTimer`
+    /// (`NetDbRequests.cpp:534`):
+    ///
+    /// - netDb меньше [`EXPLORATORY_SMALL_NETDB_ROUTERS`] —
+    ///   `(55 + rng() % 55) / 2` секунд (наполняемся вдвое быстрее);
+    /// - иначе — `55 + rng() % 170`.
+    #[must_use]
+    pub fn next_exploratory_interval(&self, num_routers: usize) -> Duration {
+        let base = self.policy.exploratory_interval();
+        if num_routers < EXPLORATORY_SMALL_NETDB_ROUTERS {
+            base.saturating_add(self.policy.jitter(base)) / 2
+        } else {
+            base.saturating_add(
+                self.policy
+                    .jitter(self.policy.exploratory_interval_variance()),
+            )
+        }
+    }
+
+    /// Заводит пачку exploratory-запросов и планирует следующую.
+    ///
+    /// Порт `NetDbRequests::HandleExploratoryTimer` +
+    /// `NetDbRequests::Explore` (`NetDbRequests.cpp:478-551`) без
+    /// туннельной ветки: у нас всё идёт напрямую, поэтому запрос уходит
+    /// ближайшему флудфиллу тем же `tick_netdb_requests`, что и обычные
+    /// поиски.
+    fn run_exploratory(&mut self, now_ms: u64) {
+        let num_routers = self.context.netdb().len();
+        if num_routers == 0 {
+            // i2pd `NetDbRequests.cpp:548`: без единого роутера спросить
+            // некого — это признак того, что reseed не сработал.
+            warn!("router: exploratory-запрос пропущен — netDb пуст (reseed не дал роутеров?)");
+        } else {
+            let count = exploratory_target_count(num_routers);
+            info!(
+                count,
+                num_routers, "router: exploratory-запросы новых роутеров"
+            );
+            for target in self.policy.exploratory_targets(count) {
+                if !self.context.request_exploratory(target, now_ms) {
+                    // i2pd `NetDbRequests.cpp:491-495`: такой поиск уже
+                    // активен — новые в этой пачке не заводим.
+                    debug!(
+                        target = %target.to_base32(),
+                        "router: exploratory-цель уже запрошена, пачка прервана"
+                    );
+                    break;
+                }
+            }
+        }
+        self.next_exploratory_ms =
+            now_ms.saturating_add(duration_ms(self.next_exploratory_interval(num_routers)));
     }
 
     /// `DeliveryStatus`: подтверждение публикации своего `RouterInfo`.
@@ -1826,4 +1995,9 @@ impl std::fmt::Debug for Router {
             .field("sessions", &self.sessions.len())
             .finish_non_exhaustive()
     }
+}
+
+/// `Duration` в миллисекундах без паники на переполнении.
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }

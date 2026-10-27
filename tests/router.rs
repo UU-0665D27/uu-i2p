@@ -57,6 +57,9 @@ fn real_now_ms() -> u64 {
 /// «Не публиковать» в тестах, которым публикация только мешает.
 const NEVER_PUBLISH: Duration = Duration::from_hours(24);
 
+/// «Не опрашивать» в тестах, которым exploratory-запросы только мешают.
+const NEVER_EXPLORATORY: Duration = Duration::from_hours(24);
+
 // --- поддельные часы -------------------------------------------------------
 
 /// Часы, которые двигает тест.
@@ -233,6 +236,14 @@ struct TestPolicy {
     publish_jitter: Duration,
     /// Разброс периода тика; по умолчанию ноль.
     tick_jitter: Duration,
+    /// Интервал exploratory-запросов; по умолчанию «никогда», чтобы не
+    /// мешать тестам, которые двигают часы на минуты вперёд.
+    exploratory_interval: Duration,
+    /// Разброс интервала exploratory-запросов.
+    exploratory_variance: Duration,
+    /// Точное значение, которое вернёт [`RouterPolicy::jitter`].
+    /// `None` — возвращается сама граница диапазона (как раньше).
+    jitter_value: Option<Duration>,
 }
 
 impl TestPolicy {
@@ -243,6 +254,9 @@ impl TestPolicy {
             publish_interval: NEVER_PUBLISH,
             publish_jitter: Duration::ZERO,
             tick_jitter: Duration::ZERO,
+            exploratory_interval: NEVER_EXPLORATORY,
+            exploratory_variance: Duration::ZERO,
+            jitter_value: None,
         }
     }
 
@@ -253,6 +267,9 @@ impl TestPolicy {
             publish_interval,
             publish_jitter: Duration::ZERO,
             tick_jitter: Duration::ZERO,
+            exploratory_interval: NEVER_EXPLORATORY,
+            exploratory_variance: Duration::ZERO,
+            jitter_value: None,
         }
     }
 
@@ -265,6 +282,19 @@ impl TestPolicy {
     /// Задаёт детерминированную добавку к периоду тика.
     fn with_tick_jitter(mut self, jitter: Duration) -> Self {
         self.tick_jitter = jitter;
+        self
+    }
+
+    /// Включает exploratory-запросы с заданным интервалом.
+    fn with_exploratory_interval(mut self, interval: Duration) -> Self {
+        self.exploratory_interval = interval;
+        self
+    }
+
+    /// Фиксирует значение [`RouterPolicy::jitter`] вместо «границы
+    /// диапазона».
+    fn with_jitter(mut self, jitter: Duration) -> Self {
+        self.jitter_value = Some(jitter);
         self
     }
 }
@@ -287,13 +317,30 @@ impl RouterPolicy for TestPolicy {
     }
 
     fn jitter(&self, variance: Duration) -> Duration {
-        // Верхняя граница диапазона — ровно заданный тестом сдвиг.
-        variance
+        // По умолчанию верхняя граница диапазона — ровно заданный
+        // тестом сдвиг.
+        self.jitter_value.unwrap_or(variance)
     }
 
     fn ri_publish_reply_token(&self) -> u32 {
         // Фиксированный токен: тесты подтверждения не зависят от RNG.
         0xA1B2_C3D4
+    }
+
+    fn exploratory_interval(&self) -> Duration {
+        self.exploratory_interval
+    }
+
+    fn exploratory_interval_variance(&self) -> Duration {
+        self.exploratory_variance
+    }
+
+    fn exploratory_targets(&self, count: usize) -> Vec<IdentHash> {
+        // Детерминированные, но разные ключи: настоящий ГСЧ сделал бы
+        // «ушло ровно count запросов» непроверяемым.
+        (0..count)
+            .map(|n| IdentHash::from_array([u8::try_from(n).unwrap_or(0); 32]))
+            .collect()
     }
 
     fn answer_database_lookup(&self, _ctx: &RouterContext) -> bool {
@@ -1410,6 +1457,97 @@ async fn tunnel_message_reaches_observer() {
 }
 
 // --- цикл событий ----------------------------------------------------------
+
+#[test]
+fn exploratory_target_count_matches_i2pd() {
+    // i2pd `NetDbRequests.cpp:541-543`: 800 / numRouters, зажатое в
+    // [1, 9]; при пустом netDb считаем единицу (вызывающий всё равно
+    // пропустит пачку).
+    assert_eq!(uu_i2p::router::exploratory_target_count(0), 1);
+    assert_eq!(uu_i2p::router::exploratory_target_count(1), 9);
+    assert_eq!(uu_i2p::router::exploratory_target_count(200), 4);
+    assert_eq!(uu_i2p::router::exploratory_target_count(400), 2);
+    assert_eq!(uu_i2p::router::exploratory_target_count(1600), 1);
+}
+
+#[test]
+fn next_exploratory_interval_halves_for_small_netdb() {
+    let clock = FakeClock::new(NOW_MS);
+    let (router, _observer) = new_router(
+        context(false),
+        &clock,
+        TestPolicy::answering()
+            .with_exploratory_interval(Duration::from_secs(40))
+            .with_jitter(Duration::from_secs(10)),
+    );
+    // Маленький netDb: (40 + 10) / 2.
+    assert_eq!(
+        router.next_exploratory_interval(10),
+        Duration::from_secs(25)
+    );
+    // Большой netDb: 40 + разброс (здесь 10 с), без деления.
+    assert_eq!(
+        router.next_exploratory_interval(uu_i2p::router::EXPLORATORY_SMALL_NETDB_ROUTERS),
+        Duration::from_secs(50)
+    );
+}
+
+#[tokio::test]
+async fn exploratory_requests_are_sent_after_interval() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let floodfill = add_foreign_ri(&mut ctx, true);
+    let (mut router, _observer) = new_router(
+        ctx,
+        &clock,
+        TestPolicy::answering().with_exploratory_interval(Duration::from_secs(55)),
+    );
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    clock.advance(54_999);
+    router.tick().await.expect("tick");
+    assert!(
+        fake.sent().is_empty(),
+        "до интервала exploratory-запросов быть не должно"
+    );
+
+    clock.advance(1);
+    router.tick().await.expect("tick");
+    let sent = fake.sent();
+    assert_eq!(
+        sent.len(),
+        9,
+        "i2pd: 800/|netDb|, зажатое в [1, 9] — при одном роутере это 9"
+    );
+    for (to, message) in &sent {
+        assert_eq!(*to, floodfill, "exploratory идёт ближайшему флудфиллу");
+        assert_eq!(message.message_type(), I2npMessageType::DatabaseLookup);
+        let lookup = DatabaseLookup::from_buffer(message.payload()).expect("lookup");
+        assert_eq!(lookup.lookup_type, LookupType::Exploratory);
+    }
+
+    // Следующий тик — новых запросов нет: срок перепланирован.
+    router.tick().await.expect("tick");
+    assert_eq!(fake.sent().len(), 9);
+}
+
+#[tokio::test]
+async fn exploratory_is_skipped_when_netdb_is_empty() {
+    let clock = FakeClock::new(NOW_MS);
+    let (mut router, _observer) = new_router(
+        context(false),
+        &clock,
+        TestPolicy::answering().with_exploratory_interval(Duration::from_secs(55)),
+    );
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    clock.advance(55_000);
+    router.tick().await.expect("tick");
+    assert!(
+        fake.sent().is_empty(),
+        "спросить некого — i2pd только пишет в лог"
+    );
+}
 
 #[test]
 fn tick_period_includes_jitter() {

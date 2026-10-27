@@ -464,3 +464,41 @@ exploratory-выборка не-флудфиллов пуста. Непусто�
 `m_IsExploratory`. Отсюда `lookup_type=RouterInfo` в нашем логе, ответ по
 ветке «ближайшие флудфиллы» вместо exploratory и повтор запроса до
 `MAX_NUM_REQUEST_ATTEMPTS`. Разбор — `notes/i2pd-bugs.md`, пункт 14.
+
+## Исходящие exploratory-запросы (2026-10-27)
+
+Проверка порта `NetDbRequests::Explore` (`NetDbRequests.cpp:478`) на живом
+i2pd-флудфилле (`/tmp/opencode/i2pd-lab`, в конфиге на время прогона
+`notransit = false` + `floodfill = true`, netDb и peerProfiles пустые).
+
+```sh
+UU_I2P_LIVE_RI=/tmp/opencode/i2pd-lab/datadir/router.info \
+UU_I2P_LIVE_SSU2=127.0.0.1:13345 UU_I2P_SECS=80 RUST_LOG=uu_i2p=debug \
+    target/debug/examples/uu-i2p-router-i2pd > /tmp/opencode/expl-out.log 2>&1
+```
+
+Наш роутер (netDb = только сам флудфилл, `num_routers=1`):
+
+```text
+17:30:19 INFO  router: exploratory-запросы новых роутеров count=9 num_routers=1
+17:30:19 DEBUG router: DatabaseSearchReply peer=sJ~chki... peers=0
+```
+
+i2pd принял ровно 9 запросов **с правильным флагом** и ответил по
+exploratory-ветке (`GetExploratoryNonFloodfill`, `NetDb.cpp:1008`):
+
+```text
+NetDb: DatabaseLookup for glYzfPwGKcmPi8SIzoBJ~93DYYiyyS6apSByEag~A2M= received flags=12
+...
+NetDb: Exploratory close to glYzfPwGKcmPi8SIzoBJ~93DYYiyyS6apSByEag~A2M= 0 excluded
+```
+
+`flags=12` (0x0C) — здесь i2pd ведёт себя зеркально своему же багу 14: его
+собственные прямые exploratory-lookup'ы уходят с 0x08, а наши — с 0x0C.
+`0 excluded` и пустой `DatabaseSearchReply` — верно: в netDb флудфилла нет
+ни одного не-флудфилла.
+
+Непустой список живьём не проверить без второго роутера в netDb стенда —
+эта ветка покрыта `tests/netdb.rs` (выборка) и
+`tests/router_context.rs::lookup_exploratory_returns_non_floodfills`
+(тело `DatabaseSearchReply`).
