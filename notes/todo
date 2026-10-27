@@ -521,3 +521,70 @@ grep -n "EXPLORATORY_REQUEST_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.
 - Разброс интервала congestion-обновлений
   (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL_VARIANCE` = 130 с) — самого
   congestion-обновления у нас ещё нет.
+
+---
+
+# Итерация 2026-10-27 (9): кэш завершённых запросов
+
+## Статус
+
+Порт `REQUEST_CACHE_TIME` и ветки `ManageRequests` в i2pd
+(`NetDbRequests.h:37`, `NetDbRequests.cpp:218-257`): завершённый обычный
+запрос не удаляется сразу, а остаётся в пуле `REQUEST_CACHE_TIME`
+(= `MAX_REQUEST_TIME + 40000` = 49 500 мс) и блокирует повторный запрос
+того же RI.
+
+Зачем: `DatabaseSearchReply` по одному и тому же ключу приходит пачками;
+без кэша мы бы каждый раз заводили новый запрос и ходили по кругу к тем же
+флудфиллам. i2pd на `CreateRequest` отвечает `nullptr` — «is requested
+already or cached» (`NetDbRequests.cpp:158-176`).
+
+- `REQUEST_CACHE_TIME_MS = MAX_REQUEST_TIME_MS + 40_000`;
+- `NetDbRequests::new_request` возвращает `false`, если запись активна
+  **или** ещё в кэше; просроченная заменяется новым запросом с нуля;
+- `NetDbRequests::is_cached(req, now_ms)` — только для не-exploratory и
+  пока `now < creation + REQUEST_CACHE_TIME`;
+- `NetDbRequests::tick` → `retain(is_active || is_cached)`: exploratory
+  удаляется тем же тиком (как `dest->Fail(); erase(it)` в
+  `ManageRequests`), обычный живёт до границы кэша;
+- `cached_len()` — для тестов/диагностики: сколько неактивных записей
+  сейчас в кэше;
+- из module-doc убран пункт «Что НЕ реализовано: кэш завершённых
+  запросов».
+
+Тесты `tests/netdb_requests.rs`:
+`new_request_restarts_only_after_cache_expires`,
+`exploratory_is_not_cached`,
+`tick_keeps_completed_request_until_cache_expires`,
+`tick_fails_after_max_request_time` (теперь проверяет, что запись осталась
+в кэше и удаляется на его границе). Файл: 24 passed.
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -n "REQUEST_CACHE_TIME_MS\|is_cached\|cached_len" -B3 -A6 src/netdb_requests.rs
+grep -rn "REQUEST_CACHE_TIME_MS" src tests
+
+# эталон i2pd
+grep -n "REQUEST_CACHE_TIME" -B3 -A3 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.h
+grep -n "void NetDbRequests::ManageRequests" -A45 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
+grep -n "CreateRequest" -A20 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
+```
+
+## Остаётся
+
+- `RequestedDestination` pool (`REQUESTED_DESTINATIONS_POOL_CLEANUP_INTERVAL`
+  = 191 с): в i2pd это отдельный пул объектов под аллокации, у нас
+  `HashMap` — смысла нет, пока не появится профилирование.
+- `FindRequest` по `ident`: у нас есть `get`, поведение то же.
+- `NetDb::insert` принимает недостижимые RI (`TODO(floodfill)` в
+  `src/netdb.rs`) — в i2pd они отбрасываются на вставке.
+- Uptime-исключение из проверки свежести RI (см. итерацию 7).
+- `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
+  нужны профили роутеров.
+- Периодическая очистка netDb `ExpireRouterInfos` (`NETDB_MIN_ROUTERS` =
+  90, uptime > 10 мин) — нужны профили/uptime/транспорты.
+- Congestion-обновления своего RI (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL`
+  = 660 с + разброс 130 с, `RouterContext.cpp:1584-1620`): нужен уровень
+  загрузки, которого у нас нет.

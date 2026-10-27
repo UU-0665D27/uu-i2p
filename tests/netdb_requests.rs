@@ -7,7 +7,8 @@ use uu_i2p::{
     i2np::I2npMessageType,
     netdb_requests::{
         MAX_EXPLORATORY_REQUEST_TIME_MS, MAX_NUM_REQUEST_ATTEMPTS, MAX_REQUEST_TIME_MS,
-        MIN_DIRECT_REQUEST_TIME_MS, MIN_REQUEST_TIME_MS, NetDbRequests, SendAction,
+        MIN_DIRECT_REQUEST_TIME_MS, MIN_REQUEST_TIME_MS, NetDbRequests, REQUEST_CACHE_TIME_MS,
+        SendAction,
     },
 };
 
@@ -55,15 +56,30 @@ fn new_request_returns_false_for_active_duplicate() {
 }
 
 #[test]
-fn new_request_restarts_after_complete() {
+fn new_request_restarts_only_after_cache_expires() {
     let mut reqs = NetDbRequests::new();
     reqs.new_request(ident(0x11), false, true, 1_000);
     reqs.complete(&ident(0x11));
     assert!(!reqs.is_active(&ident(0x11)));
     // Запрос ещё в пуле (неактивный), до tick.
     assert_eq!(reqs.len(), 1);
-    // Повторный запуск разрешён.
-    assert!(reqs.new_request(ident(0x11), false, true, 2_000));
+    // i2pd `CreateRequest`: «is requested already or cached» — пока
+    // кэш жив, новый запрос не заводим.
+    assert!(!reqs.new_request(ident(0x11), false, true, 2_000));
+    // Кэш истёк — можно снова.
+    assert!(reqs.new_request(ident(0x11), false, true, 1_000 + REQUEST_CACHE_TIME_MS));
+}
+
+#[test]
+fn exploratory_is_not_cached() {
+    let mut reqs = NetDbRequests::new();
+    reqs.new_request(ident(0x11), true, true, 1_000);
+    reqs.complete(&ident(0x11));
+    // Завершённый exploratory не держим: следующий тик его уберёт,
+    // а новый запрос заводится сразу (i2pd `RequestComplete`).
+    let _ = reqs.tick(&OUR_HASH, 1_100, peer_picker(vec![]));
+    assert_eq!(reqs.len(), 0);
+    assert!(reqs.new_request(ident(0x11), true, true, 1_200));
 }
 
 // --- tick: базовый сценарий ---------------------------------------------
@@ -155,8 +171,16 @@ fn tick_fails_after_max_request_time() {
         peer_picker(vec![ident(0xAA)]),
     );
     assert!(actions.is_empty(), "expired request must not send");
-    // Запрос помечен неактивным и удалён retain'ом.
+    // Запрос помечен неактивным и живёт в кэше до REQUEST_CACHE_TIME.
     assert!(!reqs.is_active(&ident(0x11)));
+    assert_eq!(reqs.len(), 1, "i2pd кэширует завершённый запрос");
+    assert_eq!(reqs.cached_len(), 1);
+    // На границе кэша — удаляется.
+    let _ = reqs.tick(
+        &OUR_HASH,
+        1_000 + REQUEST_CACHE_TIME_MS,
+        peer_picker(vec![]),
+    );
     assert_eq!(reqs.len(), 0);
 }
 
@@ -412,7 +436,7 @@ fn tick_dies_when_all_peers_already_asked() {
     assert!(!reqs.is_active(&ident(0x11)));
 }
 #[test]
-fn tick_removes_completed_request() {
+fn tick_keeps_completed_request_until_cache_expires() {
     let mut reqs = NetDbRequests::new();
     reqs.new_request(ident(0x11), false, true, 1_000);
     reqs.complete(&ident(0x11));
@@ -422,8 +446,17 @@ fn tick_removes_completed_request() {
     assert_eq!(reqs.len(), 1);
     assert!(!reqs.is_active(&ident(0x11)));
 
-    // Первый tick — `retain` его убирает.
+    // Tick до истечения кэша запись сохраняет.
     let _ = reqs.tick(&OUR_HASH, 1_000, peer_picker(vec![]));
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs.get(&ident(0x11)).is_some());
+
+    // После кэша — удаляет.
+    let _ = reqs.tick(
+        &OUR_HASH,
+        1_000 + REQUEST_CACHE_TIME_MS,
+        peer_picker(vec![]),
+    );
     assert_eq!(reqs.len(), 0);
     assert!(reqs.get(&ident(0x11)).is_none());
 }

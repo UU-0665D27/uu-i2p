@@ -18,9 +18,6 @@
 //!
 //! ## Что НЕ реализовано
 //!
-//! - кэш завершённых запросов (`REQUEST_CACHE_TIME`): удаляем сразу,
-//!   повторный запрос всегда даёт новую запись. Вернёмся, если
-//!   обнаружим спам;
 //! - поиск `LeaseSet` (`LookupType::LeaseSet` и `Normal` для LS):
 //!   у нас нет LS-хранилища, отдельный шаг;
 //! - отправка через туннели (пока у нас их нет, всё direct);
@@ -52,6 +49,16 @@ pub const MAX_REQUEST_TIME_MS: u64 = 9_500;
 
 /// Максимальное время жизни exploratory-запроса.
 pub const MAX_EXPLORATORY_REQUEST_TIME_MS: u64 = 30_000;
+
+/// Сколько держим завершённый обычный запрос в пуле.
+///
+/// i2pd: `REQUEST_CACHE_TIME = MAX_REQUEST_TIME + 40000`
+/// (`NetDbRequests.h:37`). Завершённая (в том числе провалившаяся)
+/// запись остаётся в пуле и не даёт завести такой же запрос заново —
+/// иначе на каждый `DatabaseSearchReply` мы бы ходили по кругу к тем же
+/// флудфиллам. Exploratory-запросы не кэшируются: i2pd удаляет их сразу
+/// (`NetDbRequests::RequestComplete`, `NetDbRequests.cpp:194-195`).
+pub const REQUEST_CACHE_TIME_MS: u64 = MAX_REQUEST_TIME_MS + 40_000;
 
 // --- RequestedDestination ------------------------------------------------
 
@@ -153,8 +160,8 @@ impl NetDbRequests {
         Self::default()
     }
 
-    /// Сколько запросов сейчас в пуле (включая завершённые,
-    /// которые ещё не успел удалить [`Self::tick`]).
+    /// Сколько запросов сейчас в пуле: активные и завершённые, ещё не
+    /// выпавшие из кэша [`REQUEST_CACHE_TIME_MS`].
     #[must_use]
     pub fn len(&self) -> usize {
         self.requests.len()
@@ -180,9 +187,12 @@ impl NetDbRequests {
 
     /// Начать запрос `RouterInfo` по `dest`.
     ///
-    /// Возвращает `true`, если запрос зарегистрирован. `false` —
-    /// если такой уже есть **и активен**. Завершённый (неактивный)
-    /// запрос перезапускается с нуля.
+    /// Возвращает `true`, если запрос зарегистрирован. `false` — если
+    /// такой уже есть: активный **или** завершённый, но ещё не
+    /// выпавший из кэша [`REQUEST_CACHE_TIME_MS`] (i2pd
+    /// `NetDbRequests::CreateRequest`, `NetDbRequests.cpp:158`: «is
+    /// requested already or cached»). Просроченный кэш заменяется новым
+    /// запросом с нуля.
     pub fn new_request(
         &mut self,
         dest: IdentHash,
@@ -191,7 +201,7 @@ impl NetDbRequests {
         now_ms: u64,
     ) -> bool {
         if let Some(existing) = self.requests.get(&dest)
-            && existing.is_active
+            && (existing.is_active || Self::is_cached(existing, now_ms))
         {
             return false;
         }
@@ -200,6 +210,15 @@ impl NetDbRequests {
             RequestedDestination::new(dest, exploratory, direct, now_ms),
         );
         true
+    }
+
+    /// Живёт ли завершённый запрос ещё в кэше.
+    ///
+    /// i2pd `NetDbRequests::ManageRequests` (`NetDbRequests.cpp:222,253`):
+    /// запись удаляется, когда `now >= creation + REQUEST_CACHE_TIME`.
+    /// Exploratory не кэшируются вовсе.
+    const fn is_cached(req: &RequestedDestination, now_ms: u64) -> bool {
+        !req.is_exploratory && now_ms < req.creation_time_ms.saturating_add(REQUEST_CACHE_TIME_MS)
     }
 
     /// Обработать входящий `DatabaseSearchReply`.
@@ -238,6 +257,12 @@ impl NetDbRequests {
         let was_active = req.is_active;
         req.is_active = false;
         was_active
+    }
+
+    /// Сколько записей сейчас в кэше завершённых (неактивных) запросов.
+    #[must_use]
+    pub fn cached_len(&self) -> usize {
+        self.requests.values().filter(|r| !r.is_active).count()
     }
 
     /// Удалить запрос немедленно.
@@ -377,8 +402,10 @@ impl NetDbRequests {
             }
         }
 
-        // Убираем завершённые.
-        self.requests.retain(|_, r| r.is_active);
+        // Убираем завершённые: exploratory — сразу, обычные — когда
+        // вышли из кэша (i2pd `ManageRequests`, `NetDbRequests.cpp:253`).
+        self.requests
+            .retain(|_, r| r.is_active || Self::is_cached(r, now_ms));
 
         actions
     }
