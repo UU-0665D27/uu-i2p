@@ -146,8 +146,8 @@ grep -n "ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE" /home/u_uu/FOR_LLM/libi2pd/Route
 
 ## Остаётся
 
-- Разброс интервала публикации (`ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE`
-  = 105 c) — в `RouterPolicy` пока нет источника случайности для него.
+- ~~Разброс интервала публикации~~ (`ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE`
+  = 105 c) — сделано в итерации 4.
 - `DeliveryStatus`, пришедший garlic-clove'ом внутри роутерного
   `Garlic` (не прямым I2NP), в `RouterContext::process_local_clove`
   только логируется; для непубликующего destination'а это пока не
@@ -205,11 +205,64 @@ grep -n "CreateRoutingKey" -A10 /home/u_uu/FOR_LLM/libi2pd/IdentMetrics.cpp
 
 ## Остаётся
 
-- Разброс интервала публикации RI (105 с) — нужен источник
-  случайности в `RouterPolicy`.
+- ~~Разброс интервала публикации RI (105 с)~~ — сделано в итерации 4.
 - `DeliveryStatus` внутри garlic-clove'а (не прямым I2NP) —
   `RouterContext::process_local_clove` пока только логирует.
 - Пересылка `DatabaseLookup`, когда мы не флудфилл (нужны туннели).
 - `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
   i2pd при низком success rate туннелей дополнительно требует профиль
   `IsReal`; у нас профилей пока нет.
+
+---
+
+# Итерация 2026-10-27 (4): разброс интервала публикации RI
+
+## Статус
+
+Порт `RouterContext::SchedulePublish` (`RouterContext.cpp:1462`):
+обычный интервал публикации своего `RouterInfo` теперь
+`ROUTER_INFO_PUBLISH_INTERVAL` + случайная добавка из
+`[0, ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE)` (`RouterContext.h:35,37`:
+39 мин + до 105 с). Первая публикация (`ScheduleInitialPublish`) идёт
+без разброса, как в i2pd.
+
+Швы в `RouterPolicy`:
+- `ri_publish_interval_variance()` — граница диапазона;
+- `ri_publish_jitter(variance)` — сам сэмпл (`rand::random`), в тестах
+  подменяется детерминированным значением.
+
+Добавка пересчитывается при каждой успешной публикации и при
+подтверждении `DeliveryStatus` — i2pd перепланирует таймер в
+`SchedulePublish` в обоих случаях. Хранится в `Router::ri_publish_jitter_ms`.
+
+Тесты `tests/router.rs`: `own_router_info_republish_is_delayed_by_jitter`
+(600 с + 30 с разброса, подтверждение снимает ожидание),
+`initial_publish_has_no_jitter`. `TestPolicy` по умолчанию даёт
+нулевой разброс, поэтому старые тесты публикации не изменились.
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -rn "ri_publish_interval_variance\|ri_publish_jitter\|ri_publish_jitter_ms" src tests
+grep -n "fn publish_own_ri_if_due" -A45 src/router.rs
+
+# эталон i2pd
+grep -n "SchedulePublish\b" -A12 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
+grep -n "ScheduleInitialPublish" -A12 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
+grep -n "ROUTER_INFO_PUBLISH_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/RouterContext.h
+```
+
+## Остаётся
+
+- `DeliveryStatus` внутри garlic-clove'а (не прямым I2NP) —
+  `RouterContext::process_local_clove` пока только логирует.
+- Пересылка `DatabaseLookup`, когда мы не флудфилл (нужны туннели).
+- `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
+  i2pd при низком success rate туннелей дополнительно требует профиль
+  `IsReal`; у нас профилей пока нет.
+- Разброс периода тика (`MANAGE_REQUESTS_INTERVAL` + до 300 мс,
+  `NetDbRequests.h:27`) — `TICK_INTERVAL_MS` пока фиксированный.
+- Разброс интервала congestion-обновлений
+  (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL_VARIANCE` = 130 с) — самого
+  congestion-обновления у нас ещё нет.

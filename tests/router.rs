@@ -215,6 +215,9 @@ struct TestPolicy {
     answer_lookup: bool,
     /// Интервал публикации своего `RouterInfo` (и первый, и обычный).
     publish_interval: Duration,
+    /// Детерминированный «разброс»: сколько добавлять к обычному
+    /// интервалу. По умолчанию ноль — публикация предсказуема.
+    publish_jitter: Duration,
 }
 
 impl TestPolicy {
@@ -223,6 +226,7 @@ impl TestPolicy {
         Self {
             answer_lookup: true,
             publish_interval: NEVER_PUBLISH,
+            publish_jitter: Duration::ZERO,
         }
     }
 
@@ -231,7 +235,14 @@ impl TestPolicy {
         Self {
             answer_lookup: false,
             publish_interval,
+            publish_jitter: Duration::ZERO,
         }
+    }
+
+    /// Задаёт детерминированную добавку к обычному интервалу.
+    fn with_publish_jitter(mut self, jitter: Duration) -> Self {
+        self.publish_jitter = jitter;
+        self
     }
 }
 
@@ -242,6 +253,15 @@ impl RouterPolicy for TestPolicy {
 
     fn ri_publish_interval(&self) -> Duration {
         self.publish_interval
+    }
+
+    fn ri_publish_interval_variance(&self) -> Duration {
+        self.publish_jitter
+    }
+
+    fn ri_publish_jitter(&self, variance: Duration) -> Duration {
+        // Верхняя граница диапазона — ровно заданный тестом сдвиг.
+        variance
     }
 
     fn ri_publish_reply_token(&self) -> u32 {
@@ -854,6 +874,63 @@ async fn own_router_info_is_not_republished_too_soon() {
     clock.advance(1_000);
     router.tick().await.expect("tick");
     assert_eq!(fake.sent().len(), 2, "через 600 с публикуем снова");
+}
+
+#[tokio::test]
+async fn own_router_info_republish_is_delayed_by_jitter() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let floodfill = add_foreign_ri(&mut ctx, true);
+    let (mut router, _observer) = new_router(
+        ctx,
+        &clock,
+        TestPolicy::publishing(Duration::from_secs(600))
+            .with_publish_jitter(Duration::from_secs(30)),
+    );
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    clock.advance(600_000);
+    router.tick().await.expect("tick");
+    assert_eq!(fake.sent().len(), 1, "первая публикация — без разброса");
+    let token = sent_store(&fake.sent()[0].1).reply_token;
+    router
+        .handle_message(Transport::Ssu2, &floodfill, delivery_status_message(token))
+        .await
+        .expect("delivery status");
+
+    clock.advance(629_000);
+    router.tick().await.expect("tick");
+    assert_eq!(
+        fake.sent().len(),
+        1,
+        "i2pd SchedulePublish: интервал + разброс, 629 с мало"
+    );
+
+    clock.advance(1_000);
+    router.tick().await.expect("tick");
+    assert_eq!(fake.sent().len(), 2, "630 с = 600 с + 30 с разброса");
+}
+
+#[tokio::test]
+async fn initial_publish_has_no_jitter() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let _floodfill = add_foreign_ri(&mut ctx, true);
+    let (mut router, _observer) = new_router(
+        ctx,
+        &clock,
+        TestPolicy::publishing(Duration::from_secs(10))
+            .with_publish_jitter(Duration::from_secs(50)),
+    );
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    clock.advance(10_000);
+    router.tick().await.expect("tick");
+    assert_eq!(
+        fake.sent().len(),
+        1,
+        "первая публикация — i2pd ScheduleInitialPublish, без разброса"
+    );
 }
 
 #[tokio::test]

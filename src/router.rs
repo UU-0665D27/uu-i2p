@@ -64,9 +64,6 @@
 //! - `LeaseSet` в netDb (`DatabaseStore` не-RI): отдаём на уровень
 //!   destination'ов (шаг 3c);
 //! - пересылка `DatabaseLookup` на флудфилл, когда мы не флудфилл;
-//! - разброс интервала публикации `RouterInfo`
-//!   (`ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE` в i2pd) — нужен источник
-//!   случайности в `RouterPolicy`;
 //! - `ExternalAddress`: обновление своего адреса и `UpdateRouterInfo`
 //!   (i2pd `RouterContext::UpdateAddress`).
 
@@ -122,6 +119,14 @@ pub const INITIAL_RI_PUBLISH_INTERVAL_SECS: u64 = 10;
 ///
 /// i2pd: `ROUTER_INFO_PUBLISH_INTERVAL` (`RouterContext.h:35`) — 39 мин.
 pub const RI_PUBLISH_INTERVAL_SECS: u64 = 39 * 60;
+
+/// Разброс периодичности публикации своего `RouterInfo`.
+///
+/// i2pd: `ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE` (`RouterContext.h:37`) —
+/// к интервалу добавляется случайная добавка из `[0, 105)` секунд
+/// (`RouterContext::SchedulePublish`, `RouterContext.cpp:1462`). Так все
+/// роутеры не публикуются синхронно.
+pub const RI_PUBLISH_INTERVAL_VARIANCE_SECS: u64 = 105;
 
 /// Скольким флудфиллам публикуем свой `RouterInfo`.
 ///
@@ -534,6 +539,30 @@ pub trait RouterPolicy: Send + Sync {
         Duration::from_secs(RI_PUBLISH_INTERVAL_SECS)
     }
 
+    /// Разброс периодичности публикации своего `RouterInfo`.
+    ///
+    /// i2pd: `ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE` (`RouterContext.h:37`).
+    /// Ноль — публикация строго по [`Self::ri_publish_interval`]; так
+    /// делают тесты, иначе плановая публикация непредсказуема.
+    fn ri_publish_interval_variance(&self) -> Duration {
+        Duration::from_secs(RI_PUBLISH_INTERVAL_VARIANCE_SECS)
+    }
+
+    /// Случайная добавка к интервалу публикации из `[0, variance)`.
+    ///
+    /// i2pd: `RouterContext::SchedulePublish` делает
+    /// `INTERVAL + GetRng()() % INTERVAL_VARIANCE` (`RouterContext.cpp:1467`).
+    /// Шов нужен тестам: с настоящим ГСЧ «публикация через N мс» не
+    /// проверить.
+    fn ri_publish_jitter(&self, variance: Duration) -> Duration {
+        let secs = variance.as_secs();
+        if secs == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(rand::random::<u64>() % secs)
+        }
+    }
+
     /// Сколько ждать `DeliveryStatus` на публикацию своего `RouterInfo`.
     ///
     /// i2pd возвращает это значение из `RouterContext::Publish` и
@@ -732,6 +761,12 @@ pub struct Router {
     closed: usize,
     /// Время последней публикации своего `RouterInfo`.
     last_ri_publish_ms: u64,
+    /// Случайная добавка к обычному интервалу публикации.
+    ///
+    /// Пересчитывается из [`RouterPolicy::ri_publish_jitter`] при каждой
+    /// успешной публикации и при подтверждении `DeliveryStatus` — как в
+    /// i2pd, где `SchedulePublish` каждый раз тянет новый `GetRng()`.
+    ri_publish_jitter_ms: u64,
     /// Публиковали ли уже хоть раз (выбор интервала).
     published_ri: bool,
     /// `reply_token` последней неподтверждённой публикации; `0` —
@@ -762,6 +797,7 @@ impl Router {
             pumps: Vec::new(),
             closed: 0,
             last_ri_publish_ms,
+            ri_publish_jitter_ms: 0,
             published_ri: false,
             publish_reply_token: 0,
             publish_deadline_ms: None,
@@ -1040,8 +1076,12 @@ impl Router {
     /// Публикует свой `RouterInfo`, если пришло время.
     ///
     /// Первый интервал — [`RouterPolicy::initial_ri_publish_interval`]
-    /// (i2pd `ScheduleInitialPublish`), дальше —
-    /// [`RouterPolicy::ri_publish_interval`].
+    /// (i2pd `ScheduleInitialPublish`, без разброса), дальше —
+    /// [`RouterPolicy::ri_publish_interval`] плюс случайная добавка
+    /// [`RouterPolicy::ri_publish_jitter`] из
+    /// [`RouterPolicy::ri_publish_interval_variance`] (i2pd
+    /// `SchedulePublish`). Добавка пересчитывается при каждой
+    /// публикации и при подтверждении `DeliveryStatus`.
     ///
     /// Если предыдущая публикация не подтверждена `DeliveryStatus`,
     /// ждём [`RouterPolicy::ri_publish_confirmation_timeout`] и
@@ -1068,8 +1108,12 @@ impl Router {
             return self.publish_own_ri_at(now_ms).await;
         }
         let interval = if self.published_ri {
-            self.policy.ri_publish_interval()
+            // i2pd `SchedulePublish`: интервал + случайная добавка.
+            self.policy
+                .ri_publish_interval()
+                .saturating_add(Duration::from_millis(self.ri_publish_jitter_ms))
         } else {
+            // i2pd `ScheduleInitialPublish`: первая публикация без разброса.
             self.policy.initial_ri_publish_interval()
         };
         let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
@@ -1140,9 +1184,20 @@ impl Router {
             self.publish_reply_token = token;
             self.publish_deadline_ms = Some(now_ms.saturating_add(timeout_ms));
             self.last_ri_publish_ms = now_ms;
+            self.ri_publish_jitter_ms = self.sample_ri_publish_jitter_ms();
             self.published_ri = true;
         }
         Ok(sent)
+    }
+
+    /// Тянет свежую случайную добавку к интервалу публикации.
+    ///
+    /// i2pd `SchedulePublish` заново считает `GetRng()() % VARIANCE` при
+    /// каждой перепланировке.
+    fn sample_ri_publish_jitter_ms(&self) -> u64 {
+        let variance = self.policy.ri_publish_interval_variance();
+        let jitter = self.policy.ri_publish_jitter(variance);
+        u64::try_from(jitter.as_millis()).unwrap_or(u64::MAX)
     }
 
     /// `DeliveryStatus`: подтверждение публикации своего `RouterInfo`.
@@ -1168,6 +1223,9 @@ impl Router {
             self.publish_reply_token = 0;
             self.publish_deadline_ms = None;
             self.last_ri_publish_ms = self.clock.now_ms();
+            // i2pd после подтверждения перепланирует публикацию
+            // (`SchedulePublish`) — с новым разбросом.
+            self.ri_publish_jitter_ms = self.sample_ri_publish_jitter_ms();
             return Ok(());
         }
         debug!(
