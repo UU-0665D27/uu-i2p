@@ -34,7 +34,11 @@ use uu_i2p::{
     private_keys::I2PPrivateKeys,
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
     router_info_address::I2PAddress,
+    short_tunnel_build::ShortTunnelBuildBody,
+    tunnel_build_crypto::{encrypt_short_request, request_for_hop},
+    tunnel_config::TunnelHopConfig,
     tunnel_messages::{TunnelDataBody, TunnelGatewayBody},
+    tunnel_participating::build_request_message,
 };
 
 /// Начальное время тестов: не ноль, чтобы «время не задано» (`0` в
@@ -1641,4 +1645,129 @@ async fn wait_until(mut ready: impl FnMut() -> bool) {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+// --- участие в чужих туннелях ----------------------------------------------
+
+/// Публичный router encryption key контекста — на него шифруются записи
+/// `ShortTunnelBuild` (`TunnelParticipation` использует его же).
+fn tunnel_public_key(ctx: &RouterContext) -> [u8; 32] {
+    let key = ctx
+        .config()
+        .keys()
+        .public()
+        .encryption_public_key()
+        .expect("crypto public key");
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&key[..32]);
+    out
+}
+
+/// Хоп, чей `ident` — мы сами.
+fn our_hop(
+    ctx: &RouterContext,
+    next_ident: IdentHash,
+    tunnel_id: u32,
+    next_tunnel_id: u32,
+    is_endpoint: bool,
+) -> TunnelHopConfig {
+    TunnelHopConfig {
+        ident: *ctx.own_ident_hash(),
+        next_ident,
+        tunnel_id,
+        next_tunnel_id,
+        layer_key: [0x11; 32],
+        iv_key: [0x22; 32],
+        reply_key: [0x33; 32],
+        is_gateway: true,
+        is_endpoint,
+        record_index: 0,
+    }
+}
+
+/// Собирает валидное `ShortTunnelBuild` с одной записью для нас.
+fn build_request_for_us(
+    ctx: &RouterContext,
+    hop: &TunnelHopConfig,
+    send_msg_id: u32,
+) -> I2npMessage {
+    let minutes = u32::try_from(NOW_MS / 60_000).expect("minutes");
+    let request = request_for_hop(hop, minutes, send_msg_id);
+    let ephemeral = I2PX25519Keys::generate();
+    let (record, _) =
+        encrypt_short_request(&request, &hop.ident, &tunnel_public_key(ctx), &ephemeral)
+            .expect("record");
+    let body = ShortTunnelBuildBody::new(vec![record]).expect("body");
+    build_request_message(send_msg_id, &body).expect("message")
+}
+
+#[tokio::test]
+async fn short_tunnel_build_is_accepted_and_forwarded() {
+    let clock = FakeClock::new(NOW_MS);
+    let ctx = context(false);
+    let next = IdentHash::from_array([0x77; 32]);
+    let hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
+    let request = build_request_for_us(&ctx, &hop, 0xABCD);
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), request)
+        .await
+        .expect("build");
+
+    assert_eq!(router.context().tunnels().len(), 1);
+    assert!(router.context().tunnels().tunnel(0x1234).is_some());
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 1, "тело уходит следующему хопу");
+    assert_eq!(sent[0].0, next);
+    assert_eq!(sent[0].1.message_type(), I2npMessageType::ShortTunnelBuild);
+    assert_eq!(sent[0].1.msg_id(), 0xABCD, "msg_id из нашей записи");
+}
+
+#[tokio::test]
+async fn short_tunnel_build_endpoint_replies_to_creator() {
+    let clock = FakeClock::new(NOW_MS);
+    let ctx = context(false);
+    let creator = IdentHash::from_array([0x02; 32]);
+    let hop = our_hop(&ctx, creator, 0x1234, 0x5678, true);
+    let request = build_request_for_us(&ctx, &hop, 0xBEEF);
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), request)
+        .await
+        .expect("build");
+
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 1, "endpoint отвечает создателю");
+    assert_eq!(sent[0].0, creator);
+    assert_eq!(
+        sent[0].1.message_type(),
+        I2npMessageType::ShortTunnelBuildReply
+    );
+    assert_eq!(sent[0].1.msg_id(), 0xBEEF);
+}
+
+#[tokio::test]
+async fn tick_expires_participating_tunnels() {
+    let clock = FakeClock::new(NOW_MS);
+    let ctx = context(false);
+    let next = IdentHash::from_array([0x77; 32]);
+    let hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
+    let request = build_request_for_us(&ctx, &hop, 0xABCD);
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    attach_fake(&mut router, Transport::Ssu2);
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), request)
+        .await
+        .expect("build");
+    assert_eq!(router.context().tunnels().len(), 1);
+
+    // Срок записи — 10 минут от времени запроса.
+    clock.advance(601_000);
+    router.tick().await.expect("tick");
+    assert!(router.context().tunnels().is_empty());
 }

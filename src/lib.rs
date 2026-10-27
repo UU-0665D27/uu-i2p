@@ -152,7 +152,7 @@ pub use tunnel_participating::{
     BUILD_RET_EXPIRED, BUILD_RET_NO_NEXT_TUNNEL_IDREQ, BUILD_RET_NO_TUNNEL_IDREQ,
     BUILD_RET_TUNNEL_ID_EXISTS, BuildHandling, BuildNext, DEFAULT_AVAILABLE_BANDWIDTH_KB,
     MAX_PARTICIPATING_TUNNELS, ParticipatingTunnel, TunnelDataAction, TunnelParticipation,
-    TunnelRole, build_reply_message,
+    TunnelRole, build_reply_message, build_request_message,
 };
 pub use tunnel_reassembly::{
     FragmentReassembler, MAX_PARTIAL_MESSAGES, MAX_REASSEMBLED_MESSAGE_SIZE,

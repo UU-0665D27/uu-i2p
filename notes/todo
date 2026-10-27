@@ -760,3 +760,61 @@ grep -n "PostTunnelData\|ProcessTunnelDataMsg" -A25 /home/u_uu/FOR_LLM/libi2pd/T
   пока отдаёт блоки вызывающему.
 - Прежние крупные пункты (профили/uptime/`IsEligibleFloodfill`,
   `SetUnreachable`, congestion-обновления RI) — см. итерацию 10.
+
+---
+
+# Итерация 2026-10-27 (12): участие в туннелях подключено к роутеру
+
+## Статус
+
+`TunnelParticipation` стал частью `RouterContext`:
+
+- поле `tunnels`, создаётся в `RouterContext::new` с нашим
+  `own_ident_hash` и **копией router encryption key** (тот же ключ, что
+  у garlic: `CreateBuildRequestRecord` шифрует записи на него);
+- `RouterContext::tunnels()/tunnels_mut()`, `expire_tunnels(now_ms)`
+  (i2pd `TransitTunnels::ManageTunnels`, `TransitTunnel.cpp:531`);
+- в публичный API добавлен `build_request_message` (пересылка тела
+  следующему хопу с `send_msg_id` из нашей записи).
+
+`Router::handle_message` теперь обрабатывает:
+
+- `ShortTunnelBuild` → `handle_build_request`; `BuildNext::Forward`
+  отправляется как `ShortTunnelBuild`, `BuildNext::Reply` — как
+  `ShortTunnelBuildReply` (общий `send_build_next`);
+- `TunnelData` → `handle_tunnel_data`; транзит пересылается,
+  `Delivered`-блоки с `Delivery::Local` рекурсивно уходят в
+  `handle_message` (через `Box::pin`), `Tunnel`/`Router` пока только
+  логируются как TODO (нет исходящих туннелей);
+- `Router::tick` вызывает `expire_tunnels`.
+
+## Тесты
+
+`tests/router.rs`:
+`short_tunnel_build_is_accepted_and_forwarded`,
+`short_tunnel_build_endpoint_replies_to_creator`,
+`tick_expires_participating_tunnels`. Запись собирается на публичный
+router encryption key из `RouterContext::config()`, поэтому тест заодно
+проверяет, что `TunnelParticipation` и garlic используют одну пару.
+
+`cargo test --all-targets` зелёный (флап `ntcp2`/`ntcp2_pool`
+перезапускается отдельным файлом), `cargo clippy --all-targets` чист.
+
+## Grep-выражения для следующей итерации
+
+```sh
+grep -n "handle_short_tunnel_build\|handle_tunnel_data\|send_build_next\|expire_tunnels" -B3 -A20 src/router.rs
+grep -n "tunnels\|expire_tunnels" -B2 -A8 src/router_context.rs
+grep -n "Delivery::Tunnel\|Delivery::Router" -B5 -A10 src/router.rs
+grep -n "SendTunnelDataMsg\|HandleTunnelDataMsg" -A30 /home/u_uu/FOR_LLM/libi2pd/TransitTunnel.cpp
+```
+
+## Остаётся
+
+- Исходящие/входящие **свои** туннели (`TunnelPool`), тогда станут
+  возможны `Delivery::Tunnel`/`Delivery::Router`, `TunnelGateway` и
+  `ShortTunnelBuildReply` на создателе.
+- Variable-tunnel-build.
+- Учёт нагрузки/congestion при отказе (`TransitTunnel.cpp:355-377`).
+- «Не наша запись» в `ShortTunnelBuild`: сейчас только лог — i2pd
+  пересылает тело дальше, но у нас нет данных о следующем узле.

@@ -396,6 +396,22 @@ pub fn build_reply_message(msg_id: u32, body: &ShortTunnelBuildBody) -> Result<I
     Ok(I2npMessage::with_header(header, payload))
 }
 
+/// Заворачивает тело запроса в I2NP-сообщение `ShortTunnelBuild`.
+///
+/// Промежуточный хоп пересылает тело следующему именно так, подставляя
+/// `send_msg_id` из своей записи (`TransitTunnel.cpp:495`).
+///
+/// # Errors
+///
+/// [`I2PError::Malformed`], если payload не влезает в `u16` длину.
+pub fn build_request_message(msg_id: u32, body: &ShortTunnelBuildBody) -> Result<I2npMessage> {
+    let payload = body.to_buffer()?;
+    let size = u16::try_from(payload.len())
+        .map_err(|_| I2PError::Malformed("tunnel build request: payload too large"))?;
+    let header = I2npHeader::new(I2npMessageType::ShortTunnelBuild, msg_id, size);
+    Ok(I2npMessage::with_header(header, payload))
+}
+
 /// Реестр туннелей, в которых мы участвуем.
 ///
 /// Соответствует `TransitTunnels` в i2pd: хранит туннели по

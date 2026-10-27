@@ -13,8 +13,10 @@
 //!
 //! ## Что НЕ реализовано (отдельные шаги)
 //!
-//! - **Туннели** (`TunnelData`, `TunnelGateway`, `ShortTunnelBuild`) —
-//!   шаг 3b;
+//! - **Туннели** — участие в чужих (`ShortTunnelBuild`/`TunnelData`,
+//!   [`crate::tunnel_participating::TunnelParticipation`]) уже есть;
+//!   **свои** исходящие/входящие туннели, `TunnelGateway` и доставка в
+//!   `Tunnel`/`Router` — шаг 3b;
 //! - **`EncryptedLeaseSet2`/`MetaLeaseSet2`** — тела не разбираем,
 //!   флудфилл отвечает [`StoreHandling::NotStorable`] (i2pd тип 7 тоже
 //!   отвергает, тип 5 — принимает);
@@ -58,6 +60,7 @@ use crate::{
     netdb_requests::{NetDbRequests, SendAction},
     router_info::FullRouterInfo,
     timestamp::{date_string, now_s},
+    tunnel_participating::TunnelParticipation,
 };
 use std::{
     collections::HashSet,
@@ -135,6 +138,9 @@ pub struct RouterContext {
     own_ri: FullRouterInfo,
     netdb: NetDb,
     lsdb: Lsdb,
+    /// Туннели, в построении которых мы участвуем (`TransitTunnels`
+    /// в i2pd).
+    tunnels: TunnelParticipation,
     ecies: EciesGarlicDestination,
     netdb_requests: NetDbRequests,
     /// `msg_id` из `DeliveryStatus`, пришедших локальными clove'ами
@@ -507,7 +513,15 @@ impl RouterContext {
     /// - [`Error::Unsupported`], если `crypto_key_type()` не ECIES-X25519.
     pub fn new(config: RouterConfig) -> Result<Self> {
         let own_ri = config.build_router_info(now_ms())?;
-        let ecies = EciesGarlicDestination::new(Self::ecies_static(&config)?);
+        let ecies_keys = Self::ecies_static(&config)?;
+        // Туннельные записи шифруются на тот же router encryption key,
+        // что и garlic (`CreateBuildRequestRecord` в
+        // `TunnelConfig.cpp`), поэтому `TunnelParticipation` получает
+        // копию этой пары.
+        let tunnel_keys =
+            I2PX25519Keys::from_private(&ecies_keys.private_key(), Some(ecies_keys.public_key()));
+        let ecies = EciesGarlicDestination::new(ecies_keys);
+        let tunnels = TunnelParticipation::new(*own_ri.ident_hash(), tunnel_keys);
         // Достижимость RI проверяется по нашей сети: i2pd сравнивает
         // `netId` из RI с `context.GetNetID ()` (`RouterInfo.cpp:508`).
         let netdb = NetDb::with_net_id(i32::from(config.net_id()));
@@ -518,6 +532,7 @@ impl RouterContext {
             own_ri,
             netdb,
             lsdb: Lsdb::new(),
+            tunnels,
             ecies,
             pending_delivery_status: Vec::new(),
         })
@@ -617,6 +632,25 @@ impl RouterContext {
     /// хранилище, поэтому зовётся с общего тика роутера.
     pub fn expire_lease_sets(&mut self, now_ms: u64) -> usize {
         self.lsdb.expire(now_ms)
+    }
+
+    /// Туннели, в которых мы участвуем.
+    #[must_use]
+    pub const fn tunnels(&self) -> &TunnelParticipation {
+        &self.tunnels
+    }
+
+    /// Туннели, в которых мы участвуем (изменяемо).
+    pub const fn tunnels_mut(&mut self) -> &mut TunnelParticipation {
+        &mut self.tunnels
+    }
+
+    /// Убирает истёкшие туннели. Возвращает их `receive_tunnel`.
+    ///
+    /// i2pd делает это в `TransitTunnels::ManageTunnels`
+    /// (`TransitTunnel.cpp:531`), вызываемом с общего тика роутера.
+    pub fn expire_tunnels(&mut self, now_ms: u64) -> Vec<u32> {
+        self.tunnels.cleanup(now_ms)
     }
 
     /// ECIES garlic destination.
