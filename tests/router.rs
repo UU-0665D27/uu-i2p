@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 
+use rand::SeedableRng;
 use tokio::sync::{mpsc, oneshot};
 use uu_i2p::{
     AeadChaCha20Poly1305, Clock, DatabaseLookup, DatabaseSearchReply, DatabaseStore,
@@ -35,8 +36,10 @@ use uu_i2p::{
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
     router_info_address::I2PAddress,
     short_tunnel_build::ShortTunnelBuildBody,
-    tunnel_build_crypto::{encrypt_short_request, request_for_hop},
+    tunnel_build_crypto::{RecordKeys, encrypt_short_request, request_for_hop},
     tunnel_config::TunnelHopConfig,
+    tunnel_fragments::build_plain_tunnel_message,
+    tunnel_layer::TunnelDecryption,
     tunnel_messages::{TunnelDataBody, TunnelGatewayBody},
     tunnel_participating::build_request_message,
 };
@@ -134,6 +137,11 @@ impl FakeTransport {
     /// Что роутер отправил.
     fn sent(&self) -> Vec<(IdentHash, I2npMessage)> {
         self.sent.lock().expect("fake: sent").clone()
+    }
+
+    /// Забирает всё отправленное и очищает журнал.
+    fn take_sent(&self) -> Vec<(IdentHash, I2npMessage)> {
+        std::mem::take(&mut *self.sent.lock().expect("fake: sent"))
     }
 
     /// Кого роутер пытался набрать.
@@ -1436,28 +1444,23 @@ async fn garbage_garlic_does_not_stop_the_loop() {
 // --- необрабатываемые сообщения -------------------------------------------
 
 #[tokio::test]
-async fn tunnel_message_reaches_observer() {
+async fn unimplemented_tunnel_message_reaches_observer() {
     let clock = FakeClock::new(NOW_MS);
     let (mut router, observer) = new_router(context(false), &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (from, _) = foreign_ri(false);
-    let body = TunnelDataBody {
-        tunnel_id: 7,
-        iv: [0; uu_i2p::tunnel_messages::TUNNEL_DATA_IV_SIZE],
-        encrypted: Box::new([0; uu_i2p::tunnel_messages::TUNNEL_DATA_ENCRYPTED_SIZE]),
-    };
-    let message = I2npMessage::from_body(I2npBody::TunnelData(body)).expect("message");
+    let message = I2npMessage::new(I2npMessageType::TunnelTest, vec![0; 8]);
 
     router
         .handle_message(Transport::Ssu2, &from, message)
         .await
-        .expect("tunnel data");
+        .expect("tunnel test");
 
     assert_eq!(
         *observer.unhandled.lock().unwrap(),
-        vec![(from, I2npMessageType::TunnelData)]
+        vec![(from, I2npMessageType::TunnelTest)]
     );
-    assert!(fake.sent().is_empty(), "туннелей у нас пока нет");
+    assert_eq!(fake.sent().len(), 0, "туннелей у нас пока нет");
 }
 
 // --- цикл событий ----------------------------------------------------------
@@ -1686,19 +1689,23 @@ fn our_hop(
 }
 
 /// Собирает валидное `ShortTunnelBuild` с одной записью для нас.
+///
+/// Возвращает сообщение и **производные** ключи слоя: создатель не
+/// передаёт `layer_key`/`iv_key` в записи, хоп выводит их из Noise-DH.
 fn build_request_for_us(
     ctx: &RouterContext,
     hop: &TunnelHopConfig,
     send_msg_id: u32,
-) -> I2npMessage {
+) -> (I2npMessage, RecordKeys) {
     let minutes = u32::try_from(NOW_MS / 60_000).expect("minutes");
     let request = request_for_hop(hop, minutes, send_msg_id);
     let ephemeral = I2PX25519Keys::generate();
-    let (record, _) =
+    let (record, keys) =
         encrypt_short_request(&request, &hop.ident, &tunnel_public_key(ctx), &ephemeral)
             .expect("record");
     let body = ShortTunnelBuildBody::new(vec![record]).expect("body");
-    build_request_message(send_msg_id, &body).expect("message")
+    let message = build_request_message(send_msg_id, &body).expect("message");
+    (message, keys)
 }
 
 #[tokio::test]
@@ -1706,8 +1713,9 @@ async fn short_tunnel_build_is_accepted_and_forwarded() {
     let clock = FakeClock::new(NOW_MS);
     let ctx = context(false);
     let next = IdentHash::from_array([0x77; 32]);
-    let hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
-    let request = build_request_for_us(&ctx, &hop, 0xABCD);
+    let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
+    hop.is_gateway = false; // транзитный хоп: пересылает, не разбирает
+    let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
 
@@ -1731,7 +1739,7 @@ async fn short_tunnel_build_endpoint_replies_to_creator() {
     let ctx = context(false);
     let creator = IdentHash::from_array([0x02; 32]);
     let hop = our_hop(&ctx, creator, 0x1234, 0x5678, true);
-    let request = build_request_for_us(&ctx, &hop, 0xBEEF);
+    let (request, _keys) = build_request_for_us(&ctx, &hop, 0xBEEF);
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
 
@@ -1756,7 +1764,7 @@ async fn tick_expires_participating_tunnels() {
     let ctx = context(false);
     let next = IdentHash::from_array([0x77; 32]);
     let hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
-    let request = build_request_for_us(&ctx, &hop, 0xABCD);
+    let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     attach_fake(&mut router, Transport::Ssu2);
 
@@ -1770,4 +1778,68 @@ async fn tick_expires_participating_tunnels() {
     clock.advance(601_000);
     router.tick().await.expect("tick");
     assert!(router.context().tunnels().is_empty());
+}
+
+#[tokio::test]
+async fn tunnel_data_is_forwarded_through_participating_tunnel() {
+    let clock = FakeClock::new(NOW_MS);
+    let ctx = context(false);
+    let next = IdentHash::from_array([0x77; 32]);
+    let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
+    hop.is_gateway = false; // транзитный хоп: пересылает, не разбирает
+    let (request, keys) = build_request_for_us(&ctx, &hop, 0xABCD);
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), request)
+        .await
+        .expect("build");
+    fake.take_sent();
+
+    // Создатель наложил слой нашего хопа: применяем обратную операцию.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+    let i2np = I2npMessage::new(I2npMessageType::Data, vec![1, 2, 3])
+        .to_buffer()
+        .unwrap();
+    let mut fragment = vec![0x00];
+    fragment.extend_from_slice(&u16::try_from(i2np.len()).unwrap().to_be_bytes());
+    fragment.extend_from_slice(&i2np);
+    let plain = build_plain_tunnel_message(&fragment, &mut rng).unwrap();
+    let mut wire = TunnelDecryption::new(&keys.layer_key, &keys.iv_key)
+        .decrypt_tunnel_data(&plain)
+        .unwrap();
+    wire.tunnel_id = hop.tunnel_id;
+    let message = I2npMessage::new(I2npMessageType::TunnelData, wire.to_buffer());
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), message)
+        .await
+        .expect("tunnel data");
+
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 1, "транзитный хоп пересылает дальше");
+    assert_eq!(sent[0].0, next);
+    assert_eq!(sent[0].1.message_type(), I2npMessageType::TunnelData);
+    let forwarded = TunnelDataBody::from_buffer(sent[0].1.payload()).unwrap();
+    assert_eq!(forwarded.tunnel_id, hop.next_tunnel_id);
+}
+
+#[tokio::test]
+async fn tunnel_data_for_unknown_tunnel_is_dropped() {
+    let clock = FakeClock::new(NOW_MS);
+    let (mut router, _observer) = new_router(context(false), &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+    let body = TunnelDataBody {
+        tunnel_id: 0xAAAA,
+        iv: [0; 16],
+        encrypted: Box::new([0; 1008]),
+    };
+    let message = I2npMessage::new(I2npMessageType::TunnelData, body.to_buffer());
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), message)
+        .await
+        .expect("tunnel data");
+
+    assert_eq!(fake.sent().len(), 0);
 }

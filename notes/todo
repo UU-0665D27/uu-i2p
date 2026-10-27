@@ -793,9 +793,15 @@ grep -n "PostTunnelData\|ProcessTunnelDataMsg" -A25 /home/u_uu/FOR_LLM/libi2pd/T
 `tests/router.rs`:
 `short_tunnel_build_is_accepted_and_forwarded`,
 `short_tunnel_build_endpoint_replies_to_creator`,
-`tick_expires_participating_tunnels`. Запись собирается на публичный
+`tick_expires_participating_tunnels`,
+`tunnel_data_is_forwarded_through_participating_tunnel`,
+`tunnel_data_for_unknown_tunnel_is_dropped`. Запись собирается на публичный
 router encryption key из `RouterContext::config()`, поэтому тест заодно
-проверяет, что `TunnelParticipation` и garlic используют одну пару.
+проверяет, что `TunnelParticipation` и garlic используют одну пару; для
+`TunnelData` слой накладывается производными ключами из
+`encrypt_short_request` (в записи `layer_key`/`iv_key` не передаются).
+Тест `unimplemented_tunnel_message_reaches_observer` заменил прежний
+`tunnel_message_reaches_observer`: `TunnelData` больше не «необработан».
 
 `cargo test --all-targets` зелёный (флап `ntcp2`/`ntcp2_pool`
 перезапускается отдельным файлом), `cargo clippy --all-targets` чист.
