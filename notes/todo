@@ -373,3 +373,79 @@ grep -n "PostDeliveryStatusMessage" -A25 /home/u_uu/FOR_LLM/libi2pd/RouterContex
 - Разброс интервала exploratory-запросов (`EXPLORATORY_REQUEST_INTERVAL`
   = 55 с, `_VARIANCE` = 170 с, `NetDbRequests.h:32-33`) — у нас нет
   исходящих exploratory-запросов, только ответы на входящие.
+
+---
+
+# Итерация 2026-10-27 (7): свежесть входящего `RouterInfo`
+
+## Статус
+
+Порт проверок `NetDb::AddRouterInfo` (`NetDb.cpp:256-360`):
+
+- новая запись отбрасывается, если `timestamp` из будущего дальше
+  `NETDB_EXPIRATION_TIMEOUT_THRESHOLD` (2 мин) — `NetDb.cpp:317`;
+- новая запись отбрасывается, если `timestamp` старше
+  `NETDB_MAX_EXPIRATION_TIMEOUT` (27 ч) — `NetDb.cpp:318`;
+- обновление с `timestamp` из будущего удаляет существующую запись
+  целиком — `NetDb.cpp:270-284`.
+
+Новый вариант `StoreHandling::Rejected(IdentHash)`; логи `warn!` как в
+i2pd. Проверка живёт в `RouterContext::handle_database_store`, а не в
+`NetDb::insert`: `insert` — низкоуровневое хранилище, им пользуются тесты
+и прямая загрузка netDb (там синтетические timestamp'ы).
+
+Правило про uptime (`now < ts + MAX` **или** uptime <
+`NETDB_CHECK_FOR_EXPIRATION_UPTIME/10` = 60 с) не переносили: uptime
+роутера у нас пока не считается. На практике оно нужно только чтобы не
+отбросить весь bootstrap-netDb сразу после старта; TODO — ввести uptime
+вместе с профилями роутеров.
+
+Замечено при правке тестов: проверка свежести идёт по **системным**
+часам (`now_ms()`), а не по `FakeClock` — в i2pd это
+`GetMillisecondsSinceEpoch()`. Поэтому `tests/router.rs::foreign_ri`
+датирует RI через `real_now_ms()`, а не `NOW_MS` (2023 год).
+
+Тесты `tests/router_context.rs`: `handle_database_store_inserts_new_router`
+(текущий timestamp), `..._updates_newer_ri`, `..._stale_is_reported`
+(переведены на «сейчас»), новые `..._rejects_ri_from_future`,
+`..._rejects_too_old_ri`, `..._updates_to_future_ri_removes_existing`.
+
+Живой прогон против i2pd-стенда (`/tmp/opencode/iter7-live.log`): RI
+i2pd принят, `RI в netDb=1`, предупреждений об отбраковке нет.
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -rn "StoreHandling::Rejected\|ri_timestamp_is_sane\|ri_is_from_future" src tests
+grep -n "NETDB_MAX_EXPIRATION_TIMEOUT\|NETDB_EXPIRATION_TIMEOUT_THRESHOLD" src/netdb.rs
+grep -n "pub fn handle_database_store" -A70 src/router_context.rs
+
+# эталон i2pd
+grep -n "bool NetDb::AddRouterInfo (const IdentHash& ident, const uint8_t * buf, int len, bool& updated)" -A60 /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
+grep -n "NETDB_MAX_EXPIRATION_TIMEOUT\|NETDB_CHECK_FOR_EXPIRATION_UPTIME" /home/u_uu/FOR_LLM/libi2pd/NetDb.hpp
+```
+
+## Остаётся
+
+- `NetDb::insert` по-прежнему принимает недостижимые RI
+  (`TODO(floodfill)` в `src/netdb.rs`) — в i2pd они отбрасываются на
+  вставке, у нас фильтруются в выборе. Повторить отказ, когда все
+  источники RI будут давать валидные адреса.
+- Uptime-исключение из проверки свежести (см. выше) — нужен счётчик
+  uptime роутера.
+- `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
+  i2pd при низком success rate туннелей дополнительно требует профиль
+  `IsReal`; у нас профилей пока нет.
+- Периодическая очистка netDb `ExpireRouterInfos`
+  (`NETDB_MIN_ROUTERS` = 90, uptime > 10 мин) — у нас нет.
+- Разброс интервала congestion-обновлений
+  (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL_VARIANCE` = 130 с) — самого
+  congestion-обновления у нас ещё нет.
+- Разброс интервала exploratory-запросов (`EXPLORATORY_REQUEST_INTERVAL`
+  = 55 с, `_VARIANCE` = 170 с, `NetDbRequests.h:32-33`) — у нас нет
+  исходящих exploratory-запросов, только ответы на входящие.
+- Пересылка `DatabaseLookup`, когда мы не флудфилл — **пункт неверен**:
+  i2pd дропает lookup на не-флудфилле (`HandleI2NPMessage` вызывает
+  `HandleDatabaseLookupMsg` только у флудфилла). Надо убрать
+  `TODO(step-3b)` в `src/router.rs` и этот пункт.

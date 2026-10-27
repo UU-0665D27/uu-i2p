@@ -1355,6 +1355,9 @@ impl Router {
             StoreHandling::Stale(ident) => {
                 trace!(transport = %kind, peer = %ident.to_base64(), "router: RouterInfo устарел");
             }
+            StoreHandling::Rejected(ident) => {
+                warn!(transport = %kind, peer = %ident.to_base64(), "router: RouterInfo отвергнут (timestamp из будущего/слишком старый)");
+            }
             StoreHandling::LeaseSetInserted(ident) => {
                 info!(transport = %kind, key = %ident.to_base32(), "router: LeaseSet сохранён (флудфилл)");
             }

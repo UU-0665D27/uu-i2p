@@ -128,6 +128,13 @@ pub const NETDB_MIN_EXPIRATION_TIMEOUT: Duration = Duration::from_mins(90);
 /// не принимается.
 pub const NETDB_EXPIRATION_TIMEOUT_THRESHOLD: Duration = Duration::from_mins(2);
 
+/// Максимальный срок годности `RouterInfo` (`NETDB_MAX_EXPIRATION_TIMEOUT`).
+///
+/// i2pd: `NetDb.hpp:51` — 27 часов. Новый RI с `timestamp` старше этого
+/// не принимается вообще: он уже никому не нужен, а его `ident_hash`
+/// может принадлежать давно ушедшему роутеру.
+pub const NETDB_MAX_EXPIRATION_TIMEOUT: Duration = Duration::from_hours(27);
+
 /// Минимальная версия роутера (`NETDB_MIN_ALLOWED_VERSION`, 0.9.57).
 ///
 /// Как и в i2pd, версия — это склейка цифр из property `router.version`
@@ -273,6 +280,12 @@ impl NetDb {
     /// ([`Self::is_reachable`]), чтобы вызывающий мог посмотреть, что
     /// именно отвергнуто; — TODO(floodfill): повторить и отказ на
     /// вставке, когда все источники RI будут давать валидные адреса.
+    ///
+    /// Свежесть `timestamp`'а здесь **не** проверяется: `insert` — это
+    /// низкоуровневое хранилище (им пользуются тесты и прямая загрузка
+    /// netDb). Правило «из будущего / старше
+    /// [`NETDB_MAX_EXPIRATION_TIMEOUT`]» из i2pd живёт в
+    /// [`crate::router_context::RouterContext::handle_database_store`].
     pub fn insert(&mut self, ri: FullRouterInfo) -> bool {
         let ident = *ri.ident_hash();
         if let Some(existing) = self.entries.get_mut(&ident) {

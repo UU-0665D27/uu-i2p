@@ -52,7 +52,7 @@ use crate::{
     i2np_message::{I2npBody, I2npMessage},
     ident_metrics::create_routing_key,
     lsdb::{Lsdb, LsdbOutcome},
-    netdb::NetDb,
+    netdb::{NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MAX_EXPIRATION_TIMEOUT, NetDb},
     netdb_requests::{NetDbRequests, SendAction},
     router_info::FullRouterInfo,
     timestamp::{date_string, now_s},
@@ -76,6 +76,13 @@ pub enum StoreHandling {
     Updated(IdentHash),
     /// RI уже был, и сохранённый timestamp не меньше нового.
     Stale(IdentHash),
+    /// RI отброшен как негодный по времени: `timestamp` из будущего
+    /// (дальше [`crate::netdb::NETDB_EXPIRATION_TIMEOUT_THRESHOLD`]) или
+    /// старше [`crate::netdb::NETDB_MAX_EXPIRATION_TIMEOUT`].
+    ///
+    /// i2pd `NetDb::AddRouterInfo` (`NetDb.cpp:315-319`, `270-284`): в
+    /// обоих случаях пишет `warn` и не держит запись.
+    Rejected(IdentHash),
     /// `LeaseSet` впервые сохранён в [`crate::lsdb::Lsdb`].
     LeaseSetInserted(IdentHash),
     /// `LeaseSet` заменён более свежей версией.
@@ -702,6 +709,9 @@ impl RouterContext {
     ///
     /// - `store_type == RouterInfo` → распаковывает gzip, парсит
     ///   [`FullRouterInfo`], кладёт в `netdb` (с учётом timestamp'а);
+    ///   RI из будущего или старше `NETDB_MAX_EXPIRATION_TIMEOUT`
+    ///   отбрасывается [`StoreHandling::Rejected`] — как в
+    ///   `NetDb::AddRouterInfo` (`NetDb.cpp:315-319`);
     /// - `LeaseSet` (тип 1) и `LeaseSet2` (тип 3) → если мы флудфилл,
     ///   проверяет и кладёт в [`crate::lsdb::Lsdb`]; не флудфилл —
     ///   [`StoreHandling::LeaseSetIgnored`], как i2pd («Not Floodfill,
@@ -744,8 +754,43 @@ impl RouterContext {
             ));
         }
 
+        let now = now_ms();
+        let timestamp = ri.body().timestamp;
         let existed_before = self.netdb.contains(&ident);
+
+        // i2pd `NetDb::AddRouterInfo` (`NetDb.cpp:315-319`): новая запись
+        // отбрасывается, если `timestamp` из будущего дальше
+        // `NETDB_EXPIRATION_TIMEOUT_THRESHOLD` или старше
+        // `NETDB_MAX_EXPIRATION_TIMEOUT`. То же правило — для
+        // обновления (см. ниже), но там из будущего запись удаляется.
+        if !existed_before && !Self::ri_timestamp_is_sane(timestamp, now) {
+            warn!(
+                ident = %ident.to_base64(),
+                timestamp,
+                now,
+                "handle_database_store: RouterInfo по времени не годится, отброшен"
+            );
+            self.complete_lookup(&ident);
+            return Ok(StoreHandling::Rejected(ident));
+        }
+
         let replaced = self.netdb.insert(ri);
+
+        // i2pd при обновлении сначала кладёт RI, затем проверяет, не из
+        // будущего ли новый `timestamp`, и в этом случае удаляет запись
+        // целиком (`NetDb.cpp:270-284`). Отдельно там есть проверка
+        // `IsUnreachable` — её мы держим в выборе (см. `NetDb::insert`).
+        if replaced && existed_before && Self::ri_is_from_future(timestamp, now) {
+            self.netdb.remove(&ident);
+            self.complete_lookup(&ident);
+            warn!(
+                ident = %ident.to_base64(),
+                timestamp,
+                now,
+                "handle_database_store: RouterInfo из будущего — запись удалена"
+            );
+            return Ok(StoreHandling::Rejected(ident));
+        }
 
         // Кто-то мог ждать именно этот RI — снимаем ожидание.
         // В i2pd `RequestComplete` вызывается в конце `AddRouterInfo`
@@ -762,6 +807,28 @@ impl RouterContext {
         }
     }
 
+    /// `timestamp` RI ушёл в будущее дальше допуска.
+    ///
+    /// i2pd `NetDb.cpp:317`: `now + NETDB_EXPIRATION_TIMEOUT_THRESHOLD >
+    /// ts` — иначе RI считается «из будущего».
+    fn ri_is_from_future(timestamp_ms: u64, now: u64) -> bool {
+        let limit =
+            u64::try_from(NETDB_EXPIRATION_TIMEOUT_THRESHOLD.as_millis()).unwrap_or(u64::MAX);
+        now.saturating_add(limit) < timestamp_ms
+    }
+
+    /// `timestamp` RI годится по времени для **новой** записи.
+    ///
+    /// i2pd `NetDb.cpp:317-319`: не из будущего и не старше
+    /// `NETDB_MAX_EXPIRATION_TIMEOUT`. Правило про uptime
+    /// (`NETDB_CHECK_FOR_EXPIRATION_UPTIME/10` = 60 с) не переносим:
+    /// uptime роутера у нас пока нигде не считается, а на практике оно
+    /// нужно только чтобы не отбросить весь bootstrap-netDb сразу после
+    /// старта.
+    fn ri_timestamp_is_sane(timestamp_ms: u64, now: u64) -> bool {
+        let max_age = u64::try_from(NETDB_MAX_EXPIRATION_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+        !Self::ri_is_from_future(timestamp_ms, now) && now < timestamp_ms.saturating_add(max_age)
+    }
     /// Ветка `LeaseSet` из [`Self::handle_database_store`].
     fn store_lease_set(&mut self, ds: &DatabaseStore) -> Result<StoreHandling> {
         let key = ds.key;

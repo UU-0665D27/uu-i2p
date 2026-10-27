@@ -280,7 +280,7 @@ fn build_own_database_store_has_our_key_and_type() {
 #[test]
 fn handle_database_store_inserts_new_router() {
     let mut ctx = ctx();
-    let ri = foreign_ri(1_700_000_000_000, &[0xAA; 32], [0x11; 16]);
+    let ri = foreign_ri(now_ms_plus(0), &[0xAA; 32], [0x11; 16]);
     let ident = *ri.ident_hash();
     let ds = DatabaseStore::new_router_info(ident, &ri.to_buffer().unwrap(), 0, None).unwrap();
 
@@ -302,12 +302,15 @@ fn handle_database_store_updates_newer_ri() {
         I2PTag::from_array([0xAA; 32]),
         [0x11; 16],
     );
+    // Оба RI должны проходить проверку свежести
+    // (`NetDb::AddRouterInfo`, `NetDb.cpp:315`), поэтому — «сейчас»
+    // и «чуть раньше».
     let body_old = RouterInfo::builder()
-        .timestamp(1_000)
+        .timestamp(now_ms_plus(0).saturating_sub(2_000))
         .add_address(addr.clone())
         .build();
     let body_new = RouterInfo::builder()
-        .timestamp(2_000)
+        .timestamp(now_ms_plus(0).saturating_sub(1_000))
         .add_address(addr)
         .build();
     let ri_old = FullRouterInfo::from_keys(&keys, body_old).unwrap();
@@ -344,11 +347,11 @@ fn handle_database_store_stale_is_reported() {
         [0x11; 16],
     );
     let body_new = RouterInfo::builder()
-        .timestamp(2_000)
+        .timestamp(now_ms_plus(0).saturating_sub(1_000))
         .add_address(addr.clone())
         .build();
     let body_old = RouterInfo::builder()
-        .timestamp(1_000)
+        .timestamp(now_ms_plus(0).saturating_sub(2_000))
         .add_address(addr)
         .build();
     let ri_new = FullRouterInfo::from_keys(&keys, body_new).unwrap();
@@ -372,10 +375,100 @@ fn handle_database_store_stale_is_reported() {
     );
 }
 
+/// Собирает два RI одного роутера с заданными `timestamp`ами.
+fn ri_pair(timestamp_old: u64, timestamp_new: u64) -> (FullRouterInfo, FullRouterInfo) {
+    let keys = I2PPrivateKeys::generate_default().unwrap();
+    let addr = I2PAddress::ntcp2_published(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        1234,
+        I2PTag::from_array([0xAA; 32]),
+        [0x11; 16],
+    );
+    let body_old = RouterInfo::builder()
+        .timestamp(timestamp_old)
+        .add_address(addr.clone())
+        .build();
+    let body_new = RouterInfo::builder()
+        .timestamp(timestamp_new)
+        .add_address(addr)
+        .build();
+    (
+        FullRouterInfo::from_keys(&keys, body_old).unwrap(),
+        FullRouterInfo::from_keys(&keys, body_new).unwrap(),
+    )
+}
+
+#[test]
+fn handle_database_store_rejects_ri_from_future() {
+    // i2pd `NetDb::AddRouterInfo` (`NetDb.cpp:317`): новая запись с
+    // timestamp'ом дальше `NETDB_EXPIRATION_TIMEOUT_THRESHOLD` не
+    // принимается вовсе.
+    let mut ctx = ctx();
+    let now = now_ms_plus(0);
+    let ri = foreign_ri(now + 10 * 60 * 1000, &[0xAA; 32], [0x11; 16]);
+    let ident = *ri.ident_hash();
+    let ds = DatabaseStore::new_router_info(ident, &ri.to_buffer().unwrap(), 0, None).unwrap();
+
+    assert_eq!(
+        ctx.handle_database_store(&ds.to_buffer().unwrap()).unwrap(),
+        StoreHandling::Rejected(ident)
+    );
+    assert!(!ctx.netdb().contains(&ident), "RI из будущего не храним");
+}
+
+#[test]
+fn handle_database_store_rejects_too_old_ri() {
+    // i2pd `NetDb.cpp:318`: старше `NETDB_MAX_EXPIRATION_TIMEOUT` (27 ч)
+    // новая запись отбрасывается.
+    let mut ctx = ctx();
+    let ri = foreign_ri(
+        now_ms_plus(0).saturating_sub(28 * 60 * 60 * 1000),
+        &[0xAA; 32],
+        [0x11; 16],
+    );
+    let ident = *ri.ident_hash();
+    let ds = DatabaseStore::new_router_info(ident, &ri.to_buffer().unwrap(), 0, None).unwrap();
+
+    assert_eq!(
+        ctx.handle_database_store(&ds.to_buffer().unwrap()).unwrap(),
+        StoreHandling::Rejected(ident)
+    );
+    assert!(!ctx.netdb().contains(&ident), "слишком старый RI не храним");
+}
+
+#[test]
+fn handle_database_store_updates_to_future_ri_removes_existing() {
+    // i2pd `NetDb.cpp:270-284`: если обновление принесло timestamp из
+    // будущего, существующая запись удаляется целиком.
+    let mut ctx = ctx();
+    let now = now_ms_plus(0);
+    let (ri_old, ri_future) = ri_pair(now.saturating_sub(2_000), now + 10 * 60 * 1000);
+    let ident = *ri_old.ident_hash();
+    let ds_old =
+        DatabaseStore::new_router_info(ident, &ri_old.to_buffer().unwrap(), 0, None).unwrap();
+    let ds_future =
+        DatabaseStore::new_router_info(ident, &ri_future.to_buffer().unwrap(), 0, None).unwrap();
+
+    assert_eq!(
+        ctx.handle_database_store(&ds_old.to_buffer().unwrap())
+            .unwrap(),
+        StoreHandling::Inserted(ident)
+    );
+    assert_eq!(
+        ctx.handle_database_store(&ds_future.to_buffer().unwrap())
+            .unwrap(),
+        StoreHandling::Rejected(ident)
+    );
+    assert!(
+        !ctx.netdb().contains(&ident),
+        "старая запись должна быть удалена вместе с непригодным обновлением"
+    );
+}
+
 #[test]
 fn handle_database_store_rejects_key_mismatch() {
     let mut ctx = ctx();
-    let ri = foreign_ri(1_700_000_000_000, &[0xAA; 32], [0x11; 16]);
+    let ri = foreign_ri(now_ms_plus(0), &[0xAA; 32], [0x11; 16]);
     // Кладём RI с ключом, **не** совпадающим с его ident_hash.
     let wrong_key = IdentHash::from_array([0xFF; 32]);
     let ds = DatabaseStore::new_router_info(wrong_key, &ri.to_buffer().unwrap(), 0, None).unwrap();

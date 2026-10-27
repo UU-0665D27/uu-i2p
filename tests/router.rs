@@ -41,6 +41,19 @@ use uu_i2p::{
 /// таймерах запросов) не путалось с «сейчас».
 const NOW_MS: u64 = 1_700_000_000_000;
 
+/// Текущее системное время в миллисекундах.
+///
+/// Проверка свежести `RouterInfo` (`NetDb::AddRouterInfo`,
+/// `NetDb.cpp:315`) смотрит на **настоящие** часы, а не на [`FakeClock`]:
+/// в i2pd это `GetMillisecondsSinceEpoch()`, а не таймер роутера. Поэтому
+/// RI для тестов, проходящих через `handle_database_store`/событие
+/// транспорта, датируются этим временем, а не [`NOW_MS`].
+fn real_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// «Не публиковать» в тестах, которым публикация только мешает.
 const NEVER_PUBLISH: Duration = Duration::from_hours(24);
 
@@ -349,7 +362,9 @@ fn foreign_ri(floodfill: bool) -> (IdentHash, Vec<u8>) {
     );
     let caps: &[u8] = if floodfill { b"fR" } else { b"R" };
     let body = RouterInfo::builder()
-        .timestamp(NOW_MS)
+        // Реальное время, а не `NOW_MS`: RI проходит проверку свежести
+        // по системным часам (см. [`real_now_ms`]).
+        .timestamp(real_now_ms())
         .caps(RouterInfoCaps::parse(caps))
         // Без `netId` и `router.version` i2pd-правила достижимости
         // (`RouterInfo.cpp:508`) пометили бы RI недостижимым, и он не
