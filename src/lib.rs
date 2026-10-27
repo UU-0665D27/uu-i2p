@@ -150,9 +150,9 @@ pub use tunnel_layer::{TUNNEL_LAYER_SIZE, TunnelDecryption, TunnelEncryption, Tu
 pub use tunnel_messages::{TunnelDataBody, TunnelGatewayBody, TunnelTestBody};
 pub use tunnel_participating::{
     BUILD_RET_EXPIRED, BUILD_RET_NO_NEXT_TUNNEL_IDREQ, BUILD_RET_NO_TUNNEL_IDREQ,
-    BUILD_RET_TUNNEL_ID_EXISTS, BuildHandling, DEFAULT_AVAILABLE_BANDWIDTH_KB,
-    MAX_PARTICIPATING_TUNNELS, ParticipatingTunnel, ReplyHandling, TunnelDataAction,
-    TunnelParticipation, TunnelRole,
+    BUILD_RET_TUNNEL_ID_EXISTS, BuildHandling, BuildNext, DEFAULT_AVAILABLE_BANDWIDTH_KB,
+    MAX_PARTICIPATING_TUNNELS, ParticipatingTunnel, TunnelDataAction, TunnelParticipation,
+    TunnelRole, build_reply_message,
 };
 pub use tunnel_reassembly::{
     FragmentReassembler, MAX_PARTIAL_MESSAGES, MAX_REASSEMBLED_MESSAGE_SIZE,

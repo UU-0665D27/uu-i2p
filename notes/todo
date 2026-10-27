@@ -668,3 +668,95 @@ grep -n "m_Requests->RequestComplete (ident, r)" -B25 -A5 /home/u_uu/FOR_LLM/lib
 - Congestion-обновления своего RI (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL`
   = 660 с + разброс 130 с, `RouterContext.cpp:1584-1620`) — нужен уровень
   загрузки, которого у нас нет.
+
+---
+
+# Итерация 2026-10-27 (11): участие в чужих туннелях по i2pd
+
+## Статус
+
+`src/tunnel_participating.rs` приведён к `TransitTunnel.cpp`; появились
+тесты `tests/tunnel_participating.rs` (14 штук). Модуль по-прежнему не
+подключён к `RouterContext`/`Router` — это следующий шаг.
+
+Исправлены две ошибки прежней модели:
+
+1. **Ответ на построение шёл не туда.** Старый код считал, что
+   `ShortTunnelBuildReply` возвращается по цепочке хопов назад
+   (`ReplyHandling::Forward` + `handle_build_reply`). В i2pd
+   build-сообщение идёт **вперёд**: каждый хоп вписывает ответ в свою
+   запись и пересылает тело следующему, а последний (endpoint) сам шлёт
+   `ShortTunnelBuildReply` создателю через reply-туннель
+   (`TransitTunnel.cpp:455-497`). `ReplyHandling`, `handle_build_reply`,
+   `read_reply`, `by_msg_id` и поле `keys` у `ParticipatingTunnel`
+   удалены.
+2. **Хоп применял `TunnelDecryption`, а не `TunnelEncryption`.**
+   `TransitTunnel::EncryptTunnelMsg` (`TransitTunnel.cpp:35-42`) на
+   входящем `TunnelData` вызывает `TunnelEncryption::Encrypt`: создатель
+   накладывал слои через `Decrypt`, и `E_i ∘ D_i = id`. Прежний код
+   делал `decrypt` + `encrypt`, то есть identity: туннель не работал.
+   Теперь одна операция `encrypt_tunnel_data` для всех ролей.
+
+Новое API:
+
+- `BuildNext::{Forward { ident, body }, Reply { ident, tunnel_id, message }}`
+  — что делать с телом после нашего хопа;
+- `BuildHandling::{Accepted, Rejected}` вместо тела ответа отдают
+  `send_msg_id` и `next`;
+- `build_reply_message(msg_id, &ShortTunnelBuildBody) -> Result<I2npMessage>`
+  — публичный конструктор `ShortTunnelBuildReply`.
+
+Записи поздних хопов в исходном теле не адресуемы: создатель
+пред-расшифровывает их ключами ранних хопов (`Tunnel::Build`), и
+`find_record_for` находит только запись первого хопа. Тест
+`later_records_open_only_after_previous_hop` это фиксирует.
+
+## Тесты
+
+`tests/tunnel_participating.rs`:
+
+- построение: `outbound_build_goes_forward_and_endpoint_replies`,
+  `single_hop_is_endpoint_and_replies_to_creator`,
+  `inbound_last_hop_forwards_to_creator`;
+- отказы/дубли: `rejection_keeps_forwarding_and_creator_sees_code`,
+  `duplicate_receive_tunnel_is_rejected`,
+  `transit_without_next_tunnel_is_rejected`,
+  `zero_receive_tunnel_is_rejected`, `expired_request_is_rejected`;
+- `TunnelData`: `transit_reencrypts_and_endpoint_delivers`,
+  `tunnel_data_for_unknown_tunnel_is_ignored`;
+- прочее: `foreign_record_is_not_ours_and_body_is_untouched`,
+  `later_records_open_only_after_previous_hop`,
+  `expired_tunnel_is_cleaned_up`, `accepted_reply_carries_configured_bandwidth`.
+
+`cargo clippy --all-targets` чист; `cargo test --all-targets` зелёный
+(флап `ntcp2_pool::pool_connect_to_uses_explicit_address` при
+параллельном прогоне перезапускается файлом отдельно).
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -n "handle_build_request\|handle_tunnel_data\|BuildNext\|build_reply_message" -B3 -A15 src/tunnel_participating.rs
+grep -rn "TunnelParticipation\|TunnelDataAction\|BuildHandling" src
+grep -n "ShortTunnelBuild\|TunnelData" -B3 -A20 src/router_context.rs
+grep -n "fn tick" -A40 src/router.rs
+
+# эталон i2pd
+grep -n "HandleShortTransitTunnelBuildMsg" -A80 /home/u_uu/FOR_LLM/libi2pd/TransitTunnel.cpp
+grep -n "TransitTunnelParticipant::HandleTunnelDataMsg\|TransitTunnelEndpoint::HandleTunnelDataMsg\|TransitTunnelGateway::HandleTunnelDataMsg" -A25 /home/u_uu/FOR_LLM/libi2pd/TransitTunnel.cpp
+grep -n "PostTunnelData\|ProcessTunnelDataMsg" -A25 /home/u_uu/FOR_LLM/libi2pd/Tunnel.cpp
+```
+
+## Остаётся
+
+- Подключить `TunnelParticipation` к `RouterContext`/`Router`:
+  `ShortTunnelBuild`/`ShortTunnelBuildReply`/`TunnelData` из I2NP-цикла,
+  `cleanup` в `Router::tick`, отправка `BuildNext` через транспорт.
+- Variable-tunnel-build (`BuildHandling` пока только short).
+- Учёт нагрузки/приоритетов при отказе: сейчас единственная причина —
+  «нет места» (`BuildRetCode::Bandwidth`); i2pd считает congestion
+  (`TransitTunnel.cpp:355-377`).
+- `IBGWHandler`-логика выбора локальной доставки: `TunnelDataAction::Delivered`
+  пока отдаёт блоки вызывающему.
+- Прежние крупные пункты (профили/uptime/`IsEligibleFloodfill`,
+  `SetUnreachable`, congestion-обновления RI) — см. итерацию 10.

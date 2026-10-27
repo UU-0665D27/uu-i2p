@@ -14,28 +14,39 @@
 //! |-------|------|---------------------------|
 //! | `is_gateway` | [`TunnelRole::InboundGateway`] | снимаем свой слой, отдаём I2NP наружу |
 //! | `is_endpoint` | [`TunnelRole::OutboundEndpoint`] | снимаем свой слой, отдаём I2NP себе |
-//! | ни то, ни другое | [`TunnelRole::Transit`] | снимаем свой слой и **зашифровываем обратно** |
+//! | ни то, ни другое | [`TunnelRole::Transit`] | снимаем свой слой и пересылаем дальше |
 //!
-//! Ключевой момент: транзитный хоп обязан снять слой и наложить его
-//! заново ([`crate::TunnelLayerChain`] этого не умеет — она только
-//! расшифровывает). Перешифровка заодно перемешивает IV, поэтому
-//! хоп не может сопоставить входящее сообщение с исходящим.
+//! Ключевой момент: на входе хоп применяет **`TunnelEncryption::Encrypt`**
+//! (а не `Decrypt`), как `TransitTunnel::EncryptTunnelMsg`
+//! (`TransitTunnel.cpp:35-42`). Создатель туннеля накладывал слои
+//! `TunnelDecryption::Decrypt` в обратном порядке, и `Encrypt` хопа
+//! снимает ровно его слой — заодно перемешивая IV, поэтому хоп не
+//! может сопоставить входящее сообщение с исходящим. Для транзитного
+//! хопа это единственная операция: отдельной «перешифровки» нет.
 //!
 //! ## Порядок слоёв
 //!
-//! Отправитель накладывает слои в порядке `k_n, k_{n-1}, ..., k_1`
-//! (последний хоп — самый внутренний). Хоп `i` снимает `k_i` и
-//! накладывает `k_i` заново, поэтому наши действия симметричны для
-//! всех трёх ролей и сводятся к одному `decrypt_tunnel_data`.
+//! Создатель накладывает слои `D` от последнего хопа к первому, так
+//! что слой первого хопа — самый внешний. Каждый хоп `i` применяет
+//! `E_i`; `E_i ∘ D_i = id`, поэтому после хопа `i` остаются только
+//! слои хопов `i+1..n`, а endpoint получает открытый текст (или, для
+//! inbound-туннеля, — слои, которые снимет владелец
+//! [`crate::TunnelLayerChain`]).
 //!
 //! ## Ответ на построение
 //!
-//! Запрос приходит по туннелю от предыдущего хопа, ответ уходит туда
-//! же. Хоп помнит `send_msg_id` из своей записи и `reply_ident` —
-//! ident отправителя (его знает транспортный слой, в wire-формате
-//! его нет). Наш индекс записи (`record_index`) позволяет и при
-//! запросе, и при ответе сразу попасть в свою запись, не перебирая
-//! все.
+//! В I2P сообщение `ShortTunnelBuild` идёт **вперёд** по цепочке хопов:
+//! каждый хоп расшифровывает свою запись, вписывает в неё ответ и
+//! отправляет тело следующему (`TransitTunnel.cpp:489-497`). Последний
+//! хоп (endpoint) вместо пересылки шлёт `ShortTunnelBuildReply` создателю
+//! через reply-туннель (`TransitTunnel.cpp:455-486`). Поэтому
+//! [`BuildHandling`] возвращает готовое следующее действие
+//! ([`BuildNext`]): переслать тело дальше или отправить ответ создателю.
+//! Создатель разбирает итоговое тело
+//! [`crate::process_short_build_reply`].
+//!
+//! Хоп помнит `send_msg_id` из своей записи — он становится `msg_id`
+//! пересылаемого сообщения (так же в `TransitTunnel.cpp:495`).
 //!
 //! ## Чего здесь нет
 //!
@@ -63,16 +74,13 @@ use crate::i2np::{I2npHeader, I2npMessageType};
 use crate::i2np_message::I2npMessage;
 use crate::short_tunnel_build::ShortTunnelBuildBody;
 use crate::tag::IdentHash;
-use crate::tunnel_build_crypto::{
-    RecordKeys, apply_reply_layer, decrypt_reply_record, decrypt_short_request,
-    encrypt_reply_records,
-};
+use crate::tunnel_build_crypto::{RecordKeys, decrypt_short_request, encrypt_reply_records};
 use crate::tunnel_build_record::{
     BuildOptions, BuildRetCode, OPTION_AVAILABLE_BANDWIDTH, ShortBuildRequestRecord,
     ShortBuildResponseRecord,
 };
 use crate::tunnel_fragments::TunnelMessageBlock;
-use crate::tunnel_layer::{TunnelDecryption, TunnelEncryption};
+use crate::tunnel_layer::TunnelEncryption;
 use crate::tunnel_messages::TunnelDataBody;
 use crate::tunnel_reassembly::FragmentReassembler;
 
@@ -145,6 +153,33 @@ pub enum TunnelDataAction {
     Pending,
 }
 
+/// Куда уходит build-сообщение после обработки нашим хопом.
+///
+/// Повторяет ветвление `HandleShortTransitTunnelBuildMsg`
+/// (`TransitTunnel.cpp:455-497`): последний хоп (endpoint) отправляет
+/// `ShortTunnelBuildReply` создателю через reply-туннель, остальные
+/// пересылают тело дальше как `ShortTunnelBuild`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildNext {
+    /// Не последний хоп: тело уходит следующему как `ShortTunnelBuild`
+    /// с `msg_id = send_msg_id`.
+    Forward {
+        /// Следующий хоп.
+        ident: IdentHash,
+        /// Тело с уже вписанным нашим ответом.
+        body: ShortTunnelBuildBody,
+    },
+    /// Последний хоп: готовый `ShortTunnelBuildReply`.
+    Reply {
+        /// Роутер, на котором находится reply-туннель создателя.
+        ident: IdentHash,
+        /// Tunnel ID reply-туннеля.
+        tunnel_id: u32,
+        /// Сообщение с заголовком `ShortTunnelBuildReply`.
+        message: I2npMessage,
+    },
+}
+
 /// Результат [`TunnelParticipation::handle_build_request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildHandling {
@@ -152,44 +187,23 @@ pub enum BuildHandling {
     NotOurs,
     /// Туннель принят, ответ зашифрован на месте.
     Accepted {
-        /// Тело ответа.
-        reply: ShortTunnelBuildBody,
-        /// `msg_id`, под которым уходит ответ (из нашей записи).
+        /// `msg_id` пересылаемого сообщения (из нашей записи).
         send_msg_id: u32,
         /// Tunnel ID, на котором мы принимаем.
         receive_tunnel: u32,
         /// Наша роль в этом туннеле.
         role: TunnelRole,
+        /// Что делать с телом дальше.
+        next: BuildNext,
     },
     /// Отказ, ответ тоже зашифрован на месте.
     Rejected {
-        /// Тело ответа.
-        reply: ShortTunnelBuildBody,
-        /// `msg_id`, под которым уходит ответ.
+        /// `msg_id` пересылаемого сообщения.
         send_msg_id: u32,
         /// Причина отказа.
         code: BuildRetCode,
-    },
-}
-
-/// Результат [`TunnelParticipation::handle_build_reply`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplyHandling {
-    /// Ответ не наш.
-    NotOurs,
-    /// Мы — последний хоп: ответ наш, запись расшифрована.
-    Delivered {
-        /// Tunnel ID, на котором мы работаем.
-        receive_tunnel: u32,
-        /// Содержимое ответа.
-        response: ShortBuildResponseRecord,
-    },
-    /// Мы — промежуточный хоп: ответ переслан создателю.
-    Forward {
-        /// Кому пересылать (`reply_ident`).
-        ident: IdentHash,
-        /// Готовое I2NP-сообщение с `ShortTunnelBuildReply`.
-        message: I2npMessage,
+        /// Что делать с телом дальше.
+        next: BuildNext,
     },
 }
 
@@ -205,8 +219,6 @@ pub struct ParticipatingTunnel {
     role: TunnelRole,
     created_ms: u64,
     expires_ms: u64,
-    keys: RecordKeys,
-    decryption: TunnelDecryption,
     encryption: TunnelEncryption,
     reassembler: FragmentReassembler,
 }
@@ -215,7 +227,7 @@ impl ParticipatingTunnel {
     /// Собирает туннель из расшифрованной записи и её ключей.
     fn new(
         request: &ShortBuildRequestRecord,
-        keys: RecordKeys,
+        keys: &RecordKeys,
         record_index: usize,
         reply_ident: IdentHash,
         role: TunnelRole,
@@ -231,9 +243,7 @@ impl ParticipatingTunnel {
             role,
             created_ms: now_ms,
             expires_ms: tunnel_expiry_ms(request),
-            decryption: TunnelDecryption::new(&keys.layer_key, &keys.iv_key),
             encryption: TunnelEncryption::new(&keys.layer_key, &keys.iv_key),
-            keys,
             reassembler: FragmentReassembler::new(),
         }
     }
@@ -323,9 +333,9 @@ impl ParticipatingTunnel {
         if msg.tunnel_id != self.receive_tunnel {
             return Err(I2PError::Malformed("tunnel data: wrong receive tunnel"));
         }
-        let plain = self.decryption.decrypt_tunnel_data(msg)?;
+        let plain = self.encryption.encrypt_tunnel_data(msg)?;
         if self.role.re_encrypts() {
-            let mut out = self.encryption.encrypt_tunnel_data(&plain)?;
+            let mut out = plain;
             out.tunnel_id = self.next_tunnel;
             let message = I2npMessage::new(I2npMessageType::TunnelData, out.to_buffer());
             trace!(
@@ -358,20 +368,6 @@ impl ParticipatingTunnel {
             }
         }
     }
-
-    /// Читает нашу запись из тела ответа и возвращает её в
-    /// «слоёном» виде, чтобы предыдущий хоп её снял.
-    fn read_reply(&self, body: &mut ShortTunnelBuildBody) -> Result<ShortBuildResponseRecord> {
-        let record = body
-            .records
-            .get_mut(self.record_index)
-            .ok_or(I2PError::Malformed(
-                "tunnel build reply: record index out of range",
-            ))?;
-        let response = decrypt_reply_record(&self.keys, self.record_index, record)?;
-        apply_reply_layer(&self.keys.reply_key, self.record_index, record)?;
-        Ok(response)
-    }
 }
 
 /// Абсолютный момент истечения туннеля из полей записи.
@@ -384,8 +380,15 @@ fn tunnel_expiry_ms(request: &ShortBuildRequestRecord) -> u64 {
         + u64::from(request.request_expiration_secs) * 1_000
 }
 
-/// Завернулывает тело ответа в I2NP-сообщение с заданным `msg_id`.
-fn reply_message(msg_id: u32, body: &ShortTunnelBuildBody) -> Result<I2npMessage> {
+/// Заворачивает тело ответа в I2NP-сообщение с заданным `msg_id`.
+///
+/// Так последний хоп отправляет `ShortTunnelBuildReply` создателю
+/// (`TransitTunnel.cpp:467`).
+///
+/// # Errors
+///
+/// [`I2PError::Malformed`], если payload не влезает в `u16` длину.
+pub fn build_reply_message(msg_id: u32, body: &ShortTunnelBuildBody) -> Result<I2npMessage> {
     let payload = body.to_buffer()?;
     let size = u16::try_from(payload.len())
         .map_err(|_| I2PError::Malformed("tunnel build reply: payload too large"))?;
@@ -396,14 +399,11 @@ fn reply_message(msg_id: u32, body: &ShortTunnelBuildBody) -> Result<I2npMessage
 /// Реестр туннелей, в которых мы участвуем.
 ///
 /// Соответствует `TransitTunnels` в i2pd: хранит туннели по
-/// `receive_tunnel` и, дополнительно, индекс по `send_msg_id`
-/// (`m_BuildRecordIdx` + `m_SendMsgID` в `TunnelInfo`), чтобы ответ
-/// находился за `O(1)`.
+/// `receive_tunnel`.
 pub struct TunnelParticipation {
     our_ident: IdentHash,
     static_keys: I2PX25519Keys,
     tunnels: HashMap<u32, ParticipatingTunnel>,
-    by_msg_id: HashMap<u32, u32>,
     available_bandwidth_kb: u32,
     max_tunnels: usize,
 }
@@ -421,7 +421,6 @@ impl TunnelParticipation {
             our_ident,
             static_keys,
             tunnels: HashMap::new(),
-            by_msg_id: HashMap::new(),
             available_bandwidth_kb: DEFAULT_AVAILABLE_BANDWIDTH_KB,
             max_tunnels: MAX_PARTICIPATING_TUNNELS,
         }
@@ -505,6 +504,22 @@ impl TunnelParticipation {
         };
         encrypt_reply_records(&keys, index, &response, &mut body.records)?;
 
+        // Дальше тело идёт либо следующему хопу, либо (если мы
+        // endpoint) возвращается создателю через reply-туннель —
+        // `TransitTunnel.cpp:455-497`.
+        let next = if request.is_endpoint {
+            BuildNext::Reply {
+                ident: request.next_ident,
+                tunnel_id: request.next_tunnel,
+                message: build_reply_message(send_msg_id, body)?,
+            }
+        } else {
+            BuildNext::Forward {
+                ident: request.next_ident,
+                body: body.clone(),
+            }
+        };
+
         if let Some(code) = reject {
             debug!(
                 receive_tunnel = request.receive_tunnel,
@@ -512,22 +527,21 @@ impl TunnelParticipation {
                 "participation: build request rejected"
             );
             return Ok(BuildHandling::Rejected {
-                reply: body.clone(),
                 send_msg_id,
                 code,
+                next,
             });
         }
 
         let receive_tunnel = request.receive_tunnel;
-        let tunnel = ParticipatingTunnel::new(&request, keys, index, *from, role, now_ms);
+        let tunnel = ParticipatingTunnel::new(&request, &keys, index, *from, role, now_ms);
         self.tunnels.insert(receive_tunnel, tunnel);
-        self.by_msg_id.insert(send_msg_id, receive_tunnel);
         log_accepted(role, receive_tunnel, request.next_tunnel);
         Ok(BuildHandling::Accepted {
-            reply: body.clone(),
             send_msg_id,
             receive_tunnel,
             role,
+            next,
         })
     }
 
@@ -583,55 +597,6 @@ impl TunnelParticipation {
         tunnel.handle_tunnel_data(msg, now_ms).map(Some)
     }
 
-    /// Обрабатывает `ShortTunnelBuildReply`.
-    ///
-    /// `from` — ident отправителя ответа. Если это мы сами, значит мы
-    /// были последним хопом и ответ наш; иначе ответ пересылается
-    /// создателю туннеля.
-    ///
-    /// # Errors
-    ///
-    /// Ошибки [`ShortBuildResponseRecord::from_plaintext`] и
-    /// [`apply_reply_layer`].
-    pub fn handle_build_reply(
-        &mut self,
-        from: &IdentHash,
-        body: &mut ShortTunnelBuildBody,
-        msg_id: u32,
-    ) -> Result<ReplyHandling> {
-        let Some(receive_tunnel) = self.by_msg_id.get(&msg_id).copied() else {
-            trace!(msg_id, "participation: build reply is not ours");
-            return Ok(ReplyHandling::NotOurs);
-        };
-        let Some(tunnel) = self.tunnels.get(&receive_tunnel) else {
-            // by_msg_id мог остаться от вычищенного туннеля.
-            self.by_msg_id.remove(&msg_id);
-            return Ok(ReplyHandling::NotOurs);
-        };
-        let response = tunnel.read_reply(body)?;
-
-        if from == &self.our_ident {
-            debug!(
-                receive_tunnel,
-                ret = ?response.ret,
-                "participation: build reply reached the last hop"
-            );
-            return Ok(ReplyHandling::Delivered {
-                receive_tunnel,
-                response,
-            });
-        }
-
-        let ident = tunnel.reply_ident();
-        let message = reply_message(msg_id, body)?;
-        trace!(
-            receive_tunnel,
-            reply_ident = %ident.to_base64(),
-            "participation: build reply forwarded to creator"
-        );
-        Ok(ReplyHandling::Forward { ident, message })
-    }
-
     /// Вычищает истёкшие туннели.
     ///
     /// # Returns
@@ -648,9 +613,7 @@ impl TunnelParticipation {
             return Vec::new();
         }
         for id in &expired {
-            if let Some(tunnel) = self.tunnels.remove(id) {
-                self.by_msg_id.remove(&tunnel.send_msg_id);
-            }
+            self.tunnels.remove(id);
         }
         debug!(
             removed = expired.len(),
