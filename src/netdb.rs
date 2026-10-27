@@ -21,15 +21,16 @@
 //! - **Persist на диск**: i2pd хранит netDb в `netDb/r*/routerInfo-*.dat`
 //!   и перезагружает при старте. У нас — только память, caller сам
 //!   решает, что сохранять.
-//! - **Лимит размера и автоэвикция**: у i2pd есть `m_RouterInfos` с
-//!   проверкой `IsUnreachable` и `MAX_NUM_ROUTERS`. У нас — без
-//!   лимита, но есть [`NetDb::retain`], чтобы caller мог чистить
-//!   вручную по своему критерию.
+//! - **Лимит размера и автоэвикция**: у i2pd есть `MAX_NUM_ROUTERS` и
+//!   периодическая очистка `ExpireRouterInfos`. У нас — без лимита, но
+//!   есть [`NetDb::retain`], чтобы caller мог чистить вручную по своему
+//!   критерию.
 //! - **Недостижимость по профилю пира**: i2pd помечает RI недостижимым,
 //!   если профиль пира это говорит (`NetDb::SetUnreachable`,
 //!   `NetDb.cpp:704`), и снимает флаг на обновлении RI. У нас профилей
 //!   нет, поэтому признак считается из самого RI
-//!   ([`RouterInfo::is_unreachable`]); см. [`Reachability`].
+//!   ([`RouterInfo::is_unreachable`]); см. [`Reachability`]. Проверка
+//!   на вставке из сети — [`NetDb::add_router_info`].
 //! - **Floodfill-подмножество**: отдельного индекса нет, `floodfills()`
 //!   фильтрует по `is_floodfill()`. Когда floodfill'ов станет много,
 //!   можно добавить отдельный `HashSet` — сейчас преждевременно.
@@ -173,6 +174,34 @@ struct ExploratorySelection {
     updated_ms: Option<u64>,
 }
 
+/// Результат [`NetDb::add_router_info`].
+///
+/// В i2pd `NetDb::AddRouterInfo` возвращает флаг `updated`, а «не
+/// положили» выражается `nullptr`/отсутствием записи. Явный enum нужен
+/// вызывающему, чтобы отличить «просто старая версия» от «отвергнут
+/// недостижимый»: это разные записи в логе и разные
+/// [`crate::router_context::StoreHandling`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    /// Записи не было, RI добавлен.
+    Inserted,
+    /// Запись заменена более свежим RI.
+    Updated,
+    /// RI не новее имеющегося — хранилище не изменилось.
+    Stale,
+    /// RI недостижим ([`Reachability`]): новый не принят, а обновление
+    /// удалило существующую запись.
+    Rejected,
+}
+
+impl InsertOutcome {
+    /// Изменилось ли хранилище.
+    #[must_use]
+    pub const fn is_changed(self) -> bool {
+        matches!(self, Self::Inserted | Self::Updated)
+    }
+}
+
 /// Хранилище `RouterInfo` других роутеров.
 ///
 /// ## Инварианты
@@ -273,13 +302,11 @@ impl NetDb {
     /// монотонно растёт при каждой публикации, а байты могут отличаться
     /// от порядка полей в `RouterInfo` (см. i2pd `RouterInfo::IsNewer`).
     ///
-    /// Недостижимые RI тоже принимаются: в i2pd новая запись с
-    /// `IsUnreachable`/без валидных адресов не попадает в netDb вообще
-    /// (`NetDb.cpp:315`), а обновление существующей — выкидывает её
-    /// (`NetDb.cpp:272`). У нас проверка живёт в выборе
-    /// ([`Self::is_reachable`]), чтобы вызывающий мог посмотреть, что
-    /// именно отвергнуто; — TODO(floodfill): повторить и отказ на
-    /// вставке, когда все источники RI будут давать валидные адреса.
+    /// Недостижимые RI принимаются: это «сырая» вставка в мапу, как
+    /// `m_RouterInfos.insert` в i2pd. Проверку достижимости делает
+    /// [`Self::add_router_info`] — путь, которым RI приходят из сети.
+    /// Сырая вставка нужна и тестам, и прямой загрузке netDb с диска,
+    /// где запись уже прошла проверку раньше.
     ///
     /// Свежесть `timestamp`'а здесь **не** проверяется: `insert` — это
     /// низкоуровневое хранилище (им пользуются тесты и прямая загрузка
@@ -299,6 +326,47 @@ impl NetDb {
             self.entries.insert(ident, ri);
             true
         }
+    }
+
+    /// Принимает `RouterInfo`, пришедший из сети.
+    ///
+    /// Порт ветки достижимости из `NetDb::AddRouterInfo`
+    /// (`NetDb.cpp:255-372`); проверку `timestamp`'а i2pd делает там же,
+    /// но у нас она живёт в
+    /// [`crate::router_context::RouterContext::handle_database_store`]
+    /// (там же, где правило про uptime, — см. `notes/todo`).
+    ///
+    /// - новый RI без валидных адресов/с чужим `netId` не кладём вовсе
+    ///   (`NetDb.cpp:315`: `!r->IsUnreachable () && r->HasValidAddresses ()`);
+    /// - обновление, которое принесло недостижимый RI, **удаляет**
+    ///   запись целиком (`NetDb.cpp:272-284`) — как и обновление RI из
+    ///   будущего;
+    /// - недостижимый RI, который не новее имеющегося, ничего не
+    ///   трогает: i2pd сначала проверяет `IsNewer`, потом достижимость.
+    ///
+    /// Правило «флудфилл без профиля не считается настоящим»
+    /// (`NetDb.cpp:297`) не переносим: профилей пиров у нас нет.
+    pub fn add_router_info(&mut self, ri: FullRouterInfo) -> InsertOutcome {
+        let ident = *ri.ident_hash();
+        let reachable = self.is_reachable(&ri);
+
+        if let Some(existing) = self.entries.get(&ident) {
+            if ri.body().timestamp <= existing.body().timestamp {
+                return InsertOutcome::Stale;
+            }
+            if !reachable {
+                self.entries.remove(&ident);
+                return InsertOutcome::Rejected;
+            }
+            self.entries.insert(ident, ri);
+            return InsertOutcome::Updated;
+        }
+
+        if !reachable {
+            return InsertOutcome::Rejected;
+        }
+        self.entries.insert(ident, ri);
+        InsertOutcome::Inserted
     }
 
     /// Возвращает RI по `IdentHash`.

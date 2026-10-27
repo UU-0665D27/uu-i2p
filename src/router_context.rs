@@ -52,7 +52,9 @@ use crate::{
     i2np_message::{I2npBody, I2npMessage},
     ident_metrics::create_routing_key,
     lsdb::{Lsdb, LsdbOutcome},
-    netdb::{NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MAX_EXPIRATION_TIMEOUT, NetDb},
+    netdb::{
+        InsertOutcome, NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MAX_EXPIRATION_TIMEOUT, NetDb,
+    },
     netdb_requests::{NetDbRequests, SendAction},
     router_info::FullRouterInfo,
     timestamp::{date_string, now_s},
@@ -76,12 +78,15 @@ pub enum StoreHandling {
     Updated(IdentHash),
     /// RI уже был, и сохранённый timestamp не меньше нового.
     Stale(IdentHash),
-    /// RI отброшен как негодный по времени: `timestamp` из будущего
-    /// (дальше [`crate::netdb::NETDB_EXPIRATION_TIMEOUT_THRESHOLD`]) или
-    /// старше [`crate::netdb::NETDB_MAX_EXPIRATION_TIMEOUT`].
+    /// RI отброшен как негодный: недостижим по правилам [`crate::netdb::Reachability`]
+    /// (нет валидных адресов, чужой `netId`, нет `router.version`) или
+    /// негоден по времени — `timestamp` из будущего (дальше
+    /// [`crate::netdb::NETDB_EXPIRATION_TIMEOUT_THRESHOLD`]) либо старше
+    /// [`crate::netdb::NETDB_MAX_EXPIRATION_TIMEOUT`].
     ///
-    /// i2pd `NetDb::AddRouterInfo` (`NetDb.cpp:315-319`, `270-284`): в
-    /// обоих случаях пишет `warn` и не держит запись.
+    /// i2pd `NetDb::AddRouterInfo` (`NetDb.cpp:315-319`, `270-284`): во
+    /// всех случаях пишет `warn` и не держит запись; если запись уже
+    /// была, недостижимое/«из будущего» обновление её удаляет.
     Rejected(IdentHash),
     /// `LeaseSet` впервые сохранён в [`crate::lsdb::Lsdb`].
     LeaseSetInserted(IdentHash),
@@ -711,7 +716,9 @@ impl RouterContext {
     ///   [`FullRouterInfo`], кладёт в `netdb` (с учётом timestamp'а);
     ///   RI из будущего или старше `NETDB_MAX_EXPIRATION_TIMEOUT`
     ///   отбрасывается [`StoreHandling::Rejected`] — как в
-    ///   `NetDb::AddRouterInfo` (`NetDb.cpp:315-319`);
+    ///   `NetDb::AddRouterInfo` (`NetDb.cpp:315-319`); недостижимые RI
+    ///   (нет валидных адресов, чужой `netId`, нет `router.version`)
+    ///   отбрасывает [`NetDb::add_router_info`];
     /// - `LeaseSet` (тип 1) и `LeaseSet2` (тип 3) → если мы флудфилл,
     ///   проверяет и кладёт в [`crate::lsdb::Lsdb`]; не флудфилл —
     ///   [`StoreHandling::LeaseSetIgnored`], как i2pd («Not Floodfill,
@@ -774,13 +781,13 @@ impl RouterContext {
             return Ok(StoreHandling::Rejected(ident));
         }
 
-        let replaced = self.netdb.insert(ri);
+        let outcome = self.netdb.add_router_info(ri);
 
         // i2pd при обновлении сначала кладёт RI, затем проверяет, не из
         // будущего ли новый `timestamp`, и в этом случае удаляет запись
-        // целиком (`NetDb.cpp:270-284`). Отдельно там есть проверка
-        // `IsUnreachable` — её мы держим в выборе (см. `NetDb::insert`).
-        if replaced && existed_before && Self::ri_is_from_future(timestamp, now) {
+        // целиком (`NetDb.cpp:270-284`). Недостижимость проверяет уже
+        // `NetDb::add_router_info` — там же, где i2pd.
+        if outcome == InsertOutcome::Updated && Self::ri_is_from_future(timestamp, now) {
             self.netdb.remove(&ident);
             self.complete_lookup(&ident);
             warn!(
@@ -798,13 +805,18 @@ impl RouterContext {
         // у нас лежит новее, не отменяет того, что запрос найден.
         self.complete_lookup(&ident);
 
-        if !existed_before {
-            Ok(StoreHandling::Inserted(ident))
-        } else if replaced {
-            Ok(StoreHandling::Updated(ident))
-        } else {
-            Ok(StoreHandling::Stale(ident))
-        }
+        Ok(match outcome {
+            InsertOutcome::Inserted => StoreHandling::Inserted(ident),
+            InsertOutcome::Updated => StoreHandling::Updated(ident),
+            InsertOutcome::Stale => StoreHandling::Stale(ident),
+            InsertOutcome::Rejected => {
+                warn!(
+                    ident = %ident.to_base64(),
+                    "handle_database_store: RouterInfo недостижим, отброшен"
+                );
+                StoreHandling::Rejected(ident)
+            }
+        })
     }
 
     /// `timestamp` RI ушёл в будущее дальше допуска.

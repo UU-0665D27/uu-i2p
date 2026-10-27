@@ -588,3 +588,83 @@ grep -n "CreateRequest" -A20 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
 - Congestion-обновления своего RI (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL`
   = 660 с + разброс 130 с, `RouterContext.cpp:1584-1620`): нужен уровень
   загрузки, которого у нас нет.
+
+---
+
+# Итерация 2026-10-27 (10): отказ недостижимых RI на вставке
+
+## Статус
+
+Порт ветки достижимости `NetDb::AddRouterInfo` (`NetDb.cpp:255-372`):
+недостижимый `RouterInfo` больше не попадает в netDb.
+
+До этого `NetDb::insert` принимал всё подряд, а фильтр жил в выборе
+(`closest_routers`/`closest_floodfills`/`exploratory_*`): RI без адресов
+или с чужим `netId` занимал место в мапе и участвовал в лимитах, хотя
+i2pd такие записи выкидывает сразу.
+
+- `NetDb::add_router_info(ri) -> InsertOutcome` — путь для RI из сети:
+  - новый недостижимый RI не кладём (`NetDb.cpp:315`:
+    `!IsUnreachable () && HasValidAddresses ()`);
+  - обновление, принёсшее недостижимый RI, **удаляет** запись целиком
+    (`NetDb.cpp:272-284`), как и обновление «из будущего»;
+  - недостижимый RI, который не новее имеющегося, ничего не трогает —
+    i2pd сначала проверяет `IsNewer`, потом достижимость;
+- `InsertOutcome` (`Inserted`/`Updated`/`Stale`/`Rejected` + `is_changed`)
+  — явный результат вместо i2pd-флага `updated`: вызывающему нужно
+  отличать «просто старая версия» от «отвергнут недостижимый»;
+- `NetDb::insert` остался «сырой» вставкой в мапу (`m_RouterInfos.insert`)
+  для тестов и будущей загрузки netDb с диска; его доки обновлены;
+- `RouterContext::handle_database_store` перешёл на `add_router_info` и
+  мапит `Rejected` в `StoreHandling::Rejected` с `warn!`.
+  `StoreHandling::Rejected` теперь документирует и недостижимость.
+
+Шов прежний — `netdb::Reachability` (`I2pdReachability` в проде,
+`AcceptAllReachability` для синтетики). Правило «флудфилл без профиля не
+считается настоящим» (`NetDb.cpp:297`) не переносили: профилей пиров нет.
+
+## Тесты
+
+`tests/netdb.rs`: `add_router_info_inserts_reachable`,
+`add_router_info_rejects_unreachable_new_entry`,
+`add_router_info_reports_stale`,
+`add_router_info_removes_entry_on_unreachable_update`,
+`add_router_info_keeps_entry_when_unreachable_is_older`,
+`add_router_info_updates_reachable_newer`.
+
+`tests/router_context.rs`: `handle_database_store_rejects_unreachable_ri`,
+`handle_database_store_unreachable_update_removes_existing`. Заодно
+хелперы `foreign_ri`/`ri_pair` и garlic-тест стали собирать RI с
+`router.version` + `netId` (+ адрес) — иначе они теперь отвергаются на
+вставке.
+
+Живой прогон против стенда i2pd (`/tmp/opencode/iter10-live.log`):
+DatabaseStore=1, `RI в netDb=1` — RI i2pd проходит проверку и не
+отвергается.
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -n "add_router_info\|InsertOutcome" -B3 -A10 src/netdb.rs
+grep -rn "add_router_info\|InsertOutcome" src tests
+grep -n "fn handle_database_store" -A60 src/router_context.rs
+
+# эталон i2pd
+grep -n "bool NetDb::AddRouterInfo" -A70 /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
+grep -n "m_Requests->RequestComplete (ident, r)" -B25 -A5 /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
+```
+
+## Остаётся
+
+- Полная ветка `NetDb::AddRouterInfo` про флудфиллы: `IsEligibleFloodfill`,
+  `NETDB_NUM_FLOODFILLS_THRESHOLD`, `profile->IsReal ()` (`NetDb.cpp:297`) —
+  нужны профили пиров.
+- `NetDb::SetUnreachable` по профилю (`NetDb.cpp:704`) — профилей нет.
+- Свежесть по uptime (`NETDB_CHECK_FOR_EXPIRATION_UPTIME/10`, см.
+  итерации 7 и 9) — нет счётчика uptime.
+- Периодическая очистка netDb `ExpireRouterInfos` (`NETDB_MIN_ROUTERS` =
+  90, uptime > 10 мин) — нужны профили/uptime/транспорты.
+- Congestion-обновления своего RI (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL`
+  = 660 с + разброс 130 с, `RouterContext.cpp:1584-1620`) — нужен уровень
+  загрузки, которого у нас нет.

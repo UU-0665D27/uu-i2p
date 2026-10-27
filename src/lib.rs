@@ -109,7 +109,7 @@ pub use lease_set2::{
 pub use lsdb::{
     LEASE_ENDDATE_THRESHOLD_MS, Lsdb, LsdbEntry, LsdbOutcome, MAX_LS_BUFFER_SIZE, MAX_LSDB_BYTES,
 };
-pub use netdb::{AcceptAllReachability, I2pdReachability, NetDb, Reachability};
+pub use netdb::{AcceptAllReachability, I2pdReachability, InsertOutcome, NetDb, Reachability};
 pub use ntcp2::Ntcp2Local;
 pub use ntcp2_pool::{Ntcp2Pool, Ntcp2Timers, PoolEvent};
 pub use private_keys::I2PPrivateKeys;

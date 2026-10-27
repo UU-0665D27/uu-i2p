@@ -147,6 +147,11 @@ fn foreign_ri(timestamp: u64, ntcp2_pub: &[u8; 32], iv: [u8; 16]) -> FullRouterI
     let body = RouterInfo::builder()
         .timestamp(timestamp)
         .caps(RouterInfoCaps::parse(b"R"))
+        // Без `netId` и `router.version` i2pd-правила достижимости
+        // (`RouterInfo.cpp:508`) пометили бы RI недостижимым, и
+        // `NetDb::add_router_info` отбросил бы его на вставке.
+        .version(970)
+        .net_id(2)
         .add_address(addr)
         .build();
     FullRouterInfo::from_keys(&keys, body).unwrap()
@@ -307,10 +312,14 @@ fn handle_database_store_updates_newer_ri() {
     // и «чуть раньше».
     let body_old = RouterInfo::builder()
         .timestamp(now_ms_plus(0).saturating_sub(2_000))
+        .version(970)
+        .net_id(2)
         .add_address(addr.clone())
         .build();
     let body_new = RouterInfo::builder()
         .timestamp(now_ms_plus(0).saturating_sub(1_000))
+        .version(970)
+        .net_id(2)
         .add_address(addr)
         .build();
     let ri_old = FullRouterInfo::from_keys(&keys, body_old).unwrap();
@@ -348,10 +357,14 @@ fn handle_database_store_stale_is_reported() {
     );
     let body_new = RouterInfo::builder()
         .timestamp(now_ms_plus(0).saturating_sub(1_000))
+        .version(970)
+        .net_id(2)
         .add_address(addr.clone())
         .build();
     let body_old = RouterInfo::builder()
         .timestamp(now_ms_plus(0).saturating_sub(2_000))
+        .version(970)
+        .net_id(2)
         .add_address(addr)
         .build();
     let ri_new = FullRouterInfo::from_keys(&keys, body_new).unwrap();
@@ -386,10 +399,14 @@ fn ri_pair(timestamp_old: u64, timestamp_new: u64) -> (FullRouterInfo, FullRoute
     );
     let body_old = RouterInfo::builder()
         .timestamp(timestamp_old)
+        .version(970)
+        .net_id(2)
         .add_address(addr.clone())
         .build();
     let body_new = RouterInfo::builder()
         .timestamp(timestamp_new)
+        .version(970)
+        .net_id(2)
         .add_address(addr)
         .build();
     (
@@ -462,6 +479,82 @@ fn handle_database_store_updates_to_future_ri_removes_existing() {
     assert!(
         !ctx.netdb().contains(&ident),
         "старая запись должна быть удалена вместе с непригодным обновлением"
+    );
+}
+
+#[test]
+fn handle_database_store_rejects_unreachable_ri() {
+    // i2pd `NetDb::AddRouterInfo` (`NetDb.cpp:315`): новый RI без
+    // валидных адресов не попадает в netDb.
+    let mut ctx = ctx();
+    let keys = I2PPrivateKeys::generate_default().unwrap();
+    let body = RouterInfo::builder()
+        .timestamp(now_ms_plus(0))
+        .version(970)
+        .net_id(2)
+        .build();
+    let ri = FullRouterInfo::from_keys(&keys, body).unwrap();
+    let ident = *ri.ident_hash();
+    let ds = DatabaseStore::new_router_info(ident, &ri.to_buffer().unwrap(), 0, None).unwrap();
+
+    assert_eq!(
+        ctx.handle_database_store(&ds.to_buffer().unwrap()).unwrap(),
+        StoreHandling::Rejected(ident)
+    );
+    assert!(!ctx.netdb().contains(&ident));
+}
+
+#[test]
+fn handle_database_store_unreachable_update_removes_existing() {
+    // i2pd `NetDb.cpp:272-284`: обновление недостижимым RI удаляет
+    // запись целиком — как и обновление «из будущего».
+    let mut ctx = ctx();
+    let keys = I2PPrivateKeys::generate_default().unwrap();
+    let addr = I2PAddress::ntcp2_published(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        1234,
+        I2PTag::from_array([0xAA; 32]),
+        [0x11; 16],
+    );
+    let now = now_ms_plus(0);
+    let live = FullRouterInfo::from_keys(
+        &keys,
+        RouterInfo::builder()
+            .timestamp(now.saturating_sub(2_000))
+            .version(970)
+            .net_id(2)
+            .add_address(addr)
+            .build(),
+    )
+    .unwrap();
+    let dead = FullRouterInfo::from_keys(
+        &keys,
+        RouterInfo::builder()
+            .timestamp(now.saturating_sub(1_000))
+            .version(970)
+            .net_id(2)
+            .build(),
+    )
+    .unwrap();
+    let ident = *live.ident_hash();
+    let ds_live =
+        DatabaseStore::new_router_info(ident, &live.to_buffer().unwrap(), 0, None).unwrap();
+    let ds_dead =
+        DatabaseStore::new_router_info(ident, &dead.to_buffer().unwrap(), 0, None).unwrap();
+
+    assert_eq!(
+        ctx.handle_database_store(&ds_live.to_buffer().unwrap())
+            .unwrap(),
+        StoreHandling::Inserted(ident)
+    );
+    assert_eq!(
+        ctx.handle_database_store(&ds_dead.to_buffer().unwrap())
+            .unwrap(),
+        StoreHandling::Rejected(ident)
+    );
+    assert!(
+        !ctx.netdb().contains(&ident),
+        "недостижимое обновление удаляет запись"
     );
 }
 
@@ -964,6 +1057,14 @@ fn handle_garlic_i2np_roundtrip_with_database_store_clove() {
         .caps(RouterInfoCaps::parse(b"L"))
         .version(970)
         .net_id(2)
+        // Адрес нужен: без него RI недостижим и `handle_database_store`
+        // отвергнет его ещё до вставки в netDb.
+        .add_address(I2PAddress::ntcp2_published(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            1235,
+            I2PTag::from_array([0xCC; 32]),
+            [0x33; 16],
+        ))
         .build();
     let foreign_ri =
         FullRouterInfo::from_keys(&foreign_keys, foreign_body).expect("sign foreign RI");

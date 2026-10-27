@@ -5,7 +5,7 @@ mod tests {
     use uu_i2p::{
         I2PAddress, I2PTag, IdentHash, NetDb,
         ident_metrics::create_routing_key,
-        netdb::xor_distance,
+        netdb::{InsertOutcome, xor_distance},
         private_keys::I2PPrivateKeys,
         router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
         timestamp::date_string,
@@ -142,6 +142,172 @@ mod tests {
         let mut db = NetDb::new();
         assert!(db.insert(ri1));
         assert!(!db.insert(ri2), "equal timestamp must not replace");
+    }
+
+    // ---- add_router_info: проверка достижимости на вставке ---------------
+
+    /// RI того же роутера, что `make_ri`, но без единого адреса.
+    fn unreachable_twin(keys: &I2PPrivateKeys, timestamp: u64, floodfill: bool) -> FullRouterInfo {
+        let caps = if floodfill {
+            RouterInfoCaps::parse(b"fR")
+        } else {
+            RouterInfoCaps::parse(b"R")
+        };
+        let body = RouterInfo::builder()
+            .timestamp(timestamp)
+            .caps(caps)
+            .version(970)
+            .net_id(2)
+            .build();
+        FullRouterInfo::from_keys(keys, body).unwrap()
+    }
+
+    #[test]
+    fn add_router_info_inserts_reachable() {
+        let mut db = NetDb::new();
+        let ri = make_ri(1, 100, false);
+        let h = *ri.ident_hash();
+
+        assert_eq!(db.add_router_info(ri), InsertOutcome::Inserted);
+        assert!(db.contains(&h));
+    }
+
+    #[test]
+    fn add_router_info_rejects_unreachable_new_entry() {
+        // i2pd `NetDb.cpp:315`: новый RI без валидных адресов в netDb не
+        // попадает вовсе.
+        let mut db = NetDb::new();
+        let ri = make_unreachable_ri(100, false);
+        let h = *ri.ident_hash();
+
+        assert_eq!(db.add_router_info(ri), InsertOutcome::Rejected);
+        assert!(!db.contains(&h));
+        assert!(db.is_empty());
+    }
+
+    #[test]
+    fn add_router_info_reports_stale() {
+        let mut db = NetDb::new();
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let addr = I2PAddress::ntcp2_published(
+            "127.0.0.1".parse().unwrap(),
+            9000,
+            I2PTag::from_array([0x11; 32]),
+            [0x22; 16],
+        );
+        let make = |timestamp: u64| {
+            FullRouterInfo::from_keys(
+                &keys,
+                RouterInfo::builder()
+                    .timestamp(timestamp)
+                    .version(970)
+                    .net_id(2)
+                    .add_address(addr.clone())
+                    .build(),
+            )
+            .unwrap()
+        };
+        let h = *make(200).ident_hash();
+        assert_eq!(db.add_router_info(make(200)), InsertOutcome::Inserted);
+        assert_eq!(db.add_router_info(make(100)), InsertOutcome::Stale);
+        assert_eq!(db.get(&h).unwrap().body().timestamp, 200);
+    }
+
+    #[test]
+    fn add_router_info_removes_entry_on_unreachable_update() {
+        // i2pd `NetDb.cpp:272-284`: обновление, принёсшее недостижимый
+        // RI, удаляет запись целиком.
+        let mut db = NetDb::new();
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let addr = I2PAddress::ntcp2_published(
+            "127.0.0.1".parse().unwrap(),
+            9000,
+            I2PTag::from_array([0x11; 32]),
+            [0x22; 16],
+        );
+        let live = FullRouterInfo::from_keys(
+            &keys,
+            RouterInfo::builder()
+                .timestamp(100)
+                .version(970)
+                .net_id(2)
+                .add_address(addr)
+                .build(),
+        )
+        .unwrap();
+        let h = *live.ident_hash();
+        assert_eq!(db.add_router_info(live), InsertOutcome::Inserted);
+
+        let dead = unreachable_twin(&keys, 200, false);
+        assert_eq!(db.add_router_info(dead), InsertOutcome::Rejected);
+        assert!(!db.contains(&h), "недостижимое обновление удаляет запись");
+    }
+
+    #[test]
+    fn add_router_info_keeps_entry_when_unreachable_is_older() {
+        // i2pd сначала проверяет `IsNewer`, и только потом достижимость:
+        // старый недостижимый RI не должен выбивать живую запись.
+        let mut db = NetDb::new();
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let addr = I2PAddress::ntcp2_published(
+            "127.0.0.1".parse().unwrap(),
+            9000,
+            I2PTag::from_array([0x11; 32]),
+            [0x22; 16],
+        );
+        let live = FullRouterInfo::from_keys(
+            &keys,
+            RouterInfo::builder()
+                .timestamp(200)
+                .version(970)
+                .net_id(2)
+                .add_address(addr)
+                .build(),
+        )
+        .unwrap();
+        let h = *live.ident_hash();
+        assert_eq!(db.add_router_info(live), InsertOutcome::Inserted);
+
+        let dead = unreachable_twin(&keys, 100, false);
+        assert_eq!(db.add_router_info(dead), InsertOutcome::Stale);
+        assert!(db.contains(&h), "старая версия запись не трогает");
+    }
+
+    #[test]
+    fn add_router_info_updates_reachable_newer() {
+        let mut db = NetDb::new();
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let addr = I2PAddress::ntcp2_published(
+            "127.0.0.1".parse().unwrap(),
+            9000,
+            I2PTag::from_array([0x11; 32]),
+            [0x22; 16],
+        );
+        let old = FullRouterInfo::from_keys(
+            &keys,
+            RouterInfo::builder()
+                .timestamp(100)
+                .version(970)
+                .net_id(2)
+                .add_address(addr.clone())
+                .build(),
+        )
+        .unwrap();
+        let new = FullRouterInfo::from_keys(
+            &keys,
+            RouterInfo::builder()
+                .timestamp(200)
+                .version(970)
+                .net_id(2)
+                .add_address(addr)
+                .build(),
+        )
+        .unwrap();
+        let h = *old.ident_hash();
+
+        assert_eq!(db.add_router_info(old), InsertOutcome::Inserted);
+        assert_eq!(db.add_router_info(new), InsertOutcome::Updated);
+        assert_eq!(db.get(&h).unwrap().body().timestamp, 200);
     }
 
     #[test]
