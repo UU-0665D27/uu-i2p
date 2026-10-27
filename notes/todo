@@ -206,8 +206,7 @@ grep -n "CreateRoutingKey" -A10 /home/u_uu/FOR_LLM/libi2pd/IdentMetrics.cpp
 ## Остаётся
 
 - ~~Разброс интервала публикации RI (105 с)~~ — сделано в итерации 4.
-- `DeliveryStatus` внутри garlic-clove'а (не прямым I2NP) —
-  `RouterContext::process_local_clove` пока только логирует.
+- ~~`DeliveryStatus` внутри garlic-clove'а~~ — сделано в итерации 6.
 - Пересылка `DatabaseLookup`, когда мы не флудфилл (нужны туннели).
 - `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
   i2pd при низком success rate туннелей дополнительно требует профиль
@@ -255,8 +254,7 @@ grep -n "ROUTER_INFO_PUBLISH_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/RouterContext.
 
 ## Остаётся
 
-- `DeliveryStatus` внутри garlic-clove'а (не прямым I2NP) —
-  `RouterContext::process_local_clove` пока только логирует.
+- ~~`DeliveryStatus` внутри garlic-clove'а~~ — сделано в итерации 6.
 - Пересылка `DatabaseLookup`, когда мы не флудфилл (нужны туннели).
 - `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
   i2pd при низком success rate туннелей дополнительно требует профиль
@@ -305,8 +303,66 @@ grep -n "MANAGE_REQUESTS_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.h
 
 ## Остаётся
 
-- `DeliveryStatus` внутри garlic-clove'а (не прямым I2NP) —
-  `RouterContext::process_local_clove` пока только логирует.
+- ~~`DeliveryStatus` внутри garlic-clove'а~~ — сделано в итерации 6.
+- Пересылка `DatabaseLookup`, когда мы не флудфилл (нужны туннели).
+- `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
+  i2pd при низком success rate туннелей дополнительно требует профиль
+  `IsReal`; у нас профилей пока нет.
+- Разброс интервала congestion-обновлений
+  (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL_VARIANCE` = 130 с) — самого
+  congestion-обновления у нас ещё нет.
+- Разброс интервала exploratory-запросов (`EXPLORATORY_REQUEST_INTERVAL`
+  = 55 с, `_VARIANCE` = 170 с, `NetDbRequests.h:32-33`) — у нас нет
+  исходящих exploratory-запросов, только ответы на входящие.
+
+---
+
+# Итерация 2026-10-27 (6): `DeliveryStatus` из garlic-clove'а
+
+## Статус
+
+i2pd `RouterContext::HandleCloveI2NPMessage` (`RouterContext.cpp:1275`)
+прогоняет локальный clove через общий `HandleI2NPMessage`, поэтому
+`DeliveryStatus` из garlic'а попадает в
+`RouterContext::ProcessDeliveryStatusMessage` — в ту же сверку с токеном
+публикации RI, что и прямой I2NP. У нас сверка живёт в `Router`, а
+destination-ветка garlic — в `RouterContext`, поэтому статусы
+передаются через шов:
+
+- `RouterContext::pending_delivery_status: Vec<u32>` — `msg_id`
+  локальных `DeliveryStatus`-clove'ов; наполняется в
+  `process_local_clove`, забирается `take_pending_delivery_status()`;
+- `Router::handle_garlic` после `context.handle_garlic` забирает их и
+  отдаёт в новую `Router::confirm_delivery_status(from, msg_id)` (тело
+  прежнего `handle_delivery_status` без разбора payload'а).
+
+Роутерный garlic (`Noise_N`) не затронут: там clove'ы и раньше
+возвращались как `I2npMessage` и шли через общий `handle_message`, так
+что `DeliveryStatus` работал.
+
+Тесты:
+- `tests/router_context.rs::garlic_clove_delivery_status_is_surfaced_to_router`
+  — `msg_id` доходит до `take_pending_delivery_status`, повторный забор
+  пуст;
+- `tests/router.rs::garlic_clove_delivery_status_confirms_publish` —
+  подтверждение из clove'а снимает ожидание, по таймауту переотправки
+  нет.
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -rn "pending_delivery_status\|confirm_delivery_status" src tests
+grep -n "fn handle_garlic" -A45 src/router.rs
+grep -n "I2npMessageType::DeliveryStatus" -A15 src/router_context.rs
+
+# эталон i2pd
+grep -n "HandleCloveI2NPMessage" -A15 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
+grep -n "PostDeliveryStatusMessage" -A25 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
+```
+
+## Остаётся
+
 - Пересылка `DatabaseLookup`, когда мы не флудфилл (нужны туннели).
 - `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
   i2pd при низком success rate туннелей дополнительно требует профиль

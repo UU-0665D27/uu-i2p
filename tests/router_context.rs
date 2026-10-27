@@ -1418,3 +1418,64 @@ fn flood_targets_add_next_day_for_leaseset_at_5_minutes() {
     let unique: HashSet<IdentHash> = targets.iter().copied().collect();
     assert_eq!(unique.len(), targets.len(), "дублей быть не должно");
 }
+
+#[test]
+fn garlic_clove_delivery_status_is_surfaced_to_router() {
+    // i2pd `HandleCloveI2NPMessage` (`RouterContext.cpp:1275`) гонит clove
+    // через общий `HandleI2NPMessage`, поэтому `DeliveryStatus` из
+    // destination-garlic'а попадает в `ProcessDeliveryStatusMessage` —
+    // ту же сверку с токеном публикации RI. У нас сверка в `Router`,
+    // поэтому контекст обязан отдать `msg_id` наружу.
+    use uu_i2p::crypto::I2PX25519Keys;
+    use uu_i2p::delivery_status::DeliveryStatus;
+    use uu_i2p::ecies_destination::EciesGarlicDestination;
+    use uu_i2p::garlic_block::{EciesDelivery, EciesGarlicClove};
+    use uu_i2p::garlic_body::GarlicBody;
+    use uu_i2p::i2np::I2npMessageType;
+
+    let mut bob_ctx = minimal_ctx();
+    let bob_ecies_pub = *bob_ctx.ecies().local_static_public();
+    let alice_static = I2PX25519Keys::generate();
+    let mut alice = EciesGarlicDestination::new(alice_static);
+
+    // Alice → Bob: NS, Bob отвечает NSR, сессия у Alice становится
+    // Established — без этого `send_blocks` не зашифрует clove.
+    let ns_ecies = alice.send_blocks(bob_ecies_pub, NO_ACK_TIME, &[]).unwrap();
+    let request_envelope = GarlicBody::new(ns_ecies).to_buffer().unwrap();
+    let nsr_reply = bob_ctx
+        .handle_garlic(&request_envelope)
+        .unwrap()
+        .expect("Bob returns NSR");
+    let nsr_envelope = GarlicBody::from_buffer(nsr_reply.message.payload()).unwrap();
+    alice
+        .handle_message(&nsr_envelope.payload)
+        .expect("Alice handles NSR");
+
+    let msg_id = 0xDEAD_BEEF;
+    let status = DeliveryStatus::new(msg_id, now_ms_plus(0));
+    let clove = EciesGarlicClove {
+        delivery: EciesDelivery::Local,
+        message_type: I2npMessageType::DeliveryStatus,
+        message_id: 7,
+        expiration_secs: u32::try_from(now_ms_plus(60_000) / 1000).unwrap_or(u32::MAX),
+        payload: status.to_buffer().to_vec(),
+    };
+    let garlic_wire = alice
+        .send_blocks(bob_ecies_pub, NO_ACK_TIME, &[clove])
+        .expect("Alice builds garlic");
+    let i2np_payload = GarlicBody::new(garlic_wire).to_buffer().unwrap();
+
+    bob_ctx
+        .handle_garlic(&i2np_payload)
+        .expect("Bob handles DeliveryStatus clove");
+
+    assert_eq!(
+        bob_ctx.take_pending_delivery_status(),
+        vec![msg_id],
+        "msg_id из clove'а должен дойти до Router"
+    );
+    assert!(
+        bob_ctx.take_pending_delivery_status().is_empty(),
+        "повторный забор не должен отдавать тот же статус"
+    );
+}

@@ -125,6 +125,19 @@ pub struct RouterContext {
     lsdb: Lsdb,
     ecies: EciesGarlicDestination,
     netdb_requests: NetDbRequests,
+    /// `msg_id` из `DeliveryStatus`, пришедших локальными clove'ами
+    /// destination-garlic'а.
+    ///
+    /// i2pd прогоняет clove через общий `HandleI2NPMessage`
+    /// (`RouterContext::HandleCloveI2NPMessage`, `RouterContext.cpp:1275`),
+    /// поэтому `DeliveryStatus` оттуда попадает в ту же сверку с токеном
+    /// публикации, что и прямой I2NP. У нас сверка живёт в [`Router`],
+    /// а destination-ветка garlic — здесь, поэтому статусы копятся до
+    /// конца обработки и забираются
+    /// [`Self::take_pending_delivery_status`].
+    ///
+    /// [`Router`]: crate::router::Router
+    pending_delivery_status: Vec<u32>,
 }
 
 impl RouterContext {
@@ -390,11 +403,14 @@ impl RouterContext {
     ///   RI в netdb);
     /// - `DatabaseSearchReply` → [`Self::process_database_search_reply`]
     ///   (обновляет `excluded` активных поисков);
-    /// - `DeliveryStatus` → фиксируется в логе (трекинга отправленных
-    ///   сообщений в `RouterContext` пока нет);
+    /// - `DeliveryStatus` → `msg_id` откладывается в
+    ///   `pending_delivery_status` до конца обработки garlic'а:
+    ///   сверку с токеном публикации делает [`Router`];
     /// - `Garlic` → рекурсивный [`Self::handle_garlic`] (вложенный
     ///   garlic, бывает при forwarding через роутеры);
     /// - всё остальное → `debug!` и возврат `Ok(())`.
+    ///
+    /// [`Router`]: crate::router::Router
     ///
     /// # Errors
     ///
@@ -423,13 +439,15 @@ impl RouterContext {
                 debug!(
                     msg_id = clove.message_id,
                     confirmed_msg_id = ds.msg_id,
-                    "process_local_clove: DeliveryStatus received; no pending sender tracking yet"
+                    "process_local_clove: DeliveryStatus received"
                 );
-                // У RouterContext сейчас нет трекинга отправленных
-                // сообщений; DeliveryStatus просто фиксируется в логе.
-                // Когда появится `RouterContext::send_to_peer` с
-                // ожиданием подтверждения — здесь надо будет дёрнуть
-                // `complete_sent_msg(ds.msg_id)`.
+                // i2pd `HandleCloveI2NPMessage` прогоняет clove через
+                // `HandleI2NPMessage`, и `DeliveryStatus` попадает в
+                // `RouterContext::ProcessDeliveryStatusMessage` — то есть
+                // в сверку с токеном публикации своего RI. У нас сверка
+                // в `Router`, поэтому статус откладываем до возврата из
+                // `handle_garlic`.
+                self.pending_delivery_status.push(ds.msg_id);
             }
             I2npMessageType::Garlic => {
                 // Вложенный garlic — рекурсивная обработка.
@@ -489,6 +507,7 @@ impl RouterContext {
             netdb,
             lsdb: Lsdb::new(),
             ecies,
+            pending_delivery_status: Vec::new(),
         })
     }
 
@@ -552,6 +571,20 @@ impl RouterContext {
     /// `NetDb`, изменяемо.
     pub const fn netdb_mut(&mut self) -> &mut NetDb {
         &mut self.netdb
+    }
+
+    /// Забирает `msg_id` из `DeliveryStatus`, пришедших локальными
+    /// clove'ами destination-garlic'а.
+    ///
+    /// См. поле `pending_delivery_status`: caller ([`Router`]) после
+    /// `handle_garlic` сверяет их с токеном публикации своего RI так же,
+    /// как прямой `DeliveryStatus`. В i2pd это делает
+    /// `RouterContext::ProcessDeliveryStatusMessage` из
+    /// `HandleCloveI2NPMessage` (`RouterContext.cpp:1275`).
+    ///
+    /// [`Router`]: crate::router::Router
+    pub fn take_pending_delivery_status(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_delivery_status)
     }
 
     /// Хранилище `LeaseSet`'ов (вторая половина netDb флудфилла).

@@ -25,8 +25,8 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use uu_i2p::{
     AeadChaCha20Poly1305, Clock, DatabaseLookup, DatabaseSearchReply, DatabaseStore,
-    DeliveryStatus, EciesDelivery, EncryptedReply, GarlicBlock, GarlicBody, I2PError, I2PTag,
-    I2PX25519Keys, I2npBody, I2npMessage, I2npMessageType, IdentHash, LookupType,
+    DeliveryStatus, EciesDelivery, EciesGarlicClove, EncryptedReply, GarlicBlock, GarlicBody,
+    I2PError, I2PTag, I2PX25519Keys, I2npBody, I2npMessage, I2npMessageType, IdentHash, LookupType,
     RI_PUBLISH_MAX_EXCLUDED, ReplyInstruction, Result, Router, RouterConfig, RouterContext,
     RouterObserver, RouterPolicy, StoreHandling, TransportEvent, TransportPool,
     config::Transport,
@@ -1236,6 +1236,72 @@ async fn router_garlic_dispatches_inner_message() {
 
     assert!(router.context().netdb().contains(&ident));
     assert_eq!(*observer.stored.lock().unwrap(), vec![ident]);
+}
+
+#[tokio::test]
+async fn garlic_clove_delivery_status_confirms_publish() {
+    // i2pd `HandleCloveI2NPMessage` (`RouterContext.cpp:1275`) гонит
+    // локальный clove через `HandleI2NPMessage`, поэтому
+    // `DeliveryStatus` из destination-garlic'а подтверждает публикацию
+    // RI так же, как прямой I2NP.
+    use uu_i2p::ecies_destination::EciesGarlicDestination;
+
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let floodfill = add_foreign_ri(&mut ctx, true);
+    let router_static = *ctx.ecies().local_static_public();
+    let alice_static = I2PX25519Keys::generate();
+    let mut alice = EciesGarlicDestination::new(alice_static);
+
+    // Alice → Bob: NS, Bob отвечает NSR (сессия Alice становится
+    // Established — без этого `send_blocks` не зашифрует clove).
+    let ns = alice.send_blocks(router_static, 0, &[]).expect("NS");
+    let ns_envelope = GarlicBody::new(ns).to_buffer().expect("NS envelope");
+    let nsr = ctx
+        .handle_garlic(&ns_envelope)
+        .expect("Bob handles NS")
+        .expect("Bob returns NSR");
+    let nsr_body = GarlicBody::from_buffer(nsr.message.payload()).expect("NSR envelope");
+    alice
+        .handle_message(&nsr_body.payload)
+        .expect("Alice handles NSR");
+
+    let (mut router, _observer) =
+        new_router(ctx, &clock, TestPolicy::publishing(Duration::from_secs(10)));
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    clock.advance(10_000);
+    router.tick().await.expect("tick");
+    assert_eq!(fake.sent().len(), 1, "публикация ушла флудфиллу");
+    let token = sent_store(&fake.sent()[0].1).reply_token;
+
+    let status = DeliveryStatus::new(token, NOW_MS);
+    let clove = EciesGarlicClove {
+        delivery: EciesDelivery::Local,
+        message_type: I2npMessageType::DeliveryStatus,
+        message_id: 7,
+        expiration_secs: u32::try_from((NOW_MS + 60_000) / 1000).unwrap_or(u32::MAX),
+        payload: status.to_buffer().to_vec(),
+    };
+    let garlic_wire = alice
+        .send_blocks(router_static, 0, &[clove])
+        .expect("Alice builds garlic");
+    let garlic = I2npMessage::from_body(I2npBody::Garlic(GarlicBody::new(garlic_wire)))
+        .expect("garlic message");
+
+    router
+        .handle_message(Transport::Ssu2, &floodfill, garlic)
+        .await
+        .expect("garlic with DeliveryStatus clove");
+
+    // Подтверждение сняло ожидание: по таймауту переотправки нет.
+    clock.advance(uu_i2p::router::RI_PUBLISH_CONFIRMATION_TIMEOUT_MS + 1_000);
+    router.tick().await.expect("tick");
+    assert_eq!(
+        fake.sent().len(),
+        1,
+        "DeliveryStatus из garlic-clove'а должен подтвердить публикацию"
+    );
 }
 
 #[tokio::test]

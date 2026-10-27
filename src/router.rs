@@ -1247,7 +1247,18 @@ impl Router {
     /// [`I2PError::InvalidLength`], если body короче 12 байт.
     pub fn handle_delivery_status(&mut self, from: &IdentHash, payload: &[u8]) -> Result<()> {
         let status = DeliveryStatus::from_buffer(payload)?;
-        if self.publish_reply_token != 0 && status.msg_id == self.publish_reply_token {
+        self.confirm_delivery_status(from, status.msg_id);
+        Ok(())
+    }
+
+    /// Сверяет `msg_id` `DeliveryStatus` с токеном публикации RI.
+    ///
+    /// Отдельно от [`Self::handle_delivery_status`], потому что тот же
+    /// `msg_id` приходит и локальным clove'ом garlic'а — i2pd гонит
+    /// clove через `HandleI2NPMessage` и `ProcessDeliveryStatusMessage`
+    /// (`RouterContext.cpp:1275`).
+    fn confirm_delivery_status(&mut self, from: &IdentHash, msg_id: u32) {
+        if self.publish_reply_token != 0 && msg_id == self.publish_reply_token {
             info!(
                 peer = %from.to_base64(),
                 token = self.publish_reply_token,
@@ -1260,14 +1271,13 @@ impl Router {
             // i2pd после подтверждения перепланирует публикацию
             // (`SchedulePublish`) — с новым разбросом.
             self.ri_publish_jitter_ms = self.sample_ri_publish_jitter_ms();
-            return Ok(());
+            return;
         }
         debug!(
             peer = %from.to_base64(),
-            msg_id = status.msg_id,
+            msg_id,
             "router: DeliveryStatus без нашего ожидания (destination-подтверждение?)"
         );
-        Ok(())
     }
 
     /// Обрабатывает событие одного транспорта.
@@ -1755,6 +1765,19 @@ impl Router {
             Err(error) => {
                 trace!(error = %error, peer = %from.to_base64(), "router: garlic не для destination-сессии");
             }
+        }
+
+        // i2pd `RouterContext::HandleCloveI2NPMessage` (`RouterContext.cpp:1275`)
+        // прогоняет локальный clove через общий `HandleI2NPMessage`,
+        // поэтому `DeliveryStatus` из destination-garlic'а попадает в ту
+        // же сверку с токеном публикации, что и прямой I2NP.
+        for msg_id in self.context.take_pending_delivery_status() {
+            debug!(
+                peer = %from.to_base64(),
+                msg_id,
+                "router: DeliveryStatus из garlic-clove"
+            );
+            self.confirm_delivery_status(from, msg_id);
         }
 
         let inner = self.context.handle_router_garlic(message.payload())?;
