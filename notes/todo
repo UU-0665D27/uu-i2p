@@ -445,7 +445,7 @@ grep -n "NETDB_MAX_EXPIRATION_TIMEOUT\|NETDB_CHECK_FOR_EXPIRATION_UPTIME" /home/
 - Разброс интервала exploratory-запросов (`EXPLORATORY_REQUEST_INTERVAL`
   = 55 с, `_VARIANCE` = 170 с, `NetDbRequests.h:32-33`) — у нас нет
   исходящих exploratory-запросов, только ответы на входящие.
-- Пересылка `DatabaseLookup`, когда мы не флудфилл — **пункт неверен**:
-  i2pd дропает lookup на не-флудфилле (`HandleI2NPMessage` вызывает
-  `HandleDatabaseLookupMsg` только у флудфилла). Надо убрать
-  `TODO(step-3b)` в `src/router.rs` и этот пункт.
+- ~~Пересылка `DatabaseLookup`, когда мы не флудфилл~~ — пункт был
+  неверен: i2pd дропает lookup на не-флудфилле (`HandleI2NPMessage`
+  (`I2NPProtocol.cpp:452`) вызывает `HandleDatabaseLookupMsg` только у
+  флудфилла). `TODO(step-3b)` и модульный TODO убраны.

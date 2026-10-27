@@ -63,7 +63,6 @@
 //!   (шаг 3b) — сейчас логируются и отбрасываются;
 //! - `LeaseSet` в netDb (`DatabaseStore` не-RI): отдаём на уровень
 //!   destination'ов (шаг 3c);
-//! - пересылка `DatabaseLookup` на флудфилл, когда мы не флудфилл;
 //! - `ExternalAddress`: обновление своего адреса и `UpdateRouterInfo`
 //!   (i2pd `RouterContext::UpdateAddress`).
 
@@ -1582,9 +1581,12 @@ impl Router {
         message: &I2npMessage,
     ) -> Result<()> {
         if !self.policy.answer_database_lookup(&self.context) {
-            // `// TODO(step-3b): не флудфилл пересылает lookup
-            // флудфиллу через туннель (`NetDb::HandleDatabaseLookupMsg`).`
-            debug!(peer = %from.to_base64(), "router: DatabaseLookup нам, но мы не флудфилл");
+            // i2pd `HandleI2NPMessage` (`I2NPProtocol.cpp:452`) зовёт
+            // `NetDb::HandleDatabaseLookupMsg` только у флудфилла:
+            // не-флудфилл lookup молча дропает и никуда его не
+            // пересылает (пересылка была бы нужна только через
+            // туннели, а их в этой ветке нет по определению).
+            debug!(peer = %from.to_base64(), "router: DatabaseLookup нам, но мы не флудфилл — дропаем");
             return Ok(());
         }
         let lookup = self.context.handle_database_lookup(message.payload())?;
