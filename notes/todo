@@ -261,8 +261,59 @@ grep -n "ROUTER_INFO_PUBLISH_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/RouterContext.
 - `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
   i2pd при низком success rate туннелей дополнительно требует профиль
   `IsReal`; у нас профилей пока нет.
-- Разброс периода тика (`MANAGE_REQUESTS_INTERVAL` + до 300 мс,
-  `NetDbRequests.h:27`) — `TICK_INTERVAL_MS` пока фиксированный.
+- ~~Разброс периода тика~~ (`MANAGE_REQUESTS_INTERVAL` + до 300 мс) —
+  сделано в итерации 5.
 - Разброс интервала congestion-обновлений
   (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL_VARIANCE` = 130 с) — самого
   congestion-обновления у нас ещё нет.
+
+---
+
+# Итерация 2026-10-27 (5): разброс периода тика
+
+## Статус
+
+Порт `NetDbRequests::ScheduleManageRequests` (`NetDbRequests.cpp:335`):
+период тика теперь `MANAGE_REQUESTS_INTERVAL` (400 мс) + случайная
+добавка из `[0, MANAGE_REQUESTS_INTERVAL_VARIANCE)` (300 мс,
+`NetDbRequests.h:27-28`), разброс пересчитывается на каждый тик.
+
+- `RouterPolicy::tick_interval_variance()` — граница диапазона;
+- шов случайности общий с публикацией RI: `ri_publish_jitter` заменён на
+  `RouterPolicy::jitter(variance)` (i2pd тоже берёт `rng() % VARIANCE` в
+  обоих местах);
+- `Router::next_tick_period()` — интервал + свежий разброс;
+- `run_until` больше не использует `tokio::time::interval` (у него
+  фиксированный период и `MissedTickBehavior`), а переустанавливает
+  `Sleep` после каждого тика, как i2pd ставит таймер заново.
+
+Тесты `tests/router.rs`: `tick_period_includes_jitter` (400+250 мс через
+подставленный `jitter`), `tick_period_without_variance_is_plain_interval`
+(политика с нулевым разбросом даёт ровно `TICK_INTERVAL_MS`).
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -rn "next_tick_period\|tick_interval_variance\|fn jitter" src tests
+grep -n "fn run_until" -A50 src/router.rs
+
+# эталон i2pd
+grep -n "ScheduleManageRequests" -A8 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
+grep -n "MANAGE_REQUESTS_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.h
+```
+
+## Остаётся
+
+- `DeliveryStatus` внутри garlic-clove'а (не прямым I2NP) —
+  `RouterContext::process_local_clove` пока только логирует.
+- Пересылка `DatabaseLookup`, когда мы не флудфилл (нужны туннели).
+- `checkIsReal` в exploratory-выборке (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`):
+  i2pd при низком success rate туннелей дополнительно требует профиль
+  `IsReal`; у нас профилей пока нет.
+- Разброс интервала congestion-обновлений
+  (`ROUTER_INFO_CONGESTION_UPDATE_INTERVAL_VARIANCE` = 130 с) — самого
+  congestion-обновления у нас ещё нет.
+- Разброс интервала exploratory-запросов (`EXPLORATORY_REQUEST_INTERVAL`
+  = 55 с, `_VARIANCE` = 170 с, `NetDbRequests.h:32-33`) — у нас нет
+  исходящих exploratory-запросов, только ответы на входящие.

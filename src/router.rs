@@ -76,7 +76,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 use tracing::{debug, info, trace, warn};
 
 use crate::{
@@ -106,9 +106,16 @@ use crate::{
 /// Период тика: как часто прокручивать таймеры роутера.
 ///
 /// i2pd: `MANAGE_REQUESTS_INTERVAL` (`NetDbRequests.h:27`) — 400 мс,
-/// плюс разброс до 300 мс; разброс не делаем, пока в
-/// [`RouterPolicy`] нет источника случайности.
+/// плюс случайная добавка из [`TICK_INTERVAL_VARIANCE_MS`]
+/// (`NetDbRequests.h:28`, 300 мс).
 pub const TICK_INTERVAL_MS: u64 = 400;
+
+/// Разброс периода тика.
+///
+/// i2pd: `MANAGE_REQUESTS_INTERVAL_VARIANCE` (`NetDbRequests.h:28`) —
+/// `ScheduleManageRequests` спит `400 + rng() % 300` мс
+/// (`NetDbRequests.cpp:335`), чтобы тики разных роутеров не совпадали.
+pub const TICK_INTERVAL_VARIANCE_MS: u64 = 300;
 
 /// Первая публикация своего `RouterInfo` после старта.
 ///
@@ -529,6 +536,14 @@ pub trait RouterPolicy: Send + Sync {
         Duration::from_millis(TICK_INTERVAL_MS)
     }
 
+    /// Разброс периода тика.
+    ///
+    /// i2pd: `MANAGE_REQUESTS_INTERVAL_VARIANCE` (`NetDbRequests.h:28`).
+    /// Ноль — тик строго по [`Self::tick_interval`]; так делают тесты.
+    fn tick_interval_variance(&self) -> Duration {
+        Duration::from_millis(TICK_INTERVAL_VARIANCE_MS)
+    }
+
     /// Первая публикация своего `RouterInfo` после старта.
     fn initial_ri_publish_interval(&self) -> Duration {
         Duration::from_secs(INITIAL_RI_PUBLISH_INTERVAL_SECS)
@@ -548,19 +563,20 @@ pub trait RouterPolicy: Send + Sync {
         Duration::from_secs(RI_PUBLISH_INTERVAL_VARIANCE_SECS)
     }
 
-    /// Случайная добавка к интервалу публикации из `[0, variance)`.
+    /// Случайная добавка из `[0, variance)` к периодической задержке.
     ///
-    /// i2pd: `RouterContext::SchedulePublish` делает
-    /// `INTERVAL + GetRng()() % INTERVAL_VARIANCE` (`RouterContext.cpp:1467`).
-    /// Шов нужен тестам: с настоящим ГСЧ «публикация через N мс» не
-    /// проверить.
-    fn ri_publish_jitter(&self, variance: Duration) -> Duration {
+    /// Общий шов для тика и публикации RI: i2pd и там, и там делает
+    /// `INTERVAL + rng() % VARIANCE` (`NetDbRequests.cpp:337`,
+    /// `RouterContext.cpp:1467`). Нужен тестам — с настоящим ГСЧ
+    /// «событие через N мс» не проверить.
+    fn jitter(&self, variance: Duration) -> Duration {
         let secs = variance.as_secs();
-        if secs == 0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs(rand::random::<u64>() % secs)
+        let nanos = variance.subsec_nanos();
+        if secs == 0 && nanos == 0 {
+            return Duration::ZERO;
         }
+        let max = u64::from(nanos) + secs.saturating_mul(1_000_000_000);
+        Duration::from_nanos(rand::random::<u64>() % max.max(1))
     }
 
     /// Сколько ждать `DeliveryStatus` на публикацию своего `RouterInfo`.
@@ -995,21 +1011,27 @@ impl Router {
             .events_rx
             .take()
             .ok_or(I2PError::Malformed("router: цикл уже запущен"))?;
-        let mut timer = tokio::time::interval(self.policy.tick_interval());
-        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        timer.tick().await; // первый тик — сразу, пропускаем
+        // Период у i2pd — не фиксированный интервал, а `sleep` с новым
+        // разбросом на каждый тик (`NetDbRequests::ScheduleManageRequests`),
+        // поэтому вместо `tokio::time::interval` — переустанавливаемый
+        // `Sleep`. Первый тик — сразу.
+        let mut tick_sleep = Box::pin(tokio::time::sleep(Duration::ZERO));
 
         tokio::pin!(shutdown);
         let result = loop {
+            let tick_period = self.next_tick_period();
             tokio::select! {
                 () = &mut shutdown => {
                     info!("router: остановка по запросу");
                     break Ok(());
                 }
-                _ = timer.tick() => {
+                () = &mut tick_sleep => {
                     if let Err(error) = self.tick().await {
                         warn!(%error, "router: ошибка тика");
                     }
+                    tick_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + tick_period);
                 }
                 event = events.recv() => {
                     let Some(event) = event else {
@@ -1196,8 +1218,20 @@ impl Router {
     /// каждой перепланировке.
     fn sample_ri_publish_jitter_ms(&self) -> u64 {
         let variance = self.policy.ri_publish_interval_variance();
-        let jitter = self.policy.ri_publish_jitter(variance);
+        let jitter = self.policy.jitter(variance);
         u64::try_from(jitter.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Период до следующего тика: интервал + свежий разброс.
+    ///
+    /// i2pd `NetDbRequests::ScheduleManageRequests`
+    /// (`NetDbRequests.cpp:335`) считает разброс заново на каждый тик.
+    #[must_use]
+    pub fn next_tick_period(&self) -> Duration {
+        let variance = self.policy.tick_interval_variance();
+        self.policy
+            .tick_interval()
+            .saturating_add(self.policy.jitter(variance))
     }
 
     /// `DeliveryStatus`: подтверждение публикации своего `RouterInfo`.

@@ -218,6 +218,8 @@ struct TestPolicy {
     /// Детерминированный «разброс»: сколько добавлять к обычному
     /// интервалу. По умолчанию ноль — публикация предсказуема.
     publish_jitter: Duration,
+    /// Разброс периода тика; по умолчанию ноль.
+    tick_jitter: Duration,
 }
 
 impl TestPolicy {
@@ -227,6 +229,7 @@ impl TestPolicy {
             answer_lookup: true,
             publish_interval: NEVER_PUBLISH,
             publish_jitter: Duration::ZERO,
+            tick_jitter: Duration::ZERO,
         }
     }
 
@@ -236,12 +239,19 @@ impl TestPolicy {
             answer_lookup: false,
             publish_interval,
             publish_jitter: Duration::ZERO,
+            tick_jitter: Duration::ZERO,
         }
     }
 
     /// Задаёт детерминированную добавку к обычному интервалу.
     fn with_publish_jitter(mut self, jitter: Duration) -> Self {
         self.publish_jitter = jitter;
+        self
+    }
+
+    /// Задаёт детерминированную добавку к периоду тика.
+    fn with_tick_jitter(mut self, jitter: Duration) -> Self {
+        self.tick_jitter = jitter;
         self
     }
 }
@@ -259,7 +269,11 @@ impl RouterPolicy for TestPolicy {
         self.publish_jitter
     }
 
-    fn ri_publish_jitter(&self, variance: Duration) -> Duration {
+    fn tick_interval_variance(&self) -> Duration {
+        self.tick_jitter
+    }
+
+    fn jitter(&self, variance: Duration) -> Duration {
         // Верхняя граница диапазона — ровно заданный тестом сдвиг.
         variance
     }
@@ -1315,6 +1329,32 @@ async fn tunnel_message_reaches_observer() {
 }
 
 // --- цикл событий ----------------------------------------------------------
+
+#[test]
+fn tick_period_includes_jitter() {
+    let clock = FakeClock::new(NOW_MS);
+    let (router, _observer) = new_router(
+        context(false),
+        &clock,
+        TestPolicy::answering().with_tick_jitter(Duration::from_millis(250)),
+    );
+    // Политика теста подставляет ровно `tick_jitter`: 400 мс + 250 мс.
+    assert_eq!(
+        router.next_tick_period(),
+        Duration::from_millis(650),
+        "i2pd ScheduleManageRequests: интервал + разброс"
+    );
+}
+
+#[test]
+fn tick_period_without_variance_is_plain_interval() {
+    let clock = FakeClock::new(NOW_MS);
+    let (router, _observer) = new_router(context(false), &clock, TestPolicy::answering());
+    assert_eq!(
+        router.next_tick_period(),
+        Duration::from_millis(uu_i2p::router::TICK_INTERVAL_MS)
+    );
+}
 
 #[tokio::test]
 async fn pump_delivers_transport_events_until_shutdown() {
