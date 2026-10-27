@@ -24,11 +24,11 @@ use std::{
 
 use tokio::sync::{mpsc, oneshot};
 use uu_i2p::{
-    AeadChaCha20Poly1305, Clock, DatabaseLookup, DatabaseSearchReply, DatabaseStore, EciesDelivery,
-    EncryptedReply, GarlicBlock, GarlicBody, I2PError, I2PTag, I2PX25519Keys, I2npBody,
-    I2npMessage, I2npMessageType, IdentHash, LookupType, ReplyInstruction, Result, Router,
-    RouterConfig, RouterContext, RouterObserver, RouterPolicy, StoreHandling, TransportEvent,
-    TransportPool,
+    AeadChaCha20Poly1305, Clock, DatabaseLookup, DatabaseSearchReply, DatabaseStore,
+    DeliveryStatus, EciesDelivery, EncryptedReply, GarlicBlock, GarlicBody, I2PError, I2PTag,
+    I2PX25519Keys, I2npBody, I2npMessage, I2npMessageType, IdentHash, LookupType,
+    RI_PUBLISH_MAX_EXCLUDED, ReplyInstruction, Result, Router, RouterConfig, RouterContext,
+    RouterObserver, RouterPolicy, StoreHandling, TransportEvent, TransportPool,
     config::Transport,
     parse_blocks,
     private_keys::I2PPrivateKeys,
@@ -242,6 +242,11 @@ impl RouterPolicy for TestPolicy {
 
     fn ri_publish_interval(&self) -> Duration {
         self.publish_interval
+    }
+
+    fn ri_publish_reply_token(&self) -> u32 {
+        // Фиксированный токен: тесты подтверждения не зависят от RNG.
+        0xA1B2_C3D4
     }
 
     fn answer_database_lookup(&self, _ctx: &RouterContext) -> bool {
@@ -772,6 +777,20 @@ async fn search_reply_makes_router_ask_for_new_routers() {
 
 // --- публикация своего RouterInfo -----------------------------------------
 
+/// `DeliveryStatus` с заданным `msg_id`.
+fn delivery_status_message(msg_id: u32) -> I2npMessage {
+    I2npMessage::from_body(I2npBody::DeliveryStatus(DeliveryStatus::new(
+        msg_id, NOW_MS,
+    )))
+    .expect("delivery status")
+}
+
+/// Разбирает `DatabaseStore` из отправленного сообщения.
+fn sent_store(message: &I2npMessage) -> DatabaseStore {
+    assert_eq!(message.message_type(), I2npMessageType::DatabaseStore);
+    DatabaseStore::from_buffer(message.payload()).expect("DatabaseStore")
+}
+
 #[tokio::test]
 async fn own_router_info_is_published_after_initial_interval() {
     let clock = FakeClock::new(NOW_MS);
@@ -792,16 +811,24 @@ async fn own_router_info_is_published_after_initial_interval() {
     let sent = fake.sent();
     assert_eq!(sent.len(), 1, "публикуем одному флудфиллу");
     assert_eq!(sent[0].0, floodfill);
-    assert_eq!(sent[0].1.message_type(), I2npMessageType::DatabaseStore);
-    let store = DatabaseStore::from_buffer(sent[0].1.payload()).expect("DatabaseStore");
+    let store = sent_store(&sent[0].1);
     assert_eq!(store.key, own, "публикуем свой RI");
+    assert_ne!(store.reply_token, 0, "публикация просит DeliveryStatus");
+    assert_eq!(
+        store.reply_instruction,
+        Some(ReplyInstruction {
+            tunnel_id: 0,
+            gateway: own,
+        }),
+        "прямой ответ: tunnel_id=0, gateway — мы (I2NPProtocol.cpp:247)"
+    );
 }
 
 #[tokio::test]
 async fn own_router_info_is_not_republished_too_soon() {
     let clock = FakeClock::new(NOW_MS);
     let mut ctx = context(false);
-    add_foreign_ri(&mut ctx, true);
+    let floodfill = add_foreign_ri(&mut ctx, true);
     let (mut router, _observer) = new_router(
         ctx,
         &clock,
@@ -812,6 +839,13 @@ async fn own_router_info_is_not_republished_too_soon() {
     clock.advance(600_000);
     router.tick().await.expect("tick");
     assert_eq!(fake.sent().len(), 1, "первая публикация");
+    let token = sent_store(&fake.sent()[0].1).reply_token;
+
+    // Подтверждение снимает ожидание и запускает обычный интервал.
+    router
+        .handle_message(Transport::Ssu2, &floodfill, delivery_status_message(token))
+        .await
+        .expect("delivery status");
 
     clock.advance(599_000);
     router.tick().await.expect("tick");
@@ -820,6 +854,117 @@ async fn own_router_info_is_not_republished_too_soon() {
     clock.advance(1_000);
     router.tick().await.expect("tick");
     assert_eq!(fake.sent().len(), 2, "через 600 с публикуем снова");
+}
+
+#[tokio::test]
+async fn unconfirmed_publish_is_resent_to_another_floodfill() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let first = add_foreign_ri(&mut ctx, true);
+    let second = add_foreign_ri(&mut ctx, true);
+    let (mut router, _observer) = new_router(
+        ctx,
+        &clock,
+        TestPolicy::publishing(Duration::from_secs(600)),
+    );
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    clock.advance(600_000);
+    router.tick().await.expect("tick");
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 1);
+    let target = sent[0].0;
+    assert!(target == first || target == second);
+
+    clock.advance(1_599);
+    router.tick().await.expect("tick");
+    assert_eq!(
+        fake.sent().len(),
+        1,
+        "до ROUTER_INFO_CONFIRMATION_TIMEOUT (1600 мс) не повторяем"
+    );
+
+    clock.advance(1);
+    router.tick().await.expect("tick");
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 2, "по таймауту публикуем снова");
+    assert_ne!(
+        sent[1].0, target,
+        "повтор уходит следующему флудфиллу (m_PublishExcluded)"
+    );
+}
+
+#[tokio::test]
+async fn delivery_status_with_foreign_token_does_not_confirm_publish() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let floodfill = add_foreign_ri(&mut ctx, true);
+    // Нужен второй флудфилл: после таймаута повтор уходит ему, а не
+    // «некому» (первый уже в m_PublishExcluded).
+    add_foreign_ri(&mut ctx, true);
+    let (mut router, _observer) = new_router(
+        ctx,
+        &clock,
+        TestPolicy::publishing(Duration::from_secs(600)),
+    );
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    clock.advance(600_000);
+    router.tick().await.expect("tick");
+    let token = sent_store(&fake.sent()[0].1).reply_token;
+    router
+        .handle_message(
+            Transport::Ssu2,
+            &floodfill,
+            delivery_status_message(token.wrapping_add(1)),
+        )
+        .await
+        .expect("delivery status");
+
+    clock.advance(1_600);
+    router.tick().await.expect("tick");
+    assert_eq!(
+        fake.sent().len(),
+        2,
+        "чужой токен не подтверждает публикацию — ждём переотправку"
+    );
+}
+
+#[tokio::test]
+async fn publish_excluded_list_is_cleared_after_max_attempts() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    for _ in 0..=RI_PUBLISH_MAX_EXCLUDED + 1 {
+        add_foreign_ri(&mut ctx, true);
+    }
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::publishing(Duration::ZERO));
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    router.tick().await.expect("tick");
+    let first_target = fake.sent()[0].0;
+
+    // Каждый следующий тик после таймаута — новому флудфиллу.
+    for _ in 0..=RI_PUBLISH_MAX_EXCLUDED {
+        clock.advance(1_600);
+        router.tick().await.expect("tick");
+    }
+    let sent = fake.sent();
+    assert_eq!(sent.len(), RI_PUBLISH_MAX_EXCLUDED + 2);
+
+    let tried: std::collections::HashSet<_> = sent[..sent.len() - 1]
+        .iter()
+        .map(|(ident, _)| *ident)
+        .collect();
+    assert_eq!(
+        tried.len(),
+        RI_PUBLISH_MAX_EXCLUDED + 1,
+        "до сброса списка адресаты не повторяются"
+    );
+    assert_eq!(
+        sent.last().expect("last").0,
+        first_target,
+        "после переполнения m_PublishExcluded начинаем с ближайшего"
+    );
 }
 
 #[tokio::test]

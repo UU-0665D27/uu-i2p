@@ -108,3 +108,51 @@ UU_I2P_FLOODFILL=0 target/debug/examples/uu-i2p-router-i2pd ...
   процессе) вместо 50 форков.
 - Проверить, воспроизводится ли UAF без UBSan-сообщения (только ASan) на
   релизной сборке i2pd — сейчас стенд всегда asan+ubsan.
+
+---
+
+# Итерация 2026-10-27 (2): DeliveryStatus как подтверждение публикации RI
+
+## Статус
+
+Сделано: публикация своего `RouterInfo` теперь просит `DeliveryStatus`
+(`reply_token`, `reply_instruction` = прямой ответ), а входящий
+`DeliveryStatus` сверяется с токеном (`Router::handle_delivery_status`).
+Неподтверждённая публикация уходит следующему флудфиллу по таймауту
+1600 мс; после 15 адресатов список исключённых сбрасывается.
+Живой прогон против i2pd-флудфилла: `публикация своего RouterInfo
+подтверждена` (см. `notes/router-live-i2pd.md`).
+
+Швы: `RouterPolicy::{ri_publish_confirmation_timeout,
+ri_publish_reply_token}`; у `ri_publish_targets` появился аргумент
+`excluded`. Тесты — `tests/router.rs` (`own_router_info_*`,
+`unconfirmed_publish_is_resent_to_another_floodfill`,
+`delivery_status_with_foreign_token_does_not_confirm_publish`,
+`publish_excluded_list_is_cleared_after_max_attempts`).
+
+## Grep-выражения для следующей итерации
+
+```sh
+# наш код
+grep -rn "publish_reply_token\|publish_excluded\|publish_deadline_ms" src/router.rs
+grep -rn "ri_publish_targets\|ri_publish_reply_token\|ri_publish_confirmation_timeout" src tests
+grep -n "build_own_database_store_with_reply" -A20 src/router_context.rs
+
+# эталон i2pd
+grep -n "m_PublishReplyToken\|m_PublishExcluded" /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
+grep -n "PostDeliveryStatusMessage" -A20 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
+grep -n "uint64_t RouterContext::Publish" -A70 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
+grep -n "ROUTER_INFO_CONFIRMATION_TIMEOUT\|ROUTER_INFO_MAX_PUBLISH_EXCLUDED_FLOODFILLS" /home/u_uu/FOR_LLM/libi2pd/RouterContext.h
+grep -n "ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE" /home/u_uu/FOR_LLM/libi2pd/RouterContext.h
+```
+
+## Остаётся
+
+- Разброс интервала публикации (`ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE`
+  = 105 c) — в `RouterPolicy` пока нет источника случайности для него.
+- `DeliveryStatus`, пришедший garlic-clove'ом внутри роутерного
+  `Garlic` (не прямым I2NP), в `RouterContext::process_local_clove`
+  только логируется; для непубликующего destination'а это пока не
+  нужно, но шов `complete_sent_msg` там помечен.
+- Пересылка `DatabaseLookup`, когда мы не флудфилл.
+- Суточная выборка exploratory-не-флудфиллов (`m_ExploratorySelection`).

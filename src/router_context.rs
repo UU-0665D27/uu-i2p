@@ -42,7 +42,7 @@ use crate::{
     crypto::{I2PX25519Keys, NoiseSymmetricState, init_noise_n_state},
     database_lookup::{DatabaseLookup, LookupType},
     database_search_reply::DatabaseSearchReply,
-    database_store::{DatabaseStore, StoreType},
+    database_store::{DatabaseStore, ReplyInstruction, StoreType},
     delivery_status::DeliveryStatus,
     ecies_destination::EciesGarlicDestination,
     error::{I2PError, Result},
@@ -626,8 +626,38 @@ impl RouterContext {
     /// Ошибки [`FullRouterInfo::to_buffer`] и
     /// [`DatabaseStore::new_router_info`].
     pub fn build_own_database_store(&self) -> Result<DatabaseStore> {
+        self.build_own_database_store_with_reply(0, None)
+    }
+
+    /// Строит `DatabaseStore` со своим RI и запросом `DeliveryStatus`.
+    ///
+    /// `reply_instruction == None` вместе с ненулевым `reply_token`
+    /// означает «ответить напрямую отправителю»: так i2pd собирает
+    /// сообщение в `CreateDatabaseStoreMsg` (`I2NPProtocol.cpp:247`),
+    /// когда `replyTunnel` нет — `tunnel_id = 0`, gateway — свой
+    /// `IdentHash`.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки [`FullRouterInfo::to_buffer`] и
+    /// [`DatabaseStore::new_router_info`].
+    pub fn build_own_database_store_with_reply(
+        &self,
+        reply_token: u32,
+        reply_instruction: Option<ReplyInstruction>,
+    ) -> Result<DatabaseStore> {
         let ri_bytes = self.own_ri.to_buffer()?;
-        DatabaseStore::new_router_info(*self.own_ident_hash(), &ri_bytes, 0, None)
+        let instruction = if reply_token == 0 {
+            None
+        } else {
+            // i2pd `CreateDatabaseStoreMsg`: нет туннеля — прямой ответ.
+            let direct = ReplyInstruction {
+                tunnel_id: 0,
+                gateway: *self.own_ident_hash(),
+            };
+            Some(reply_instruction.unwrap_or(direct))
+        };
+        DatabaseStore::new_router_info(*self.own_ident_hash(), &ri_bytes, reply_token, instruction)
     }
 
     /// Обрабатывает payload I2NP-сообщения типа `DatabaseStore`.

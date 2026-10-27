@@ -316,6 +316,38 @@ SSU2: Packet was not Acked after 6 attempts. Terminate session
   PeerTest-сценария (msg 1–4 внутри сессии). У нас блок пока только
   логируется (`block not handled`) — это следующий этап.
 
+### Подтверждение публикации своего RouterInfo
+
+До 2026-10-27 наша публикация уходила с `reply_token = 0`: i2pd молча
+принимал `DatabaseStore`, а роутер не знал, дошло ли. Теперь
+`RouterPolicy::ri_publish_targets` умеет исключать уже опрошенные
+флудфиллы, `publish_own_ri_at` просит `DeliveryStatus` (gateway — мы,
+`tunnel_id = 0`), а `handle_delivery_status` сверяет `msg_id` с
+`publish_reply_token` (i2pd `PostDeliveryStatusMessage`).
+
+Проверено на лабораторном i2pd (`3.0.0-41-gbbfd3485`), которому в
+`ssu2.conf` временно добавили `floodfill = true` — иначе в netDb не
+было ни одного флудфилла и публиковать было некому:
+
+```
+router: свой RouterInfo опубликован, ждём DeliveryStatus peer=sJ~… token=957748755
+router: принято I2NP msg_type="DeliveryStatus" len=12
+router: публикация своего RouterInfo подтверждена peer=sJ~… token=957748755
+```
+
+На стороне i2pd в том же прогоне видно и обратное направление — он
+публиковал свой RI нам как флудфиллу и получил наш `DeliveryStatus`:
+
+```
+Router: Publishing our RouterInfo to 3aO7. reply token=3252778912
+Router: Publishing confirmed. reply token=3252778912
+```
+
+Не подтвердившаяся публикация (нет `DeliveryStatus` 1600 мс) уходит
+следующему флудфиллу; после 15 адресатов список исключённых
+сбрасывается — как `ROUTER_INFO_CONFIRMATION_TIMEOUT` и
+`ROUTER_INFO_MAX_PUBLISH_EXCLUDED_FLOODFILLS` в `RouterContext.h`.
+
 **Как это выглядело до 3.0.0 (баг 11, историческое).**
 
 На 2.61.0-822 i2pd публиковал один и тот же **истёкший** `LeaseSet2`

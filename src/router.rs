@@ -63,8 +63,6 @@
 //!   (шаг 3b) — сейчас логируются и отбрасываются;
 //! - `LeaseSet` в netDb (`DatabaseStore` не-RI): отдаём на уровень
 //!   destination'ов (шаг 3c);
-//! - `DeliveryStatus` как подтверждение публикации своего `RouterInfo`
-//!   (в i2pd — `RouterContext::PostDeliveryStatusMessage`);
 //! - пересылка `DatabaseLookup` на флудфилл, когда мы не флудфилл;
 //! - разброс интервала публикации `RouterInfo`
 //!   (`ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE` в i2pd) — нужен источник
@@ -73,7 +71,12 @@
 //!   (i2pd `RouterContext::UpdateAddress`).
 
 use std::{
-    collections::HashMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration,
+    collections::{HashMap, HashSet},
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
 };
 
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
@@ -125,6 +128,18 @@ pub const RI_PUBLISH_INTERVAL_SECS: u64 = 39 * 60;
 /// i2pd публикует ближайшему (`GetClosestFloodfill`) и на неудаче
 /// перебирает следующих; у нас тот же смысл с одним адресатом за тик.
 pub const RI_PUBLISH_TARGETS: usize = 1;
+
+/// Сколько ждём `DeliveryStatus` на публикацию своего `RouterInfo`.
+///
+/// i2pd: `ROUTER_INFO_CONFIRMATION_TIMEOUT` (`RouterContext.h:38`).
+pub const RI_PUBLISH_CONFIRMATION_TIMEOUT_MS: u64 = 1_600;
+
+/// Сколько флудфиллов помним как «пробовали, не подтвердили».
+///
+/// i2pd: `ROUTER_INFO_MAX_PUBLISH_EXCLUDED_FLOODFILLS`
+/// (`RouterContext.h:39`); при переполнении список очищается и
+/// публикация начинается заново с ближайшего.
+pub const RI_PUBLISH_MAX_EXCLUDED: usize = 15;
 
 /// Размер очереди событий «транспорты → роутер».
 const EVENT_QUEUE: usize = 256;
@@ -519,6 +534,23 @@ pub trait RouterPolicy: Send + Sync {
         Duration::from_secs(RI_PUBLISH_INTERVAL_SECS)
     }
 
+    /// Сколько ждать `DeliveryStatus` на публикацию своего `RouterInfo`.
+    ///
+    /// i2pd возвращает это значение из `RouterContext::Publish` и
+    /// ставит на него таймер переотправки.
+    fn ri_publish_confirmation_timeout(&self) -> Duration {
+        Duration::from_millis(RI_PUBLISH_CONFIRMATION_TIMEOUT_MS)
+    }
+
+    /// `reply_token` для публикации своего `RouterInfo`.
+    ///
+    /// i2pd берёт случайные 4 байта (`RAND_bytes` в
+    /// `RouterContext::Publish`); шов нужен, чтобы тесты
+    /// воспроизводили подтверждение без гонки за случайность.
+    fn ri_publish_reply_token(&self) -> u32 {
+        rand::random()
+    }
+
     /// Каким транспортом идти к роутеру с таким `RouterInfo`.
     ///
     /// По умолчанию: SSU2, если он есть в `RouterInfo`, иначе NTCP2
@@ -543,12 +575,20 @@ pub trait RouterPolicy: Send + Sync {
 
     /// Кому публиковать свой `RouterInfo`.
     ///
-    /// По умолчанию — ближайшие к нам флудфиллы; пустой результат
-    /// означает «публиковать некому» (роутер попробует на следующем
-    /// тике).
-    fn ri_publish_targets(&self, ctx: &RouterContext, limit: usize) -> Vec<IdentHash> {
+    /// По умолчанию — ближайшие к нам флудфиллы, кроме уже
+    /// опрошенных (`excluded`): i2pd `RouterContext::Publish` вызывает
+    /// `NetDb::GetClosestFloodfill (ident, m_PublishExcluded)`, чтобы
+    /// неподтверждённая публикация уходила следующему. Пустой
+    /// результат означает «публиковать некому» (роутер попробует на
+    /// следующем тике).
+    fn ri_publish_targets(
+        &self,
+        ctx: &RouterContext,
+        limit: usize,
+        excluded: &HashSet<IdentHash>,
+    ) -> Vec<IdentHash> {
         ctx.netdb()
-            .closest_floodfills(ctx.own_ident_hash(), limit)
+            .closest_floodfills_excluding(ctx.own_ident_hash(), limit, excluded)
             .into_iter()
             .map(|ri| *ri.ident_hash())
             .collect()
@@ -694,6 +734,13 @@ pub struct Router {
     last_ri_publish_ms: u64,
     /// Публиковали ли уже хоть раз (выбор интервала).
     published_ri: bool,
+    /// `reply_token` последней неподтверждённой публикации; `0` —
+    /// ожидания нет.
+    publish_reply_token: u32,
+    /// Когда переотправлять публикацию, если `DeliveryStatus` не пришёл.
+    publish_deadline_ms: Option<u64>,
+    /// Флудфиллы, которым уже отправляли RI и подтверждение не пришло.
+    publish_excluded: HashSet<IdentHash>,
 }
 
 impl Router {
@@ -716,6 +763,9 @@ impl Router {
             closed: 0,
             last_ri_publish_ms,
             published_ri: false,
+            publish_reply_token: 0,
+            publish_deadline_ms: None,
+            publish_excluded: HashSet::new(),
         }
     }
 
@@ -993,10 +1043,30 @@ impl Router {
     /// (i2pd `ScheduleInitialPublish`), дальше —
     /// [`RouterPolicy::ri_publish_interval`].
     ///
+    /// Если предыдущая публикация не подтверждена `DeliveryStatus`,
+    /// ждём [`RouterPolicy::ri_publish_confirmation_timeout`] и
+    /// переотправляем RI следующему флудфиллу (i2pd
+    /// `HandlePublishResendTimer` → `Publish`). Подтверждение
+    /// обрабатывает [`Router::handle_delivery_status`]: оно снимает
+    /// ожидание и возвращает обычный интервал.
+    ///
     /// # Errors
     ///
     /// Ошибки сборки `DatabaseStore`.
     pub async fn publish_own_ri_if_due(&mut self, now_ms: u64) -> Result<usize> {
+        if self.publish_reply_token != 0 {
+            let deadline = self.publish_deadline_ms.unwrap_or(now_ms);
+            if now_ms < deadline {
+                return Ok(0);
+            }
+            debug!(
+                token = self.publish_reply_token,
+                "router: публикация RouterInfo не подтверждена — пробуем следующий флудфилл"
+            );
+            self.publish_reply_token = 0;
+            self.publish_deadline_ms = None;
+            return self.publish_own_ri_at(now_ms).await;
+        }
         let interval = if self.published_ri {
             self.policy.ri_publish_interval()
         } else {
@@ -1006,12 +1076,7 @@ impl Router {
         if now_ms < self.last_ri_publish_ms.saturating_add(interval_ms) {
             return Ok(0);
         }
-        let sent = self.publish_own_ri().await?;
-        if sent > 0 {
-            self.last_ri_publish_ms = now_ms;
-            self.published_ri = true;
-        }
-        Ok(sent)
+        self.publish_own_ri_at(now_ms).await
     }
 
     /// Публикует свой `RouterInfo` флудфиллам из политики.
@@ -1021,29 +1086,96 @@ impl Router {
     /// # Errors
     ///
     /// Ошибки сборки `DatabaseStore` (RI не сериализуется).
-    pub async fn publish_own_ri(&self) -> Result<usize> {
-        let targets = self
-            .policy
-            .ri_publish_targets(&self.context, RI_PUBLISH_TARGETS);
+    pub async fn publish_own_ri(&mut self) -> Result<usize> {
+        let now_ms = self.clock.now_ms();
+        self.publish_own_ri_at(now_ms).await
+    }
+
+    /// Одна попытка публикации: выбор адресатов, `reply_token`, учёт
+    /// ожидания подтверждения.
+    async fn publish_own_ri_at(&mut self, now_ms: u64) -> Result<usize> {
+        // i2pd `RouterContext::Publish`: после 15 неподтверждённых
+        // попыток список исключённых сбрасывается.
+        if self.publish_excluded.len() > RI_PUBLISH_MAX_EXCLUDED {
+            warn!(
+                excluded = self.publish_excluded.len(),
+                "router: публикация RouterInfo не удалась 15 флудфиллам — начинаем заново"
+            );
+            self.publish_excluded.clear();
+        }
+        let targets = self.policy.ri_publish_targets(
+            &self.context,
+            RI_PUBLISH_TARGETS,
+            &self.publish_excluded,
+        );
         if targets.is_empty() {
             debug!("router: флудфиллов нет — свой RouterInfo не публикуем");
             return Ok(0);
         }
-        let store = self.context.build_own_database_store()?;
+        let token = self.policy.ri_publish_reply_token();
+        let store = self
+            .context
+            .build_own_database_store_with_reply(token, None)?;
         let message = I2npMessage::from_body(I2npBody::DatabaseStore(store))?;
         let mut sent = 0;
         for target in &targets {
             match self.send(target, message.clone()).await {
                 Ok(()) => {
                     sent += 1;
-                    debug!(peer = %target.to_base64(), "router: свой RouterInfo опубликован");
+                    debug!(
+                        peer = %target.to_base64(),
+                        token,
+                        "router: свой RouterInfo опубликован, ждём DeliveryStatus"
+                    );
                 }
                 Err(error) => {
                     warn!(peer = %target.to_base64(), %error, "router: свой RouterInfo не опубликован");
                 }
             }
         }
+        if sent > 0 {
+            let timeout = self.policy.ri_publish_confirmation_timeout();
+            let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            self.publish_excluded.extend(targets);
+            self.publish_reply_token = token;
+            self.publish_deadline_ms = Some(now_ms.saturating_add(timeout_ms));
+            self.last_ri_publish_ms = now_ms;
+            self.published_ri = true;
+        }
         Ok(sent)
+    }
+
+    /// `DeliveryStatus`: подтверждение публикации своего `RouterInfo`.
+    ///
+    /// i2pd `RouterContext::PostDeliveryStatusMessage` (`RouterContext.cpp:1327`):
+    /// совпал `m_PublishReplyToken` — публикация подтверждена, список
+    /// исключённых очищается, следующая плановая публикация — через
+    /// [`RouterPolicy::ri_publish_interval`]. Остальные `DeliveryStatus`
+    /// (подтверждения destination'ов) нам сейчас не адресованы.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::InvalidLength`], если body короче 12 байт.
+    pub fn handle_delivery_status(&mut self, from: &IdentHash, payload: &[u8]) -> Result<()> {
+        let status = DeliveryStatus::from_buffer(payload)?;
+        if self.publish_reply_token != 0 && status.msg_id == self.publish_reply_token {
+            info!(
+                peer = %from.to_base64(),
+                token = self.publish_reply_token,
+                "router: публикация своего RouterInfo подтверждена"
+            );
+            self.publish_excluded.clear();
+            self.publish_reply_token = 0;
+            self.publish_deadline_ms = None;
+            self.last_ri_publish_ms = self.clock.now_ms();
+            return Ok(());
+        }
+        debug!(
+            peer = %from.to_base64(),
+            msg_id = status.msg_id,
+            "router: DeliveryStatus без нашего ожидания (destination-подтверждение?)"
+        );
+        Ok(())
     }
 
     /// Обрабатывает событие одного транспорта.
@@ -1154,7 +1286,7 @@ impl Router {
     /// | `DatabaseLookup` | флудфилл → отвечаем из netDb/lsdb, иначе молчим |
     /// | `DatabaseSearchReply` | записываем `excluded`, спрашиваем RI у новых |
     /// | `Garlic` | [`RouterContext::handle_garlic`] + ответ (NSR) тому же пиру |
-    /// | `DeliveryStatus` | TODO: сверка с токеном своей публикации |
+    /// | `DeliveryStatus` | сверка с токеном своей публикации `RouterInfo` |
     /// | `TunnelData`/`TunnelGateway`/`Data`/`TunnelBuild*` | TODO: шаг 3b |
     ///
     /// # Errors
@@ -1179,12 +1311,8 @@ impl Router {
                 self.handle_database_search_reply(from, &message)?;
             }
             I2npMessageType::Garlic => self.handle_garlic(kind, from, &message).await?,
-            // `// TODO(step-3a-6): DeliveryStatus — подтверждение
-            // публикации: сверять msgID с токеном публикации и
-            // перепланировать публикацию (i2pd
-            // `RouterContext::PostDeliveryStatusMessage`).`
             I2npMessageType::DeliveryStatus => {
-                debug!(peer = %from.to_base64(), "router: DeliveryStatus (обработка публикации — TODO)");
+                self.handle_delivery_status(from, message.payload())?;
             }
             // `// TODO(step-3b): TunnelData/TunnelGateway/Data/
             // TunnelBuild*/TunnelTest — туннели и destination-трафик.`
