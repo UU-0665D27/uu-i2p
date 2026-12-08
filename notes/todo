@@ -1452,3 +1452,75 @@ grep -n "eDeliveryTypeTunnel\|eDeliveryTypeRouter\|HandleTunnelGatewayMsg" -B12 
   готов.
 - Отправка своего трафика в исходящий туннель (gateway-сторона
   destination'а) и публикация `LeaseSet` из пула.
+
+---
+
+# Итерация 2026-12-08 (21): ECIES-garlic для ответа на построение
+
+## Откуда
+
+После итерации 20 endpoint чужого исходящего туннеля отвечал создателю
+`ShortTunnelBuildReply` **напрямую** (`Router::send_build_next`,
+`BuildNext::Reply`). i2pd так не делает: ответ идёт через reply-туннель
+создателя и завёрнут в одноразовый ECIES-garlic. Создатель (мы, для
+своего исходящего пула) заранее регистрирует ключ/тег и может такой
+ответ расшифровать.
+
+## Что делаем
+
+По i2pd:
+
+- `TransitTunnel.cpp:463-489` (endpoint): `ShortTunnelBuildReply`
+  оборачивается `WrapECIESX25519Message(replyMsg, ck + 32, tag)` и
+  отправляется `CreateTunnelGatewayMsg(nextTunnelID, wrapped)` на
+  `nextIdent` — IBGW reply-туннеля. Если IBGW локальный, сообщение
+  кладётся в свой gateway-туннель (`GetTunnel(nextTunnelID)` +
+  `SendTunnelDataMsg` + `FlushTunnelDataMsgs`).
+- `Tunnel.cpp:133-146` (создатель): при прямой отправке build-запроса
+  регистрирует garlic-ключ последнего хопа
+  (`SubmitECIESx25519Key`, `m_ECIESx25519Tags`) — только если
+  `lastHop->ident != lastHop->nextIdent`.
+- `GarlicDestination::HandleECIESx25519TagMessage`
+  (`Garlic.cpp:560-574`): тег ищется **до** ratchet/`Noise_N`;
+  `SymmetricKeyTagSet::HandleNextMessage`
+  (`ECIESX25519AEADRatchetSession.cpp:144-178`) снимает
+  `AEAD(key, nonce = 0, AD = tag)` и берёт первый clove (padding
+  игнорирует).
+- `TunnelConfig.cpp:131` / `ShortECIESTunnelHopConfig::GetGarlicKey`:
+  `tag` — первые 8 байт `ck` после `RGarlicKeyAndTag`, ключ — `ck + 32`;
+  у нас это уже считает
+  `derive_record_keys` (`RecordKeys::garlic`), но создатель его терял.
+
+У нас: `TunnelBuildRequest.garlic`, `BuildNext::Reply.garlic`,
+`RouterContext::{submit_garlic_reply_keys, tag_keys,
+wrap_symmetric_garlic}` (padding 0..15 до 956 байт, как
+`CreateGarlicPayload`), `unwrap_symmetric_message` (+ `symmetric_tag`,
+`wrap_symmetric_blocks`) в `ecies_ratchet`, `Router::send_build_next`
+заворачивает ответ в garlic + `TunnelGateway`,
+`Router::send_tunnel_build` регистрирует ключ. Тем же
+`wrap_symmetric_garlic` теперь паддится и зашифрованный ответ на
+`DatabaseLookup` (`wrap_encrypted_lookup_reply`), раньше он шёл без
+padding'а.
+
+## Grep-выражения
+
+```sh
+grep -n "fn send_build_next\|fn send_tunnel_build\|fn deliver_own_build_reply" -B8 -A45 src/router.rs
+grep -n "fn submit_garlic_reply_keys\|tag_keys\|fn unwrap_tag_garlic\|fn handle_router_garlic" -B8 -A40 src/router_context.rs
+grep -n "fn unwrap_symmetric_message\|fn symmetric_tag\|fn wrap_symmetric_blocks" -B8 -A35 src/ecies_ratchet.rs
+grep -n "struct GarlicReplyKeys\|fn tag_u64" -B6 -A20 src/tunnel_build_crypto.rs
+grep -n "garlic" -B4 -A8 src/tunnel_pool.rs src/tunnel_participating.rs
+grep -n "WrapECIESX25519Message\|SubmitECIESx25519Key\|HandleECIESx25519TagMessage\|HandleNextMessage" -B12 -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TransitTunnel.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Garlic.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/ECIESX25519AEADRatchetSession.cpp
+```
+
+## Остаётся
+
+- Одноразовые garlic-ключи не истекают: если ответ на build не пришёл,
+  запись в `RouterContext::tag_keys` остаётся навсегда. В i2pd они тонут
+  в `m_ECIESx25519Tags` без срока; нужен лимит/таймаут (TODO).
+- Живой interop garlic-ответа на build не проверить на стенде из одного
+  i2pd: для 1-хопового туннеля endpoint и IBGW reply-туннеля — один и
+  тот же роутер, и по `Tunnel.cpp:133-146` garlic не используется
+  (`lastHop->ident == lastHop->nextIdent`). Нужны два удалённых роутера;
+  пока путь покрыт только unit/`tests/router*`.
+- Остальное из итерации 20 (`TunnelTest`, свой трафик, `LeaseSet` пула).

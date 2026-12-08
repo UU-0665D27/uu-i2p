@@ -62,12 +62,42 @@ use crate::tunnel_build_record::{
 use crate::tunnel_config::TunnelHopConfig;
 
 /// Ключ и тег garlic-обёртки ответа (только для endpoint-хопа).
+///
+/// Выводится из записи endpoint'а (`RGarlicKeyAndTag`): создатель
+/// регистрирует её у себя (`SubmitECIESx25519Key`), endpoint
+/// заворачивает в неё `ShortTunnelBuildReply`
+/// (`TransitTunnel.cpp:463-489`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct GarlicReplyKeys {
     /// Ключ ECIES-garlic (32 байта).
     pub key: [u8; 32],
     /// Session tag: первые 8 байт `ck` после `RGarlicKeyAndTag`.
     pub tag: [u8; 8],
+}
+
+impl GarlicReplyKeys {
+    /// Тег как `u64` в host-порядке — так его ищет i2pd
+    /// (`GarlicDestination::HandleECIESx25519TagMessage`: `memcpy` в
+    /// `uint64_t`), и так его пишет [`crate::ecies_ratchet::
+    /// wrap_symmetric_message`].
+    #[must_use]
+    pub const fn tag_u64(&self) -> u64 {
+        u64::from_le_bytes(self.tag)
+    }
+}
+
+impl core::fmt::Debug for GarlicReplyKeys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GarlicReplyKeys")
+            .field("tag", &self.tag)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for GarlicReplyKeys {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 /// Ключи, выведенные из одной записи.

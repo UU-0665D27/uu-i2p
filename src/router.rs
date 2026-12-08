@@ -95,7 +95,6 @@ use crate::{
     database_lookup::DatabaseLookup,
     database_store::DatabaseStore,
     delivery_status::DeliveryStatus,
-    ecies_ratchet::wrap_symmetric_message,
     error::{I2PError, Result},
     garlic_block::{EciesDelivery, EciesGarlicClove},
     garlic_body::GarlicBody,
@@ -1801,13 +1800,33 @@ impl Router {
     }
 
     /// Отправляет build-запрос первому хопу.
+    ///
+    /// Перед отправкой регистрирует одноразовый garlic-ключ endpoint'а:
+    /// ответ на исходящий туннель придёт в нём через reply-туннель
+    /// (`Tunnel::Build`, `Tunnel.cpp:133-146`).
     async fn send_tunnel_build(&mut self, request: TunnelBuildRequest) -> Result<()> {
-        self.send_to_peer(&request.first_hop, request.message).await
+        let TunnelBuildRequest {
+            first_hop,
+            message,
+            garlic,
+            ..
+        } = request;
+        if let Some(garlic) = garlic {
+            self.context.submit_garlic_reply_keys(&garlic);
+        }
+        self.send_to_peer(&first_hop, message).await
     }
 
     /// Отправляет `ShortTunnelBuild` следующему хопу или
     /// `ShortTunnelBuildReply` создателю.
-    async fn send_build_next(&self, send_msg_id: u32, next: BuildNext) -> Result<()> {
+    ///
+    /// Ответ endpoint'а идёт через reply-туннель создателя
+    /// (`TransitTunnel.cpp:463-489`): `ShortTunnelBuildReply`
+    /// заворачивается в одноразовый ECIES-garlic на ключ из записи
+    /// (`RGarlicKeyAndTag`) и уходит `TunnelGateway` на IBGW
+    /// reply-туннеля. Если IBGW — мы сами, сообщение кладётся в свой
+    /// gateway-туннель напрямую.
+    async fn send_build_next(&mut self, send_msg_id: u32, next: BuildNext) -> Result<()> {
         match next {
             BuildNext::Forward { ident, body } => {
                 let message = build_request_message(send_msg_id, &body)?;
@@ -1817,21 +1836,74 @@ impl Router {
                 ident,
                 tunnel_id,
                 message,
+                garlic,
             } => {
-                // TODO(tunnels): i2pd отправляет ответ endpoint'а не
-                // напрямую, а в ECIES-garlic (`RGarlicKeyAndTag` из
-                // Noise-CK) через `TunnelGateway` к IBGW reply-туннеля
-                // (`TransitTunnel.cpp:463-489`). Пока garlic-ключ записи
-                // никуда не сохраняется (`RecordKeys::garlic`), шлём
-                // `ShortTunnelBuildReply` как есть.
                 debug!(
                     peer = %ident.to_base64(),
                     tunnel_id,
+                    garlic = garlic.is_some(),
                     "router: ShortTunnelBuildReply создателю"
                 );
-                self.send(&ident, message).await
+                if ident == *self.context.own_ident_hash() {
+                    return self.deliver_own_build_reply(tunnel_id, &message).await;
+                }
+                let Some(garlic) = garlic else {
+                    // У записи не было endpoint-флага: прямого garlic'а
+                    // нет, отвечаем как есть.
+                    return self.send(&ident, message).await;
+                };
+                let wire = self.context.wrap_symmetric_garlic(
+                    &garlic.key,
+                    garlic.tag_u64(),
+                    &[EciesGarlicClove::wrap_local(&message)],
+                )?;
+                let payload = GarlicBody::new(wire).to_buffer()?;
+                let inner = I2npMessage::new(I2npMessageType::Garlic, payload);
+                let gateway = TunnelGatewayBody {
+                    tunnel_id,
+                    data: inner.to_buffer()?,
+                };
+                let out = I2npMessage::new(I2npMessageType::TunnelGateway, gateway.to_buffer()?);
+                self.send(&ident, out).await
             }
         }
+    }
+
+    /// Кладёт build-ответ в свой gateway-туннель.
+    ///
+    /// i2pd (`TransitTunnel.cpp:483-492`): когда IBGW reply-туннеля —
+    /// мы сами, `GetTunnel(tunnelID)->SendTunnelDataMsg(replyMsg)` +
+    /// `FlushTunnelDataMsgs`; garlic не нужен, сообщение входит в
+    /// туннель локально.
+    async fn deliver_own_build_reply(
+        &mut self,
+        tunnel_id: u32,
+        message: &I2npMessage,
+    ) -> Result<()> {
+        let data = message.to_buffer()?;
+        match self.context.handle_tunnel_gateway(tunnel_id, data)? {
+            Some(TunnelGatewayAction::Forward { ident, messages }) => {
+                debug!(
+                    tunnel_id,
+                    next = %ident.to_base64(),
+                    count = messages.len(),
+                    "router: build-reply через свой gateway-туннель"
+                );
+                for message in messages {
+                    self.send(&ident, message).await?;
+                }
+            }
+            Some(TunnelGatewayAction::NotGateway) => {
+                warn!(
+                    tunnel_id,
+                    "router: build-reply для туннеля, где мы не gateway"
+                );
+            }
+            None => {
+                warn!(tunnel_id, "router: build-reply для неизвестного туннеля");
+            }
+        }
+        Ok(())
     }
 
     /// Обрабатывает входящее `TunnelData`.
@@ -2112,7 +2184,7 @@ impl Router {
 
     /// `DatabaseLookup`: отвечаем из netDb/lsdb, если мы флудфилл.
     async fn handle_database_lookup(
-        &self,
+        &mut self,
         kind: TransportKind,
         from: &IdentHash,
         message: &I2npMessage,
@@ -2148,7 +2220,7 @@ impl Router {
         let tunnel_id = lookup.reply_tunnel_id.unwrap_or(0);
         // Зашифрованный ответ — если запрашивающий прислал ключ с тегом
         // (i2pd: только для ответов, идущих в туннель).
-        let Some(reply) = Self::wrap_encrypted_lookup_reply(&lookup, tunnel_id, reply)? else {
+        let Some(reply) = self.wrap_encrypted_lookup_reply(&lookup, tunnel_id, reply)? else {
             debug!(
                 peer = %target.to_base64(),
                 key = %lookup.key.to_base32(),
@@ -2175,12 +2247,13 @@ impl Router {
     /// когда он идёт в туннель (`replyTunnelID != 0`) и только если
     /// запрашивающий прислал ключ и хотя бы один тег; сам ответ —
     /// `garlic::WrapECIESX25519Message` (у нас
-    /// [`wrap_symmetric_message`]).
+    /// [`RouterContext::wrap_symmetric_garlic`]).
     ///
     /// `Ok(None)` — шифрованный ответ собрать нечем (тегов нет либо
     /// тег 32-байтовый, то есть `ElGamal/AES`, которого у нас нет):
     /// отвечать открытым текстом нельзя — запрашивающий ждёт шифр.
     fn wrap_encrypted_lookup_reply(
+        &mut self,
         lookup: &DatabaseLookup,
         tunnel_id: u32,
         reply: I2npMessage,
@@ -2211,8 +2284,11 @@ impl Router {
             expiration_secs: u32::try_from(reply.expiration_ms() / 1000).unwrap_or(u32::MAX),
             payload: reply.payload().to_vec(),
         };
-        let wire =
-            wrap_symmetric_message(&encrypted.session_key, u64::from_le_bytes(tag), &[clove])?;
+        let wire = self.context.wrap_symmetric_garlic(
+            &encrypted.session_key,
+            u64::from_le_bytes(tag),
+            &[clove],
+        )?;
         let payload = GarlicBody::new(wire).to_buffer()?;
         Ok(Some(I2npMessage::new(I2npMessageType::Garlic, payload)))
     }

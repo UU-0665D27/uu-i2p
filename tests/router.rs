@@ -37,7 +37,7 @@ use uu_i2p::{
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
     router_info_address::I2PAddress,
     short_tunnel_build::ShortTunnelBuildBody,
-    tunnel_build_crypto::{RecordKeys, encrypt_short_request, request_for_hop},
+    tunnel_build_crypto::{GarlicReplyKeys, RecordKeys, encrypt_short_request, request_for_hop},
     tunnel_config::{TunnelConfig, TunnelHopConfig},
     tunnel_fragments::{Delivery, TunnelMessageBlock, build_plain_tunnel_message},
     tunnel_layer::TunnelDecryption,
@@ -1710,6 +1710,28 @@ fn build_request_for_us(
     (message, keys)
 }
 
+/// Проверяет ответ endpoint'а: `TunnelGateway` в reply-туннель создателя,
+/// внутри — одноразовый ECIES-garlic с ожидаемым I2NP-сообщением
+/// (`TransitTunnel.cpp:463-489`).
+fn assert_garlic_reply(
+    message: &I2npMessage,
+    tunnel_id: u32,
+    garlic: &GarlicReplyKeys,
+    expected: (I2npMessageType, u32),
+) {
+    assert_eq!(message.message_type(), I2npMessageType::TunnelGateway);
+    let gateway = TunnelGatewayBody::from_buffer(message.payload()).expect("gateway");
+    assert_eq!(gateway.tunnel_id, tunnel_id);
+    let inner = I2npMessage::from_buffer(&gateway.data).expect("inner i2np");
+    assert_eq!(inner.message_type(), I2npMessageType::Garlic);
+    let body = GarlicBody::from_buffer(inner.payload()).expect("garlic body");
+    let blocks = uu_i2p::unwrap_symmetric_message(&garlic.key, &body.payload).expect("garlic");
+    let Some(GarlicBlock::EciesGarlicClove(clove)) = blocks.first() else {
+        panic!("ожидался ECIES-clove, получено {blocks:?}");
+    };
+    assert_eq!((clove.message_type, clove.message_id), expected);
+}
+
 #[tokio::test]
 async fn short_tunnel_build_is_accepted_and_forwarded() {
     let clock = FakeClock::new(NOW_MS);
@@ -1741,7 +1763,8 @@ async fn short_tunnel_build_endpoint_replies_to_creator() {
     let ctx = context(false);
     let creator = IdentHash::from_array([0x02; 32]);
     let hop = our_hop(&ctx, creator, 0x1234, 0x5678, true);
-    let (request, _keys) = build_request_for_us(&ctx, &hop, 0xBEEF);
+    let (request, keys) = build_request_for_us(&ctx, &hop, 0xBEEF);
+    let garlic = keys.garlic.clone().expect("endpoint получает garlic-ключ");
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
 
@@ -1750,14 +1773,18 @@ async fn short_tunnel_build_endpoint_replies_to_creator() {
         .await
         .expect("build");
 
+    // i2pd (`TransitTunnel.cpp:463-489`): ответ заворачивается в
+    // одноразовый ECIES-garlic и уходит `TunnelGateway` в reply-туннель
+    // создателя, а не `ShortTunnelBuildReply` напрямую.
     let sent = fake.sent();
     assert_eq!(sent.len(), 1, "endpoint отвечает создателю");
     assert_eq!(sent[0].0, creator);
-    assert_eq!(
-        sent[0].1.message_type(),
-        I2npMessageType::ShortTunnelBuildReply
+    assert_garlic_reply(
+        &sent[0].1,
+        0x5678,
+        &garlic,
+        (I2npMessageType::ShortTunnelBuildReply, 0xBEEF),
     );
-    assert_eq!(sent[0].1.msg_id(), 0xBEEF);
 }
 
 #[tokio::test]
@@ -1987,18 +2014,30 @@ async fn outbound_endpoint_delivers_router_and_tunnel() {
     let built = tunnel
         .build(REPLY_MSG_ID, request_minutes, &mut rng)
         .expect("build");
+    let garlic = built
+        .hops
+        .last()
+        .expect("hop")
+        .keys
+        .garlic
+        .clone()
+        .expect("garlic key");
     let request = build_request_message(0x1234_5678, &built.body).expect("request");
     router
         .handle_message(Transport::Ssu2, &creator, request)
         .await
         .expect("build request");
 
+    // Ответ endpoint'а — одноразовый ECIES-garlic в `TunnelGateway` к
+    // IBGW reply-туннеля создателя (`TransitTunnel.cpp:463-489`).
     let sent = fake.take_sent();
     assert_eq!(sent.len(), 1, "endpoint отвечает создателю");
     assert_eq!(sent[0].0, creator);
-    assert_eq!(
-        sent[0].1.message_type(),
-        I2npMessageType::ShortTunnelBuildReply
+    assert_garlic_reply(
+        &sent[0].1,
+        GATEWAY_TUNNEL_ID,
+        &garlic,
+        (I2npMessageType::ShortTunnelBuildReply, REPLY_MSG_ID),
     );
     assert!(
         router

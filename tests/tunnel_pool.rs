@@ -166,6 +166,10 @@ mod tests {
                 request.message.message_type(),
                 uu_i2p::I2npMessageType::ShortTunnelBuild
             );
+            assert!(
+                request.garlic.is_none(),
+                "ответ на входящий приходит `ShortTunnelBuild`-ом"
+            );
             establish(&mut pool, &mut fakes, request);
         }
         assert_eq!(pool.established_inbound_count(), 2);
@@ -184,6 +188,11 @@ mod tests {
                 leases.iter().any(|lease| lease.gateway == last.next_ident
                     && lease.tunnel_id == last.next_tunnel_id),
                 "outbound reply должен идти на IBGW установленного inbound"
+            );
+            assert_eq!(
+                request.garlic.is_some(),
+                last.ident != last.next_ident,
+                "garlic-ключ endpoint'а нужен, только если reply-IBGW — не он сам"
             );
             establish(&mut pool, &mut fakes, request);
         }

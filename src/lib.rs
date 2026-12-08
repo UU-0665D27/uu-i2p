@@ -93,7 +93,7 @@ pub use database_search_reply::DatabaseSearchReply;
 pub use database_store::{DatabaseStore, ReplyInstruction, StoreType};
 pub use delivery_status::{DELIVERY_STATUS_SIZE, DeliveryStatus};
 pub use ecies_destination::{EciesGarlicDestination, HandleResult};
-pub use ecies_ratchet::{RatchetSession, SessionState};
+pub use ecies_ratchet::{RatchetSession, SessionState, symmetric_tag, unwrap_symmetric_message};
 pub use error::{I2PError, Result};
 pub use garlic::{Delivery, GarlicClove, parse_garlic_payload, serialize_garlic_payload};
 pub use garlic_block::{

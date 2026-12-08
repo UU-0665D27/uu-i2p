@@ -1569,7 +1569,7 @@ impl RatchetSession {
 ///
 /// Получатель (`SymmetricKeyTagSet::HandleNextMessage`) расшифровывает
 /// payload тем же ключом и требует, чтобы **первым** блоком был clove;
-/// `DateTime`/`Padding` i2pd сюда не пишет, не пишем и мы.
+/// остальные блоки (padding) он не читает.
 ///
 /// # Errors
 ///
@@ -1583,7 +1583,17 @@ pub fn wrap_symmetric_message(
         .iter()
         .map(|c| GarlicBlock::EciesGarlicClove(c.clone()))
         .collect();
-    let plaintext = serialize_blocks(&blocks)?;
+    wrap_symmetric_blocks(key, tag, &blocks)
+}
+
+/// То же, но с произвольными блоками: нужен, чтобы дописать padding
+/// **после** clove'а (`RouterContext::wrap_symmetric_garlic`).
+///
+/// # Errors
+///
+/// Ошибки [`serialize_blocks`] и AEAD.
+pub fn wrap_symmetric_blocks(key: &[u8; 32], tag: u64, blocks: &[GarlicBlock]) -> Result<Vec<u8>> {
+    let plaintext = serialize_blocks(blocks)?;
 
     let tag_bytes = tag.to_le_bytes();
     let nonce = [0u8; 12];
@@ -1601,4 +1611,44 @@ pub fn wrap_symmetric_message(
     wire.extend_from_slice(&tag_bytes);
     wire.extend_from_slice(&ciphertext);
     Ok(wire)
+}
+
+/// Тег «симметричного» ECIES-garlic из wire (первые 8 байт) в том же
+/// host-порядке, в каком его пишет [`wrap_symmetric_message`].
+#[must_use]
+pub fn symmetric_tag(wire: &[u8]) -> Option<u64> {
+    let tag: [u8; 8] = wire.get(..8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(tag))
+}
+
+/// Расшифровывает «симметричное» ECIES-garlic сообщение.
+///
+/// Зеркало `SymmetricKeyTagSet::HandleNextMessage` из i2pd
+/// (`ECIESX25519AEADRatchetSession.cpp:144-178`): первые 8 байт — тег
+/// (он же `AD`), дальше `AEAD_ChaCha20Poly1305` с нулевой nonce.
+/// Возвращает **все** garlic-блоки payload'а: i2pd берёт только первый
+/// clove и игнорирует padding, у нас это делает вызывающий
+/// (`RouterContext::unwrap_tag_garlic`).
+///
+/// # Errors
+///
+/// [`I2PError::InvalidLength`], если `wire` короче тега и тега AEAD;
+/// [`I2PError::Malformed`], если AEAD не сходится; ошибки разбора
+/// блоков.
+pub fn unwrap_symmetric_message(key: &[u8; 32], wire: &[u8]) -> Result<Vec<GarlicBlock>> {
+    const TAG_LEN: usize = 8;
+    const AEAD_TAG_LEN: usize = 16;
+    if wire.len() < TAG_LEN + AEAD_TAG_LEN {
+        return Err(I2PError::InvalidLength {
+            expected: TAG_LEN + AEAD_TAG_LEN,
+            got: wire.len(),
+        });
+    }
+    let tag = &wire[..TAG_LEN];
+    let mut plaintext = vec![0u8; wire.len() - TAG_LEN - AEAD_TAG_LEN];
+    let nonce = [0u8; 12];
+    let len =
+        AeadChaCha20Poly1305::new().decrypt(key, &nonce, tag, &wire[TAG_LEN..], &mut plaintext)?;
+    plaintext.truncate(len);
+    parse_blocks(&plaintext)
 }

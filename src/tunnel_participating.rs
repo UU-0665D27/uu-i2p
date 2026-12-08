@@ -91,7 +91,9 @@ use crate::i2np::{I2npHeader, I2npMessageType};
 use crate::i2np_message::I2npMessage;
 use crate::short_tunnel_build::ShortTunnelBuildBody;
 use crate::tag::IdentHash;
-use crate::tunnel_build_crypto::{RecordKeys, decrypt_short_request, encrypt_reply_records};
+use crate::tunnel_build_crypto::{
+    GarlicReplyKeys, RecordKeys, decrypt_short_request, encrypt_reply_records,
+};
 use crate::tunnel_build_record::{
     BuildOptions, BuildRetCode, OPTION_AVAILABLE_BANDWIDTH, ShortBuildRequestRecord,
     ShortBuildResponseRecord,
@@ -212,6 +214,11 @@ pub enum BuildNext {
         body: ShortTunnelBuildBody,
     },
     /// Последний хоп: готовый `ShortTunnelBuildReply`.
+    ///
+    /// i2pd не шлёт его напрямую: ответ заворачивается в одноразовый
+    /// ECIES-garlic на ключ из записи (`garlic`) и уходит
+    /// `TunnelGateway` в reply-туннель
+    /// (`TransitTunnel.cpp:463-489`).
     Reply {
         /// Роутер, на котором находится reply-туннель создателя.
         ident: IdentHash,
@@ -219,6 +226,9 @@ pub enum BuildNext {
         tunnel_id: u32,
         /// Сообщение с заголовком `ShortTunnelBuildReply`.
         message: I2npMessage,
+        /// Ключ и тег garlic-обёртки ответа; `None`, если в записи не
+        /// было endpoint-флага.
+        garlic: Option<GarlicReplyKeys>,
     },
 }
 
@@ -628,6 +638,7 @@ impl TunnelParticipation {
                 ident: request.next_ident,
                 tunnel_id: request.next_tunnel,
                 message: build_reply_message(send_msg_id, body)?,
+                garlic: keys.garlic.clone(),
             }
         } else {
             BuildNext::Forward {

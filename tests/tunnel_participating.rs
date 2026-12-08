@@ -186,10 +186,12 @@ mod tests {
                     ident,
                     tunnel_id,
                     message,
+                    garlic,
                 } => {
                     assert_eq!(k, 2, "отвечает только последний хоп");
                     assert_eq!(ident, creator());
                     assert_eq!(tunnel_id, REPLY_TUNNEL_ID);
+                    assert!(garlic.is_some(), "endpoint получает garlic-ключ");
                     assert_eq!(
                         message.message_type(),
                         I2npMessageType::ShortTunnelBuildReply
@@ -231,12 +233,14 @@ mod tests {
             ident,
             tunnel_id,
             message,
+            garlic,
         } = outcome.next
         else {
             panic!("единственный хоп обязан ответить создателю");
         };
         assert_eq!(ident, creator());
         assert_eq!(tunnel_id, REPLY_TUNNEL_ID);
+        assert!(garlic.is_some(), "endpoint получает garlic-ключ");
 
         let mut final_body = ShortTunnelBuildBody::from_buffer(message.payload()).unwrap();
         let result = process_short_build_reply(&mut final_body, &built.hops).unwrap();

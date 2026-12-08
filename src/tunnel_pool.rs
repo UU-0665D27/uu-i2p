@@ -58,6 +58,7 @@ use crate::inbound_tunnel::InboundTunnel;
 use crate::outbound_tunnel::OutboundTunnel;
 use crate::short_tunnel_build::ShortTunnelBuildBody;
 use crate::tag::IdentHash;
+use crate::tunnel_build_crypto::GarlicReplyKeys;
 use crate::tunnel_build_record::NUM_TUNNEL_BUILD_RECORDS;
 use crate::tunnel_config::{TunnelConfig, TunnelHopConfig};
 use crate::tunnel_fragments::TunnelMessageBlock;
@@ -342,6 +343,11 @@ pub struct TunnelBuildRequest {
     pub first_hop: IdentHash,
     /// I2NP `ShortTunnelBuild`.
     pub message: I2npMessage,
+    /// Ключ и тег одноразового garlic'а, в который endpoint завернёт
+    /// ответ (`Tunnel::Build` → `SubmitECIESx25519Key`,
+    /// `Tunnel.cpp:133-146`). `None` — ответ придёт напрямую (нет
+    /// reply-туннеля или IBGW совпал с endpoint'ом).
+    pub garlic: Option<GarlicReplyKeys>,
 }
 
 /// Результат [`TunnelPool::manage`].
@@ -919,6 +925,9 @@ impl TunnelPool {
             reply_msg_id,
             first_hop,
             message,
+            // У входящего ответ приходит `ShortTunnelBuild`-ом, garlic
+            // не нужен (`Tunnel.cpp:744-763`).
+            garlic: None,
         };
         let pooled = PooledInbound {
             key,
@@ -956,6 +965,15 @@ impl TunnelPool {
         let reply_msg_id = random_nonzero(&mut self.rng);
         let mut tunnel = OutboundTunnel::new(config, publics.clone(), self.our_ident)?;
         let built = tunnel.build(reply_msg_id, minutes_since_epoch(now_secs), &mut self.rng)?;
+        // i2pd `Tunnel::Build` (`Tunnel.cpp:133-146`) регистрирует
+        // garlic-ключ последнего хопа, только если reply-IBGW — не сам
+        // endpoint; иначе ответ идёт локальным путём.
+        let last = tunnel.config().last_hop();
+        let garlic = built
+            .hops
+            .last()
+            .and_then(|hop| hop.keys.garlic.clone())
+            .filter(|_| last.ident != last.next_ident);
         let message = build_request_message(reply_msg_id, &built.body)?;
         let first_hop = tunnel.first_hop()?.ident;
         let key = self.allocate_key(TunnelDirection::Outbound);
@@ -964,6 +982,7 @@ impl TunnelPool {
             reply_msg_id,
             first_hop,
             message,
+            garlic,
         };
         let pooled = PooledOutbound {
             key,

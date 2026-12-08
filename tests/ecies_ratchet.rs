@@ -988,3 +988,43 @@ fn ack_for_stale_message_does_not_clear_pending_request() {
         "ждём подтверждения именно msgID 2"
     );
 }
+
+/// «Симметричный» ECIES-garlic: tag(8) || AEAD(key, nonce=0, AD=tag).
+///
+/// Так i2pd отвечает на build-запрос (`WrapECIESX25519Message`) и на
+/// зашифрованный `DatabaseLookup`; получатель находит ключ по тегу
+/// (`SymmetricKeyTagSet::HandleNextMessage`).
+#[test]
+fn symmetric_garlic_roundtrip_uses_tag_as_ad() {
+    use uu_i2p::ecies_ratchet::{symmetric_tag, unwrap_symmetric_message, wrap_symmetric_message};
+
+    let key = [0x42u8; 32];
+    let tag = 0x1122_3344_5566_7788u64;
+    let clove = EciesGarlicClove::wrap_local(&uu_i2p::I2npMessage::new(
+        I2npMessageType::Data,
+        vec![1, 2, 3],
+    ));
+    let wire = wrap_symmetric_message(&key, tag, &[clove]).expect("wrap");
+
+    let tag_bytes: [u8; 8] = wire[..8].try_into().expect("tag");
+    assert_eq!(tag_bytes, tag.to_le_bytes(), "тег в host-порядке");
+    assert_eq!(symmetric_tag(&wire), Some(tag));
+
+    let blocks = unwrap_symmetric_message(&key, &wire).expect("unwrap");
+    let Some(GarlicBlock::EciesGarlicClove(parsed)) = blocks.first() else {
+        panic!("ожидался ECIES-clove, получено {blocks:?}");
+    };
+    assert_eq!(parsed.payload, [1, 2, 3]);
+
+    // Другой ключ — AEAD не сходится (AD — тот же тег).
+    assert!(unwrap_symmetric_message(&[0x43u8; 32], &wire).is_err());
+    // Испорченный тег в AD — тоже.
+    let mut broken = wire.clone();
+    broken[0] ^= 0xff;
+    assert!(unwrap_symmetric_message(&key, &broken).is_err());
+    // Слишком короткий wire.
+    assert!(matches!(
+        unwrap_symmetric_message(&key, &wire[..20]),
+        Err(I2PError::InvalidLength { .. })
+    ));
+}

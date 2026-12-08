@@ -1203,7 +1203,7 @@ fn wrap_router_garlic(router_static_public: &[u8; 32], msg: &I2npMessage) -> I2n
 
 #[test]
 fn router_garlic_yields_inner_i2np() {
-    let ctx = minimal_ctx();
+    let mut ctx = minimal_ctx();
     let router_pub = array32(
         ctx.config()
             .keys()
@@ -1231,7 +1231,7 @@ fn router_garlic_yields_inner_i2np() {
 
 #[test]
 fn router_garlic_for_other_key_yields_nothing() {
-    let ctx = minimal_ctx();
+    let mut ctx = minimal_ctx();
     // Ключ «другого» роутера: наш identity его не расшифрует — это не
     // ошибка, а «не нам».
     let other_pub = *I2PX25519Keys::generate().public_key();
@@ -1253,7 +1253,7 @@ fn router_garlic_for_other_key_yields_nothing() {
 
 #[test]
 fn router_garlic_garbage_is_empty_not_error() {
-    let ctx = minimal_ctx();
+    let mut ctx = minimal_ctx();
     let garlic =
         I2npMessage::from_body(I2npBody::Garlic(GarlicBody::new(vec![0xab; 200]))).expect("garlic");
 
@@ -1262,6 +1262,89 @@ fn router_garlic_garbage_is_empty_not_error() {
         .expect("не ошибка");
 
     assert_eq!(messages.len(), 0, "мусор — не ошибка и не сообщения");
+}
+
+/// Одноразовый ECIES-garlic ответа на build-запрос.
+///
+/// Создатель регистрирует ключ endpoint'а (`SubmitECIESx25519Key`),
+/// endpoint заворачивает в него `ShortTunnelBuildReply`. i2pd ищет тег
+/// **до** `Noise_N` (`Garlic.cpp:503-524`) и удаляет его при попадании
+/// (`SymmetricKeyTagSet::HandleNextMessage`).
+#[test]
+fn tag_garlic_reply_is_unwrapped_once() {
+    use uu_i2p::{EciesGarlicClove, tunnel_build_crypto::GarlicReplyKeys};
+
+    let mut ctx = minimal_ctx();
+    let reply = I2npMessage::from_body(I2npBody::Garlic(GarlicBody::new(vec![1, 2, 3])))
+        .expect("reply message");
+    let keys = GarlicReplyKeys {
+        key: [0x5a; 32],
+        tag: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+    };
+    ctx.submit_garlic_reply_keys(&keys);
+    assert_eq!(ctx.pending_garlic_keys(), 1);
+
+    let wire = ctx
+        .wrap_symmetric_garlic(
+            &keys.key,
+            keys.tag_u64(),
+            &[EciesGarlicClove::wrap_local(&reply)],
+        )
+        .expect("wrap");
+    // i2pd почти всегда дописывает padding после clove'а.
+    let plain = uu_i2p::unwrap_symmetric_message(&keys.key, &wire).expect("plain");
+    assert!(
+        matches!(plain.last(), Some(uu_i2p::GarlicBlock::Padding(_))),
+        "padding как в `CreateGarlicPayload`"
+    );
+    let garlic =
+        I2npMessage::from_body(I2npBody::Garlic(GarlicBody::new(wire))).expect("garlic message");
+
+    let messages = ctx
+        .handle_router_garlic(garlic.payload())
+        .expect("tag garlic");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].message_type(), I2npMessageType::Garlic);
+    assert_eq!(ctx.pending_garlic_keys(), 0, "ключ одноразовый");
+
+    // Повторно тот же тег уже не наш.
+    let again = ctx
+        .handle_router_garlic(garlic.payload())
+        .expect("не ошибка");
+    assert!(again.is_empty(), "тег удалён после первого приёма");
+}
+
+/// Garlic с незнакомым тегом — не наш, не ошибка.
+#[test]
+fn tag_garlic_for_unknown_tag_yields_nothing() {
+    use uu_i2p::{EciesGarlicClove, tunnel_build_crypto::GarlicReplyKeys};
+
+    let mut ctx = minimal_ctx();
+    let reply =
+        I2npMessage::from_body(I2npBody::Garlic(GarlicBody::new(vec![9]))).expect("reply message");
+    let keys = GarlicReplyKeys {
+        key: [0x5a; 32],
+        tag: [0x01; 8],
+    };
+    // Ключ не регистрировали: тег не наш.
+    let wire = ctx
+        .wrap_symmetric_garlic(
+            &keys.key,
+            keys.tag_u64(),
+            &[EciesGarlicClove::wrap_local(&reply)],
+        )
+        .expect("wrap");
+    // i2pd почти всегда дописывает padding после clove'а.
+    let plain = uu_i2p::unwrap_symmetric_message(&keys.key, &wire).expect("plain");
+    assert!(
+        matches!(plain.last(), Some(uu_i2p::GarlicBlock::Padding(_))),
+        "padding как в `CreateGarlicPayload`"
+    );
+    let garlic =
+        I2npMessage::from_body(I2npBody::Garlic(GarlicBody::new(wire))).expect("garlic message");
+
+    let messages = ctx.handle_router_garlic(garlic.payload()).expect("garlic");
+    assert_eq!(messages.len(), 0, "неизвестный тег — не нам");
 }
 
 // --- LeaseSet: хранение и ответы (флудфилл) ------------------------------

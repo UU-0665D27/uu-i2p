@@ -48,8 +48,9 @@ use crate::{
     database_store::{DatabaseStore, ReplyInstruction, StoreType},
     delivery_status::DeliveryStatus,
     ecies_destination::EciesGarlicDestination,
+    ecies_ratchet::{symmetric_tag, unwrap_symmetric_message, wrap_symmetric_blocks},
     error::{I2PError, Result},
-    garlic_block::{GarlicBlock, parse_blocks},
+    garlic_block::{GarlicBlock, parse_blocks, serialize_blocks},
     garlic_body::GarlicBody,
     i2np::I2npMessageType,
     i2np_message::{I2npBody, I2npMessage},
@@ -62,15 +63,16 @@ use crate::{
     router_info::FullRouterInfo,
     short_tunnel_build::ShortTunnelBuildBody,
     timestamp::{date_string, now_s},
+    tunnel_build_crypto::GarlicReplyKeys,
     tunnel_fragments::TunnelMessageBlock,
     tunnel_messages::TunnelDataBody,
     tunnel_participating::{TunnelDataAction, TunnelGatewayAction, TunnelParticipation},
     tunnel_peer_selector::NetDbPeerSelector,
     tunnel_pool::{TunnelManageResult, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome},
 };
-use rand::{SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tracing::{debug, info, trace, warn};
@@ -186,6 +188,14 @@ pub struct RouterContext {
     /// входящего туннеля: фрагментация, IV, padding).
     rng: StdRng,
     ecies: EciesGarlicDestination,
+    /// Одноразовые ECIES-ключи ответов на наш build-запрос
+    /// (i2pd `m_ECIESx25519Tags` / `SubmitECIESx25519Key`).
+    ///
+    /// Создатель туннеля регистрирует ключ endpoint'а перед отправкой
+    /// запроса, а endpoint заворачивает в него `ShortTunnelBuildReply`.
+    /// Ключ одноразовый: при приёме тег удаляется
+    /// (`GarlicDestination::HandleECIESx25519TagMessage`).
+    tag_keys: HashMap<u64, [u8; 32]>,
     netdb_requests: NetDbRequests,
     /// `msg_id` из `DeliveryStatus`, пришедших локальными clove'ами
     /// destination-garlic'а.
@@ -204,6 +214,75 @@ pub struct RouterContext {
 
 impl RouterContext {
     // --- Garlic ----------------------------------------------------------
+
+    /// Регистрирует одноразовый ключ ответа на build-запрос.
+    ///
+    /// i2pd `RouterContext::SubmitECIESx25519Key`
+    /// (`RouterContext.cpp:1340-1358`) → `GarlicDestination::
+    /// AddECIESx25519Key` (`Garlic.cpp:474-478`). Создатель туннеля
+    /// вызывает это перед отправкой `ShortTunnelBuild`, endpoint
+    /// заворачивает в ключ `ShortTunnelBuildReply`.
+    pub fn submit_garlic_reply_keys(&mut self, keys: &GarlicReplyKeys) {
+        self.tag_keys.insert(keys.tag_u64(), keys.key);
+    }
+
+    /// Сколько одноразовых garlic-ключей ждёт ответа (для тестов).
+    #[must_use]
+    pub fn pending_garlic_keys(&self) -> usize {
+        self.tag_keys.len()
+    }
+
+    /// Оборачивает cloves в «симметричный» ECIES-garlic с padding'ом.
+    ///
+    /// i2pd `WrapECIESX25519Message`
+    /// (`ECIESX25519AEADRatchetSession.cpp:1490-1517`) зовёт
+    /// `CreateGarlicPayload(..., 956)`: тот после clove'а почти всегда
+    /// дописывает блок `Padding` из 0..15 нулей, чтобы размер ответа не
+    /// выдавал его содержимое. Получатель читает только первый блок
+    /// (`SymmetricKeyTagSet::HandleNextMessage`), поэтому padding
+    /// безвреден.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки [`serialize_blocks`] и AEAD.
+    pub fn wrap_symmetric_garlic(
+        &mut self,
+        key: &[u8; 32],
+        tag: u64,
+        cloves: &[EciesGarlicClove],
+    ) -> Result<Vec<u8>> {
+        let mut blocks: Vec<GarlicBlock> = cloves
+            .iter()
+            .cloned()
+            .map(GarlicBlock::EciesGarlicClove)
+            .collect();
+        let len = serialize_blocks(&blocks)?.len();
+        if let Some(size) = self.symmetric_padding(len) {
+            blocks.push(GarlicBlock::Padding(size));
+        }
+        wrap_symmetric_blocks(key, tag, &blocks)
+    }
+
+    /// Размер padding'а по `CreateGarlicPayload`
+    /// (`ECIESX25519AEADRatchetSession.cpp:1479-1487`).
+    ///
+    /// `OPTIMAL_SIZE` — тот самый `956` из `WrapECIESX25519Message`.
+    /// `None` — i2pd не паддит, если до оптимума 0..3 байта.
+    fn symmetric_padding(&mut self, len: usize) -> Option<usize> {
+        const OPTIMAL_SIZE: usize = 956;
+        let delta = i64::try_from(OPTIMAL_SIZE).ok()? - i64::try_from(len).ok()?;
+        if (0..=3).contains(&delta) {
+            return None;
+        }
+        let mut size = u32::from(self.rng.random_range(0..=15u8));
+        if delta > 3 {
+            let delta = delta - 3;
+            if i64::from(size) > delta {
+                size %= u32::try_from(delta).ok()?;
+            }
+        }
+        usize::try_from(size).ok()
+    }
 
     /// Обрабатывает входящее I2NP-сообщение типа `Garlic` (type=11).
     ///
@@ -349,19 +428,32 @@ impl RouterContext {
     /// например чужая destination-сессия) — возвращается пустой список:
     /// это не ошибка, а «не нам».
     ///
+    /// ## Одноразовый тег
+    ///
+    /// i2pd `GarlicDestination::HandleGarlicMessage` (`Garlic.cpp:503-524`)
+    /// сначала пробует `HandleECIESx25519TagMessage`, и только потом
+    /// `Noise_N`. Тег — ключ, который создатель туннеля заранее
+    /// зарегистрировал через `SubmitECIESx25519Key`, чтобы получить
+    /// ответ на `ShortTunnelBuild` через reply-туннель. Ключ
+    /// одноразовый: при попадании тег удаляется.
+    ///
     /// # Errors
     ///
     /// [`Error::Malformed`] — payload не является `GarlicBody`;
-    /// ошибки разбора garlic-blocks ([`parse_blocks`]).
-    pub fn handle_router_garlic(&self, i2np_payload: &[u8]) -> Result<Vec<I2npMessage>> {
+    /// ошибки [`parse_blocks`] и AEAD одноразового garlic'а.
+    pub fn handle_router_garlic(&mut self, i2np_payload: &[u8]) -> Result<Vec<I2npMessage>> {
         let body = GarlicBody::from_buffer(i2np_payload)?;
-        let Some(plain) = self.unwrap_router_garlic(&body.payload) else {
-            trace!("handle_router_garlic: не Noise_N на наш ключ");
+        let blocks = if let Some(blocks) = self.unwrap_tag_garlic(&body.payload)? {
+            blocks
+        } else if let Some(plain) = self.unwrap_router_garlic(&body.payload) {
+            parse_blocks(&plain)?
+        } else {
+            trace!("handle_router_garlic: ни тег, ни Noise_N не наши");
             return Ok(Vec::new());
         };
 
         let mut messages = Vec::new();
-        for block in parse_blocks(&plain)? {
+        for block in blocks {
             let GarlicBlock::EciesGarlicClove(clove) = block else {
                 continue;
             };
@@ -376,6 +468,27 @@ impl RouterContext {
         }
         debug!(count = messages.len(), "handle_router_garlic: разобран");
         Ok(messages)
+    }
+
+    /// Одноразовый ECIES-garlic по тегу.
+    ///
+    /// `Ok(None)` — тег не наш (ключ не регистрировали). Если тег наш,
+    /// ключ **удаляется**, и дальше либо блоки, либо ошибка AEAD —
+    /// так же `GarlicDestination::HandleECIESx25519TagMessage`
+    /// (`Garlic.cpp:560-574`) не оставляет тег на второй раз.
+    ///
+    /// # Errors
+    ///
+    /// См. [`unwrap_symmetric_message`].
+    fn unwrap_tag_garlic(&mut self, wire: &[u8]) -> Result<Option<Vec<GarlicBlock>>> {
+        let Some(tag) = symmetric_tag(wire) else {
+            return Ok(None);
+        };
+        let Some(key) = self.tag_keys.remove(&tag) else {
+            return Ok(None);
+        };
+        trace!(tag, "unwrap_tag_garlic: ключ найден");
+        unwrap_symmetric_message(&key, wire).map(Some)
     }
 
     /// Одноразовая `Noise_N`-расшифровка роутерного garlic.
@@ -580,6 +693,7 @@ impl RouterContext {
             tunnel_pool: None,
             rng: StdRng::from_rng(&mut rand::rng()),
             ecies,
+            tag_keys: HashMap::new(),
             pending_delivery_status: Vec::new(),
         })
     }
