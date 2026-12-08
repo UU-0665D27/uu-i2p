@@ -88,6 +88,28 @@ RUST_LOG=uu_i2p=debug cargo run --example uu-i2p-router-i2pd -- \
 `./run_test_live_i2pd_ntcp2.sh` — то же для NTCP2 с RI `i2pd-debug.ri`
 в корне репозитория.
 
+## Сеть из нескольких i2pd (netns-лаборатория)
+
+Одиночный стенд — не флудфилл и ничего не знает о других роутерах, так
+что на нём не проверить публикацию RI/`LeaseSet2`, выбор флудфилла и
+транзитные туннели. Для этого есть `./run_netns_lab.sh`: N i2pd в
+отдельных network namespace (rootless, через `unshare -Urn`), veth+bridge
+`10.66.0.0/24`, часть узлов — флудфиллы, опционально `tc netem` на
+линках. Устройство, засев netDb в два этапа и разбор логов —
+`notes/netns-lab.md`.
+
+```sh
+# 4 узла, 1-2 флудфиллы, по завершении стенд гаснет
+./run_netns_lab.sh up --i2pd /home/u_uu/Documents/o/code/c/I2PD/i2pd_asan_ubsan_3.0.0-245-gc536494c
+# оставить живым и цепляться нашим роутером
+./run_netns_lab.sh up --keep --nodes 6 --floodfills 1,2,5 --delay-ms 20
+./run_netns_lab.sh status
+./run_netns_lab.sh down        # kill -9 по pid-файлам, не killall
+```
+
+Наш пример понимает `UU_I2P_LAB_IP` — адрес, на который биндятся сокеты
+и который публикуется в RI; `--uu` в скрипте поднимает такой узел сам.
+
 Loopback-interop работает только потому, что стенд ставит
 `reservedrange = false`; с нашей стороны нужны
 `RouterConfigBuilder::allow_reserved_advertise(true)` и loopback-адрес в своём

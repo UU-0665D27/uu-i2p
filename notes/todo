@@ -1742,3 +1742,42 @@ grep -n "LeaseSetDestination::Publish\|HandlePublishConfirmationTimer\|CreateNew
   изменения набора лиз (эквивалентно, но без `post`).
 - Прежние хвосты: `tag_keys` без срока жизни, `TunnelTest` раз в
   manage, периодическая проверка публикации LS.
+
+# Итерация 2026-12-08 (24, кандидат): сеть i2pd в netns и соединение по требованию
+
+## Откуда
+
+Одиночный стенд i2pd — не флудфилл и не знает других роутеров, поэтому
+публикация RI/`LeaseSet2`, выбор флудфилла и транзит на нём не
+проверяются. Сделана rootless-лаборатория `run_netns_lab.sh`
+(идея — yggdrasil `misc/run-schannel-netns`, `misc/run-twolink-test`):
+N i2pd в отдельных network namespace, veth+bridge `10.66.0.0/24`,
+часть узлов — флудфиллы, `tc netem` на линках, засев netDb RI соседей
+в два этапа. Разбор — `notes/netns-lab.md`.
+
+Лаборатория сразу показала пробел: когда i2pd присылает нам
+`ShortTunnelBuild`/`TunnelData`, следующий хоп может быть ещё не
+подключён, и `Router::send` падает с `ssu2 pool: no session for peer`.
+В i2pd `Transports::PostMessages` (`Transports.cpp:497-540`) в этом
+случае заводит `Peer` и звонит по RI из netDb.
+
+## Что делать
+
+- `Router::send` (или обёртка над транспортами): если сессии нет,
+  найти RI в netDb и `dial` (шов — `TransportPool`/`RouterPolicy`, как
+  `Transports::PostMessages`); ошибку «нет RI»/«недостижим» оставить
+  прежней.
+- Не звонить себе (`ident == own`), не звонить забаненным и
+  `IsUnreachable` (`Transports.cpp:526-532`).
+- Лаборатория: `./run_netns_lab.sh up --keep --nodes 4 --floodfills 1,2`
+  и `--uu`, смотреть, что предупреждение `no session for peer` исчезает,
+  а транзитные туннели доходят до `TunnelData` на следующем хопе.
+
+## Grep-выражения
+
+```sh
+grep -n "pub async fn send\|pub async fn dial\|fn tick" -B8 -A40 src/router.rs
+grep -n "no session for peer" -B10 -A10 src/ssu2_pool.rs src/ntcp2_pool.rs
+grep -n "Transports::PostMessages\|Transports::SendMessages" -A60 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp
+grep -n "netdb().find\|find_router_info" -B4 -A12 src/router_context.rs src/netdb.rs
+```

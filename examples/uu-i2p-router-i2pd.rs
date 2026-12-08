@@ -67,6 +67,20 @@
 //! (или `UU_I2P_LIVE_RI` / `UU_I2P_LIVE_SSU2` / `UU_I2P_LIVE_NTCP2` /
 //! `UU_I2P_SECS` / `UU_I2P_LIVE_PROXY`).
 //!
+//! ## netns-лаборатория
+//!
+//! В сети из нескольких i2pd (`run_netns_lab.sh`, `notes/netns-lab.md`)
+//! loopback не годится: соседи живут в других namespace'ах. Переменная
+//! `UU_I2P_LAB_IP=10.66.0.x` заставляет биндить оба сокета на этот
+//! адрес и публиковать его же в RI:
+//!
+//! ```text
+//! nsenter -t <holder-pid> -n -- env UU_I2P_LAB_IP=10.66.0.14 \
+//!     UU_I2P_FLOODFILL=0 RUST_LOG=uu_i2p=info \
+//!     ./target/debug/examples/uu-i2p-router-i2pd \
+//!     /tmp/uu-i2p-netns-lab/n1/router.info 10.66.0.11:12345 --secs 60
+//! ```
+//!
 //! ## Что смотреть
 //!
 //! Прогон и разбор логов — в `notes/router-live-i2pd.md`.
@@ -411,9 +425,23 @@ impl LocalRouter {
     /// i2pd выбрал нас ближайшим флудфиллом и спросил `LeaseSet`.
     /// В `--ntcp2` добавляется NTCP2-адрес: i2pd сверяет его `s` со
     /// статическим ключом handshake (`NTCP2.cpp`).
+    ///
+    /// В netns-лаборатории (`run_netns_lab.sh`) loopback бесполезен:
+    /// i2pd-соседи живут в другом namespace. `UU_I2P_LAB_IP` задаёт
+    /// адрес, на который биндятся оба сокета и который публикуется в
+    /// RI; без переменной поведение прежнее.
     async fn build(ntcp2: bool) -> Self {
+        let lab_ip = std::env::var("UU_I2P_LAB_IP").ok();
+        let bind_ip = lab_ip.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+        let published_ip: IpAddr = lab_ip
+            .as_deref()
+            .and_then(|ip| ip.parse().ok())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
         // Свой UDP-сокет: порт нужен до сборки RI (его публикуем).
-        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp");
+        let socket = UdpSocket::bind((bind_ip.as_str(), 0))
+            .await
+            .expect("bind udp");
         let addr = socket.local_addr().expect("local_addr");
 
         // Ключи: identity роутера и статик транспортов (в i2pd у NTCP2 и
@@ -425,7 +453,11 @@ impl LocalRouter {
         let intro: [u8; 32] = rand::random();
 
         let ntcp2_listener = if ntcp2 {
-            Some(TcpListener::bind("127.0.0.1:0").await.expect("bind tcp"))
+            Some(
+                TcpListener::bind((bind_ip.as_str(), 0))
+                    .await
+                    .expect("bind tcp"),
+            )
         } else {
             None
         };
@@ -436,7 +468,7 @@ impl LocalRouter {
         let mut builder = RouterConfig::builder()
             .keys(router_keys)
             .ntcp2_keys(ntcp2_static, [0x42; 16])
-            .listen_ssu2_published(addr, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .listen_ssu2_published(addr, published_ip)
             .ssu2_intro_key(intro)
             // `UU_I2P_FLOODFILL=0` — сосед для POC-стенда: набивает netDb
             // i2pd, но не перебивает наш флудфилл в `m_Floodfills`,
@@ -444,7 +476,7 @@ impl LocalRouter {
             .floodfill(std::env::var("UU_I2P_FLOODFILL").map_or(true, |v| v != "0"))
             .allow_reserved_advertise(true);
         if let Some(ntcp2_addr) = ntcp2_listen_addr {
-            builder = builder.listen_published(ntcp2_addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
+            builder = builder.listen_published(ntcp2_addr, published_ip);
         }
         let config = builder.build().expect("RouterConfig");
 
