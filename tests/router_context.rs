@@ -14,7 +14,9 @@ use uu_i2p::{
     private_keys::I2PPrivateKeys,
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
     router_info_address::I2PAddress,
+    short_tunnel_build::ShortTunnelBuildBody,
     timestamp::date_string,
+    tunnel_pool::{TunnelPoolConfig, TunnelReplyOutcome},
 };
 
 /// Нулевое время для прямых вызовов `send_blocks`: `AckRequest` не
@@ -1672,4 +1674,84 @@ fn garlic_clove_delivery_status_is_surfaced_to_router() {
         bob_ctx.take_pending_delivery_status().is_empty(),
         "повторный забор не должен отдавать тот же статус"
     );
+}
+
+// --- собственные туннели ---------------------------------------------------
+
+/// Контекст с опубликованным SSU2-адресом: селектор пула требует,
+/// чтобы мы были совместимы с чужими SSU2-хопами.
+fn published_ssu2_ctx() -> RouterContext {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let ntcp2 = I2PX25519Keys::generate();
+    let cfg = RouterConfig::builder()
+        .keys(keys)
+        .ntcp2_keys(ntcp2, [0x42; 16])
+        .ssu2_intro_key([0x33; 32])
+        .listen_ssu2_published(
+            "127.0.0.1:9999".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .allow_reserved_advertise(true)
+        .build()
+        .expect("config");
+    RouterContext::new(cfg).expect("ctx")
+}
+
+/// Чужой RI с опубликованным SSU2-адресом — годится в хоп.
+fn foreign_published_ri() -> FullRouterInfo {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let ntcp2 = I2PX25519Keys::generate();
+    let cfg = RouterConfig::builder()
+        .keys(keys)
+        .ntcp2_keys(ntcp2, [0x11; 16])
+        .ssu2_intro_key([0x22; 32])
+        .listen_ssu2_published(
+            "127.0.0.1:9000".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .allow_reserved_advertise(true)
+        .build()
+        .expect("config");
+    cfg.build_router_info(1_700_000_000_000).expect("ri")
+}
+
+/// Без включённого пула `manage_tunnels` ничего не делает.
+#[test]
+fn manage_tunnels_without_pool_is_empty() {
+    let mut ctx = published_ssu2_ctx();
+    let result = ctx.manage_tunnels(1_700_000_000, 1_700_000_000_000);
+    assert_eq!(result.builds.len(), 0);
+    assert_eq!(result.expired.len(), 0);
+}
+
+/// Пул строит входящий туннель по RI из netDb; исходящий ждёт
+/// готового входящего для reply-туннеля.
+#[test]
+fn manage_tunnels_builds_inbound_from_netdb() {
+    let mut ctx = published_ssu2_ctx();
+    for _ in 0..4 {
+        ctx.netdb_mut().insert(foreign_published_ri());
+    }
+    ctx.enable_tunnel_pool(TunnelPoolConfig::new(2, 2, 1, 1, 0, 0));
+
+    let result = ctx.manage_tunnels(1_700_000_000, 1_700_000_000_000);
+    assert_eq!(result.builds.len(), 1);
+    let request = &result.builds[0];
+    assert_eq!(
+        request.message.message_type(),
+        I2npMessageType::ShortTunnelBuild
+    );
+    assert!(ctx.netdb().get(&request.first_hop).is_some());
+}
+
+/// Ответ на неизвестный build-запрос не ломает пул.
+#[test]
+fn unknown_build_reply_is_unknown() {
+    let mut ctx = published_ssu2_ctx();
+    ctx.enable_tunnel_pool(TunnelPoolConfig::new(2, 2, 1, 1, 0, 0));
+    let mut body = ShortTunnelBuildBody::new(vec![]).expect("empty body");
+    let outcome = ctx
+        .handle_tunnel_build_reply(0xDEAD_BEEF, &mut body)
+        .expect("reply");
+    assert_eq!(outcome, TunnelReplyOutcome::Unknown);
 }

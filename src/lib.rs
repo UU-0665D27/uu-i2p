@@ -75,6 +75,7 @@ pub mod tunnel_gateway;
 pub mod tunnel_layer;
 pub mod tunnel_messages;
 pub mod tunnel_participating;
+pub mod tunnel_peer_selector;
 pub mod tunnel_pool;
 pub mod tunnel_reassembly;
 pub mod variable_tunnel_build;
@@ -157,6 +158,7 @@ pub use tunnel_participating::{
     MAX_PARTICIPATING_TUNNELS, ParticipatingTunnel, TunnelDataAction, TunnelParticipation,
     TunnelRole, build_reply_message, build_request_message,
 };
+pub use tunnel_peer_selector::NetDbPeerSelector;
 pub use tunnel_pool::{
     HopRequest, InboundLease, RouterPeer, TUNNEL_CREATION_TIMEOUT, TUNNEL_EXPIRATION_THRESHOLD,
     TUNNEL_EXPIRATION_TIMEOUT, TUNNEL_POOL_MANAGE_INTERVAL,

@@ -68,8 +68,10 @@
 //!
 //! ## Что TODO
 //!
-//! - туннели: `TunnelData`/`TunnelGateway`/`TunnelBuild*`/`TunnelTest`
-//!   (шаг 3b) — сейчас логируются и отбрасываются;
+//! - туннели: `TunnelData`/`TunnelGateway`/`TunnelTest` (шаг 3b); свои
+//!   туннели уже строятся ([`RouterContext::manage_tunnels`] +
+//!   `ShortTunnelBuildReply`), но доставка `Delivery::Tunnel`/`Router`
+//!   пока логируется;
 //! - `LeaseSet` в netDb (`DatabaseStore` не-RI): отдаём на уровень
 //!   destination'ов (шаг 3c);
 //! - `ExternalAddress`: обновление своего адреса и `UpdateRouterInfo`
@@ -110,6 +112,7 @@ use crate::{
     tunnel_fragments::Delivery,
     tunnel_messages::{TunnelDataBody, TunnelGatewayBody},
     tunnel_participating::{BuildHandling, BuildNext, TunnelDataAction, build_request_message},
+    tunnel_pool::{TunnelBuildRequest, TunnelReplyOutcome},
 };
 
 // --- константы (значения — из i2pd) --------------------------------------
@@ -1192,6 +1195,27 @@ impl Router {
             );
         }
 
+        // i2pd `Tunnels::ManageTunnels`: истечение/пересоздание своих
+        // туннелей и не больше `TUNNEL_POOL_MAX_NUM_BUILD_REQUESTS`
+        // запросов на направление за тик (`Tunnel.cpp:216-256`).
+        let managed = self.context.manage_tunnels(now_ms / 1000, now_ms);
+        if !managed.expired.is_empty() {
+            debug!(
+                count = managed.expired.len(),
+                "router: собственные туннели истекли"
+            );
+        }
+        for request in managed.builds {
+            let first_hop = request.first_hop;
+            if let Err(error) = self.send_tunnel_build(request).await {
+                warn!(
+                    peer = %first_hop.to_base64(),
+                    %error,
+                    "router: build-запрос не отправлен"
+                );
+            }
+        }
+
         // i2pd `NetDbRequests::HandleExploratoryTimer`
         // (`NetDbRequests.cpp:529`): раз в 27-225 с заводим несколько
         // поисков случайных ключей, чтобы флудфиллы рассказали нам о
@@ -1604,6 +1628,9 @@ impl Router {
             I2npMessageType::ShortTunnelBuild => {
                 self.handle_short_tunnel_build(from, &message).await?;
             }
+            I2npMessageType::ShortTunnelBuildReply => {
+                self.handle_short_tunnel_build_reply(from, &message)?;
+            }
             I2npMessageType::TunnelData => {
                 self.handle_tunnel_data(kind, from, &message).await?;
             }
@@ -1615,7 +1642,6 @@ impl Router {
             | I2npMessageType::TunnelBuildReply
             | I2npMessageType::VariableTunnelBuild
             | I2npMessageType::VariableTunnelBuildReply
-            | I2npMessageType::ShortTunnelBuildReply
             | I2npMessageType::TunnelTest => {
                 debug!(peer = %from.to_base64(), msg_type = msg_type.name(), "router: туннельный тип (не реализовано)");
                 self.observer.on_unhandled_message(from, &message);
@@ -1679,6 +1705,70 @@ impl Router {
             }
         };
         self.send_build_next(send_msg_id, next).await
+    }
+
+    /// Обрабатывает `ShortTunnelBuildReply` — ответ на наш build-запрос.
+    ///
+    /// `msg_id` ответа совпадает с `msg_id` отправленного
+    /// `ShortTunnelBuild` и служит ключом в пуле
+    /// (`Tunnels::HandleTunnelBuildResponse` в i2pd).
+    fn handle_short_tunnel_build_reply(
+        &mut self,
+        from: &IdentHash,
+        message: &I2npMessage,
+    ) -> Result<()> {
+        let mut body = ShortTunnelBuildBody::from_buffer(message.payload())?;
+        let reply_msg_id = message.msg_id();
+        let outcome = self
+            .context
+            .handle_tunnel_build_reply(reply_msg_id, &mut body)?;
+        match outcome {
+            TunnelReplyOutcome::Established(key) => {
+                info!(
+                    peer = %from.to_base64(),
+                    reply_msg_id,
+                    ?key,
+                    "router: собственный туннель построен"
+                );
+            }
+            TunnelReplyOutcome::Failed(key) => {
+                warn!(
+                    peer = %from.to_base64(),
+                    reply_msg_id,
+                    ?key,
+                    "router: собственный туннель не построен"
+                );
+            }
+            TunnelReplyOutcome::Unknown => {
+                debug!(
+                    peer = %from.to_base64(),
+                    reply_msg_id,
+                    "router: ShortTunnelBuildReply для неизвестного туннеля"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Отправляет build-запрос первому хопу.
+    ///
+    /// Если сессии ещё нет — сначала дозванивается по RI из netDb:
+    /// i2pd `Transports::SendMessage` тоже поднимает соединение, а не
+    /// только пишет в уже открытое.
+    async fn send_tunnel_build(&mut self, request: TunnelBuildRequest) -> Result<()> {
+        let ident = request.first_hop;
+        if !self.sessions.contains_key(&ident) {
+            let ri_bytes = self
+                .context
+                .netdb()
+                .get(&ident)
+                .map(FullRouterInfo::to_buffer)
+                .transpose()?;
+            if let Some(bytes) = ri_bytes {
+                self.dial(&bytes, None, None).await?;
+            }
+        }
+        self.send(&ident, request.message).await
     }
 
     /// Отправляет `ShortTunnelBuild` следующему хопу или

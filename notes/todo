@@ -1297,3 +1297,77 @@ grep -rn "BanList\|is_banned" src tests
   IP (иначе п. 4 у собеседника срабатывает против нас).
 - Убедиться, что при появлении отдельных ключей на транспорт `s` в RI
   остаётся тем же, что в рукопожатии (сейчас ключ один).
+
+---
+
+# Итерация 2026-12-08 (19): выбор хопов из netDb и запуск пула в роутере
+
+## Откуда
+
+`TunnelPool` (итерация 17) умел строить пути, но хопы приходили только
+от тестовой подделки: шов `TunnelPeerSelector` никто не реализовывал
+поверх настоящего `NetDb`, и `Router` не звал `TunnelPool::manage`.
+Теперь есть `src/tunnel_peer_selector.rs` и тик роутера строит
+собственные туннели.
+
+## Что сделано
+
+`NetDbPeerSelector` — порт `TunnelPool::SelectNextHop` +
+`NetDb::GetRandomRouter` (`TunnelPool.cpp:574-600`,
+`NetDb.cpp:1179-1260`):
+
+- исключаются свой RI и `used`;
+- `NetDb::is_reachable`, `!is_hidden`, `is_ecies` (ровно
+  `EciesX25519Aead`, как `RouterInfo.h:261`);
+- версия: обычный пул — >= 0.9.57; high-bandwidth — >= 0.9.62 и caps
+  `O`/`P`/`X` (`NETDB_MIN_HIGH_BANDWIDTH_VERSION`);
+- загрузка: `RouterInfo::is_high_congestion(client_tunnel, now_ms)`;
+  для exploratory-пула средняя `D` допустима, `E` действует 15 минут
+  от timestamp'а RI, `G` — всегда;
+- `IsReachableFrom` в направлении пути (для входящего — развёрнуто,
+  плюс непустые `reachable_transports` кандидата);
+- `IsNAT2NATOnly`;
+- endpoint — IPv4, для входящего ещё и published (`IsPublished(true)`).
+
+Для этого в `RouterInfo` добавлены `is_v4`/`is_v6`/`is_published`/
+`is_reachable_from`/`is_nat2nat_only`/`is_high_congestion`, а в
+`FullRouterInfo` — `is_ecies`/`encryption_public_key`.
+
+`TunnelPool` получил `next_manage_at`: создание/пересоздание не чаще
+раза в `TUNNEL_POOL_MANAGE_INTERVAL` (+ до половины сверху,
+`TunnelPool.cpp:481-494`), иначе pending-туннели не успевали
+построиться. Истечение по-прежнему каждый тик.
+
+`RouterContext`: `enable_tunnel_pool`/`tunnel_pool(_mut)`/
+`manage_tunnels(now_secs, now_ms)`/`handle_tunnel_build_reply`.
+`Router::tick` отправляет полученные build-запросы, при отсутствии
+сессии дозванивается по RI из netDb; `ShortTunnelBuildReply`
+разбирается по `msg_id` и отдаётся пулу.
+
+Тесты: `tests/tunnel_peer_selector.rs` (9: версия, hidden, used,
+endpoint/published, HB-порог, congestion, introducer-only SSU2,
+find_peer), `tests/router_context.rs` (пул из netDb, пустой результат
+без пула, неизвестный ответ), `tests/router.rs`
+(`router_tick_sends_tunnel_builds`, неизвестный reply).
+
+## Grep-выражения
+
+```sh
+grep -n "struct NetDbPeerSelector\|fn eligible\|fn select_hop" -A90 src/tunnel_peer_selector.rs
+grep -n "fn is_v4\|fn is_published\|fn is_high_congestion\|fn is_nat2nat_only" -A18 src/router_info.rs
+grep -n "fn enable_tunnel_pool\|fn manage_tunnels\|fn handle_tunnel_build_reply" -A35 src/router_context.rs
+grep -n "fn manage_due\|next_manage_at" -B6 -A25 src/tunnel_pool.rs
+grep -n "send_tunnel_build\|ShortTunnelBuildReply" -B6 -A25 src/router.rs
+grep -n "GetRandomRouter\|SelectNextHop" -A60 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TunnelPool.cpp
+```
+
+## Остаётся
+
+- Профили (`IsBad`, `IsReal`, success rate) и `PeerOrdering`
+  (`endpoint`-ротация) в селекторе: в i2pd они часть
+  `GetRandomRouter`/`SelectNextHop`, у нас профили лежат в
+  `src/profiling.rs`, но к netDb не подключены.
+- Отправка build-запроса **через** свой исходящий туннель (garlic), а
+  не напрямую первому хопу.
+- `TunnelTest`, `Delivery::Tunnel`/`Delivery::Router`,
+  `TunnelGateway`, публикация LeaseSet из пула.

@@ -14,9 +14,10 @@
 //! ## Что НЕ реализовано (отдельные шаги)
 //!
 //! - **Туннели** — участие в чужих (`ShortTunnelBuild`/`TunnelData`,
-//!   [`crate::tunnel_participating::TunnelParticipation`]) уже есть;
-//!   **свои** исходящие/входящие туннели, `TunnelGateway` и доставка в
-//!   `Tunnel`/`Router` — шаг 3b;
+//!   [`crate::tunnel_participating::TunnelParticipation`]) есть;
+//!   собственные туннели строит [`TunnelPool`] из netDb
+//!   ([`Self::enable_tunnel_pool`]), но `TunnelGateway` и доставка в
+//!   `Tunnel`/`Router` — ещё шаг 3b;
 //! - **`EncryptedLeaseSet2`/`MetaLeaseSet2`** — тела не разбираем,
 //!   флудфилл отвечает [`StoreHandling::NotStorable`] (i2pd тип 7 тоже
 //!   отвергает, тип 5 — принимает);
@@ -59,9 +60,13 @@ use crate::{
     },
     netdb_requests::{NetDbRequests, SendAction},
     router_info::FullRouterInfo,
+    short_tunnel_build::ShortTunnelBuildBody,
     timestamp::{date_string, now_s},
     tunnel_participating::TunnelParticipation,
+    tunnel_peer_selector::NetDbPeerSelector,
+    tunnel_pool::{TunnelManageResult, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome},
 };
+use rand::{SeedableRng, rngs::StdRng};
 use std::{
     collections::HashSet,
     time::{SystemTime, UNIX_EPOCH},
@@ -141,6 +146,11 @@ pub struct RouterContext {
     /// Туннели, в построении которых мы участвуем (`TransitTunnels`
     /// в i2pd).
     tunnels: TunnelParticipation,
+    /// Собственные туннели (`Tunnels::m_Pools`): пока один пул.
+    ///
+    /// Создаётся [`Self::enable_tunnel_pool`]; без него роутер никого не
+    /// строит, но по-прежнему участвует в чужих туннелях.
+    tunnel_pool: Option<TunnelPool>,
     ecies: EciesGarlicDestination,
     netdb_requests: NetDbRequests,
     /// `msg_id` из `DeliveryStatus`, пришедших локальными clove'ами
@@ -533,6 +543,7 @@ impl RouterContext {
             netdb,
             lsdb: Lsdb::new(),
             tunnels,
+            tunnel_pool: None,
             ecies,
             pending_delivery_status: Vec::new(),
         })
@@ -643,6 +654,71 @@ impl RouterContext {
     /// Туннели, в которых мы участвуем (изменяемо).
     pub const fn tunnels_mut(&mut self) -> &mut TunnelParticipation {
         &mut self.tunnels
+    }
+
+    /// Включает построение собственных туннелей.
+    ///
+    /// В i2pd пулы создаёт `Tunnels::AddPool`; у нас пока один пул на
+    /// роутер. `rng` сеется из системного источника, как
+    /// `m_Rng (i2p::util::GetRngSeed ())` в `TunnelPool.cpp:46`.
+    ///
+    /// Повторный вызов заменяет пул (старые туннели забываются — их
+    /// никто не создавал заново).
+    pub fn enable_tunnel_pool(&mut self, config: TunnelPoolConfig) {
+        let rng = StdRng::from_rng(&mut rand::rng());
+        self.tunnel_pool = Some(TunnelPool::new(config, *self.own_ri.ident_hash(), rng));
+    }
+
+    /// Пул собственных туннелей, если включён.
+    #[must_use]
+    pub const fn tunnel_pool(&self) -> Option<&TunnelPool> {
+        self.tunnel_pool.as_ref()
+    }
+
+    /// Пул собственных туннелей, изменяемо.
+    pub const fn tunnel_pool_mut(&mut self) -> Option<&mut TunnelPool> {
+        self.tunnel_pool.as_mut()
+    }
+
+    /// Прокручивает пул: истечение, пересоздание, новые build-запросы.
+    ///
+    /// Хопы выбираются из собственного netDb через
+    /// [`NetDbPeerSelector`] — тот же шов, что в i2pd
+    /// `SelectNextHop` → `GetRandomRouter`. Возвращённые
+    /// [`TunnelBuildRequest`](crate::tunnel_pool::TunnelBuildRequest)
+    /// должен отправить вызывающий (роутер): сам `RouterContext` не
+    /// делает ввода-вывода.
+    ///
+    /// Без пула возвращает пустой результат.
+    pub fn manage_tunnels(&mut self, now_secs: u64, now_ms: u64) -> TunnelManageResult {
+        let Some(pool) = self.tunnel_pool.as_mut() else {
+            return TunnelManageResult::default();
+        };
+        let high_bandwidth = pool.config().high_bandwidth();
+        let selector = NetDbPeerSelector::new(&self.netdb, &self.own_ri, now_ms)
+            .with_high_bandwidth(high_bandwidth);
+        pool.manage(now_secs, &selector)
+    }
+
+    /// Отдаёт ответ на build-запрос своему пулу.
+    ///
+    /// `reply_msg_id` — `msg_id` входящего `ShortTunnelBuildReply`; по
+    /// нему i2pd находит туннель в `Tunnels::HandleTunnelBuildResponse`.
+    /// Неизвестный id — [`TunnelReplyOutcome::Unknown`].
+    ///
+    /// # Errors
+    ///
+    /// Ошибки разбора записей ответа; сам туннель при этом помечается
+    /// проваленным, как в i2pd.
+    pub fn handle_tunnel_build_reply(
+        &mut self,
+        reply_msg_id: u32,
+        body: &mut ShortTunnelBuildBody,
+    ) -> Result<TunnelReplyOutcome> {
+        let Some(pool) = self.tunnel_pool.as_mut() else {
+            return Ok(TunnelReplyOutcome::Unknown);
+        };
+        pool.handle_reply(reply_msg_id, body)
     }
 
     /// Убирает истёкшие туннели. Возвращает их `receive_tunnel`.

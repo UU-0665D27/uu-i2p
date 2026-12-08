@@ -145,6 +145,14 @@ pub const NETDB_MAX_EXPIRATION_TIMEOUT: Duration = Duration::from_hours(27);
 /// (`NetDb.hpp:58`).
 pub const NETDB_MIN_ALLOWED_VERSION: u32 = 957;
 
+/// Минимальная версия для high-bandwidth пула
+/// (`NETDB_MIN_HIGHBANDWIDTH_VERSION`, 0.9.62).
+///
+/// `NetDb.hpp:54`: exploratory-туннели строятся только через
+/// high-bandwidth роутеров не старше этого порога
+/// (`NetDb.cpp:1242`).
+pub const NETDB_MIN_HIGH_BANDWIDTH_VERSION: u32 = 962;
+
 /// Максимальный размер суточной exploratory-выборки.
 ///
 /// i2pd: `NETDB_MAX_EXPLORATORY_SELECTION_SIZE` (`NetDb.hpp:60`) —

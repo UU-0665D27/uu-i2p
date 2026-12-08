@@ -33,6 +33,8 @@
 //! - latency/`IsSlow` и фильтрация дальнего конца по транспортам —
 //!   соответствующие поля [`TunnelReplyOutcome`] и выбор в i2pd
 //!   завязаны на профили роутеров, которых у нас пока нет;
+//!   реальный выбор хопов из netDb — в
+//!   [`crate::tunnel_peer_selector::NetDbPeerSelector`];
 //! - нулевых туннелей (`ZeroHopsTunnelConfig`): сейчас `hops == 0`
 //!   просто не создаёт туннель;
 //! - отправки build-запроса **через** исходящий туннель: i2pd
@@ -159,8 +161,8 @@ pub struct HopRequest<'a> {
 ///
 /// Шов отделяет пул от `NetDb`: в i2pd роль играет
 /// `SelectNextHop` → `netdb.GetRandomRouter(...)`, у нас её реализует
-/// `RouterContext`/`NetDb` (следующая итерация), а в тестах —
-/// детерминированная подделка.
+/// [`crate::tunnel_peer_selector::NetDbPeerSelector`] (для роутера) и
+/// детерминированная подделка в тестах.
 pub trait TunnelPeerSelector {
     /// Выбирает следующего хопа. `None` — подходящих нет.
     fn select_hop(&self, request: HopRequest<'_>, rng: &mut dyn Rng) -> Option<RouterPeer>;
@@ -184,6 +186,7 @@ pub struct TunnelPoolConfig {
     inbound_variance: i32,
     outbound_variance: i32,
     explicit_peers: Vec<IdentHash>,
+    high_bandwidth: bool,
 }
 
 impl TunnelPoolConfig {
@@ -205,6 +208,7 @@ impl TunnelPoolConfig {
             inbound_variance,
             outbound_variance,
             explicit_peers: Vec::new(),
+            high_bandwidth: false,
         };
         config.clamp_variance();
         config
@@ -229,6 +233,20 @@ impl TunnelPoolConfig {
     #[must_use]
     pub fn explicit_peers(&self) -> &[IdentHash] {
         &self.explicit_peers
+    }
+
+    /// Пул high-bandwidth (`TunnelPool::m_IsHighBandwidth`).
+    ///
+    /// Влияет только на выбор хопов: требует caps `O`/`P`/`X` и
+    /// версию не ниже `NETDB_MIN_HIGH_BANDWIDTH_VERSION`.
+    pub const fn set_high_bandwidth(&mut self, high_bandwidth: bool) {
+        self.high_bandwidth = high_bandwidth;
+    }
+
+    /// Пул high-bandwidth?
+    #[must_use]
+    pub const fn high_bandwidth(&self) -> bool {
+        self.high_bandwidth
     }
 
     /// Хопов у входящего туннеля (без variance).
@@ -383,6 +401,9 @@ pub struct TunnelPool {
     outbound: Vec<PooledOutbound>,
     next_id: u64,
     rng: StdRng,
+    /// Когда снова строить/пересоздавать туннели
+    /// (`TunnelPool::m_NextManageTime`). `0` — ещё не управляли.
+    next_manage_at: u64,
 }
 
 impl TunnelPool {
@@ -399,6 +420,7 @@ impl TunnelPool {
             outbound: Vec::new(),
             next_id: 0,
             rng,
+            next_manage_at: 0,
         }
     }
 
@@ -661,7 +683,8 @@ impl TunnelPool {
     /// недостающих туннелей.
     ///
     /// Порядок как в `Tunnels::ManageTunnels` + `TunnelPool::ManageTunnels`:
-    /// сначала истечение, затем пересоздание «стареющих», затем
+    /// сначала истечение, затем (не чаще раза в
+    /// [`TUNNEL_POOL_MANAGE_INTERVAL`]) пересоздание «стареющих» и
     /// `CreateTunnels`.
     pub fn manage(
         &mut self,
@@ -670,17 +693,36 @@ impl TunnelPool {
     ) -> TunnelManageResult {
         let expired = self.expire(now_secs);
         let mut builds = Vec::new();
-        for key in self.due_for_recreation(now_secs) {
-            match self.recreate(key, now_secs) {
-                Ok(Some(request)) => builds.push(request),
-                Ok(None) => {}
-                Err(error) => {
-                    warn!(tunnel = ?key, %error, "tunnel pool: recreate failed");
+        // i2pd `TunnelPool::ManageTunnels` зовётся не каждый тик, а раз
+        // в `TUNNEL_POOL_MANAGE_INTERVAL` (+ до половины интервала
+        // сверху, `TunnelPool.cpp:481-494`). Иначе pending-туннели не
+        // успевают построиться, и пул каждый тик просит новые.
+        if self.manage_due(now_secs) {
+            for key in self.due_for_recreation(now_secs) {
+                match self.recreate(key, now_secs) {
+                    Ok(Some(request)) => builds.push(request),
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(tunnel = ?key, %error, "tunnel pool: recreate failed");
+                    }
                 }
             }
+            builds.extend(self.create_tunnels(now_secs, selector));
+            self.next_manage_at = now_secs
+                .saturating_add(TUNNEL_POOL_MANAGE_INTERVAL)
+                .saturating_add(u64::from(self.rng.next_u32()) % (TUNNEL_POOL_MANAGE_INTERVAL / 2));
         }
-        builds.extend(self.create_tunnels(now_secs, selector));
         TunnelManageResult { expired, builds }
+    }
+
+    /// Пора ли строить/пересоздавать (`m_NextManageTime`).
+    ///
+    /// Условие с обратным интервалом — защита от перевода часов назад,
+    /// как `ts + 2*TUNNEL_POOL_MANAGE_INTERVAL < m_NextManageTime`.
+    const fn manage_due(&self, now_secs: u64) -> bool {
+        self.next_manage_at == 0
+            || now_secs > self.next_manage_at
+            || now_secs.saturating_add(2 * TUNNEL_POOL_MANAGE_INTERVAL) < self.next_manage_at
     }
 
     fn create_inbound(

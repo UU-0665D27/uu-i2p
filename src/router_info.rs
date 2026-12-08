@@ -34,6 +34,7 @@ use crate::{
     router_info_address::{
         CompatibleTransports, I2PAddress, Introducer, SsuExt, TransportStyle, caps as addr_caps,
     },
+    signature::CryptoKeyType,
 };
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -56,6 +57,10 @@ pub const ROUTER_INFO_PROPERTY_FAMILY: &[u8] = b"family";
 pub const ROUTER_INFO_PROPERTY_FAMILY_SIG: &[u8] = b"family.sig";
 /// Property: `caps`.
 pub const ROUTER_INFO_PROPERTY_CAPS: &[u8] = b"caps";
+
+/// Сколько миллисекунд после timestamp'а RI действует высокая загрузка
+/// (`HIGH_CONGESTION_INTERVAL`, 15 минут, `RouterInfo.h:74`).
+pub const HIGH_CONGESTION_INTERVAL_MS: u64 = 15 * 60 * 1000;
 
 // --- RI-level caps -------------------------------------------------------
 
@@ -907,6 +912,84 @@ impl RouterInfo {
         self.caps.is_hidden()
     }
 
+    /// Есть ли у роутера IPv4-транспорт (`RouterInfo::IsV4`).
+    ///
+    /// i2pd проверяет маску `m_SupportedTransports`, а не caps `4`:
+    /// caps может не быть, если адрес задан явно.
+    #[must_use]
+    pub fn is_v4(&self) -> bool {
+        self.supported_transports()
+            .intersects(CompatibleTransports::NTCP2_V4 | CompatibleTransports::SSU2_V4)
+    }
+
+    /// Есть ли у роутера IPv6-транспорт (`RouterInfo::IsV6`).
+    #[must_use]
+    pub fn is_v6(&self) -> bool {
+        self.supported_transports()
+            .intersects(CompatibleTransports::NTCP2_V6 | CompatibleTransports::SSU2_V6)
+    }
+
+    /// Опубликован ли роутер для семейства `v4`
+    /// (`RouterInfo::IsPublished`).
+    ///
+    /// `U` и `H` в caps означают «все адреса не опубликованы», даже
+    /// если в записи есть host/port (`RouterInfo.cpp:1040-1044`).
+    #[must_use]
+    pub fn is_published(&self, v4: bool) -> bool {
+        if self.caps.is_unreachable() || self.caps.is_hidden() {
+            return false;
+        }
+        let transports = if v4 {
+            CompatibleTransports::NTCP2_V4 | CompatibleTransports::SSU2_V4
+        } else {
+            CompatibleTransports::NTCP2_V6 | CompatibleTransports::SSU2_V6
+        };
+        self.published_transports().intersects(transports)
+    }
+
+    /// Совместим ли этот роутер с `other` как сосед по туннелю
+    /// (`RouterInfo::IsReachableFrom`).
+    ///
+    /// `self.m_ReachableTransports & other.m_SupportedTransports`:
+    /// до `other` можно достучаться одним из наших транспортов.
+    #[must_use]
+    pub fn is_reachable_from(&self, other: &Self) -> bool {
+        self.reachable_transports()
+            .intersects(other.supported_transports())
+    }
+
+    /// Возможен ли только NAT-to-NAT контакт с `other`
+    /// (`RouterInfo::IsNAT2NATOnly`).
+    ///
+    /// У каждого из двух роутеров опубликованный транспорт не
+    /// пересекается с транспортом другого — прямой контакт невозможен.
+    #[must_use]
+    pub fn is_nat2nat_only(&self, other: &Self) -> bool {
+        !self
+            .published_transports()
+            .intersects(other.supported_transports())
+            && !other
+                .published_transports()
+                .intersects(self.supported_transports())
+    }
+
+    /// Высокая ли загрузка (`RouterInfo::IsHighCongestion`).
+    ///
+    /// `client_tunnel` — туннель строится для клиента (не
+    /// exploratory): тогда средняя загрузка (`D`) тоже считается
+    /// высокой. Высокая (`E`) учитывается только 15 минут от
+    /// timestamp'а RI; `G` (`RejectAll`) — всегда
+    /// (`RouterInfo.cpp:1178-1197`).
+    #[must_use]
+    pub const fn is_high_congestion(&self, client_tunnel: bool, now_ms: u64) -> bool {
+        match self.caps.congestion {
+            Congestion::Low => false,
+            Congestion::Medium => client_tunnel,
+            Congestion::High => now_ms < self.timestamp.saturating_add(HIGH_CONGESTION_INTERVAL_MS),
+            Congestion::RejectAll => true,
+        }
+    }
+
     /// Маска транспортов, которыми роутер в принципе достижим.
     ///
     /// Объединение [`I2PAddress::supported_transports`] по всем адресам —
@@ -1281,6 +1364,28 @@ impl FullRouterInfo {
     #[must_use]
     pub const fn ident_hash(&self) -> &IdentHash {
         self.identity.ident_hash()
+    }
+
+    /// Работает ли роутер на ECIES-X25519 (`RouterInfo::IsECIES`).
+    ///
+    /// Старые ElGamal-роутеры не годятся ни в хопы туннелей, ни в
+    /// собеседники NTCP2/SSU2. Сверяем именно `X25519_AEAD`, как
+    /// `RouterInfo.h:261`.
+    #[must_use]
+    pub fn is_ecies(&self) -> bool {
+        matches!(
+            self.identity.crypto_key_type(),
+            Ok(CryptoKeyType::EciesX25519Aead)
+        )
+    }
+
+    /// Шифровальный public key (X25519, 32 байта).
+    ///
+    /// `None`, если identity не ECIES-X25519 или ключ неполный.
+    #[must_use]
+    pub fn encryption_public_key(&self) -> Option<[u8; 32]> {
+        let key = self.identity.encryption_public_key().ok()?;
+        key.try_into().ok()
     }
 
     /// Недостижим ли роутер для нашей сети — см.

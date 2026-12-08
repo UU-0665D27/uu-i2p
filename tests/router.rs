@@ -42,6 +42,7 @@ use uu_i2p::{
     tunnel_layer::TunnelDecryption,
     tunnel_messages::{TunnelDataBody, TunnelGatewayBody},
     tunnel_participating::build_request_message,
+    tunnel_pool::TunnelPoolConfig,
 };
 
 /// Начальное время тестов: не ноль, чтобы «время не задано» (`0` в
@@ -1842,4 +1843,83 @@ async fn tunnel_data_for_unknown_tunnel_is_dropped() {
         .expect("tunnel data");
 
     assert_eq!(fake.sent().len(), 0);
+}
+
+// --- собственные туннели ---------------------------------------------------
+
+/// Контекст с опубликованным SSU2-адресом: только так селектор пула
+/// считает нас совместимым с чужими SSU2-хопами.
+fn published_ssu2_context() -> RouterContext {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let ntcp2 = I2PX25519Keys::generate();
+    let cfg = RouterConfig::builder()
+        .keys(keys)
+        .ntcp2_keys(ntcp2, [0x42; 16])
+        .ssu2_intro_key([0x33; 32])
+        .listen_ssu2_published(
+            "127.0.0.1:9999".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .allow_reserved_advertise(true)
+        .build()
+        .expect("config");
+    RouterContext::new(cfg).expect("ctx")
+}
+
+/// `Router::tick` отправляет build-запрос своего пула первому хопу и
+/// поднимает с ним сессию, если её ещё нет.
+///
+/// На первом тике создаётся только входящий туннель: исходящему нужен
+/// reply-туннель, то есть уже построенный входящий
+/// (`TunnelPool::CreateOutboundTunnel`).
+#[tokio::test]
+async fn router_tick_sends_tunnel_builds() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = published_ssu2_context();
+    for _ in 0..4 {
+        let (ident, bytes) = foreign_ri(false);
+        let ri = FullRouterInfo::from_buffer(&bytes).expect("ri");
+        assert_eq!(*ri.ident_hash(), ident);
+        ctx.netdb_mut().insert(ri);
+    }
+    ctx.enable_tunnel_pool(TunnelPoolConfig::new(2, 2, 1, 1, 0, 0));
+
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    router.tick().await.expect("tick");
+
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 1, "первый тик строит только inbound");
+    for (_, message) in &sent {
+        assert_eq!(message.message_type(), I2npMessageType::ShortTunnelBuild);
+    }
+    let connects = fake.connects();
+    assert_eq!(connects.len(), 1);
+    for (ident, addr) in connects {
+        assert!(addr.is_none());
+        assert!(
+            router
+                .context()
+                .netdb()
+                .get(&ident)
+                .is_some_and(|ri| ri.body().is_v4())
+        );
+    }
+}
+
+/// `ShortTunnelBuildReply` с неизвестным `msg_id` до пула доходит, но
+/// ничего не меняет.
+#[tokio::test]
+async fn router_short_tunnel_build_reply_unknown_is_ignored() {
+    let clock = FakeClock::new(NOW_MS);
+    let (mut router, _observer) = new_router(context(false), &clock, TestPolicy::answering());
+    let body = ShortTunnelBuildBody::new(vec![]).expect("empty body");
+    let message =
+        I2npMessage::from_body(I2npBody::ShortTunnelBuildReply(body)).expect("reply message");
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), message)
+        .await
+        .expect("reply handled");
 }
