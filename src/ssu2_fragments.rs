@@ -16,6 +16,17 @@
 //! они складываются в отсортированный по номеру набор и «приклеиваются», как
 //! только подходит очередь. Дубликаты и уже обработанные номера игнорируются.
 //!
+//! ## Предел числа недособранных
+//!
+//! Как `m_IncompleteMessages` в i2pd: не даём пиру забить память
+//! недособранными сообщениями. Предел проверяется только при появлении
+//! **нового** `msg_id`; при переполнении сначала выбрасываются записи,
+//! не получавшие фрагментов дольше
+//! [`INCOMPLETE_MESSAGES_EVICTION_TIMEOUT`], и только если ни одной не
+//! нашлось — новый фрагмент отбрасывается (i2pd
+//! `HandleFirstFragment`/`HandleFollowOnFragment`, `SSU2Session.cpp:2208`
+//! и `:2286` на `3.0.0-244-ga75bfb78`).
+//!
 //! ## Что НЕ здесь
 //!
 //! - Отправка: нарезка сообщения на фрагменты (`SendFragmentedMessage` в
@@ -26,8 +37,22 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::time::Duration;
 
+use tracing::{debug, warn};
+
 use crate::i2np_message::I2npMessage;
 use crate::ssu2_block::{FirstFragmentBlock, FollowOnFragmentBlock};
+
+/// Предел числа недособранных сообщений
+/// (`SSU2_MAX_NUM_INCOMPLETE_MESSAGES`).
+///
+/// Как в i2pd, сравнение строгое: набор может вырасти до
+/// `MAX_NUM_INCOMPLETE_MESSAGES + 1`, и только следующий новый `msg_id`
+/// запускает эвикцию.
+pub const MAX_NUM_INCOMPLETE_MESSAGES: usize = 256;
+
+/// Через сколько без новых фрагментов недособранное сообщение можно
+/// выбросить при переполнении (`SSU2_INCOMPLETE_MESSAGES_EVICTION_TIMEOUT`).
+pub const INCOMPLETE_MESSAGES_EVICTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Один отложенный (внеочередной) фрагмент.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,8 +179,15 @@ impl IncompleteMessages {
         now: Duration,
     ) -> Option<I2npMessage> {
         let msg_id = block.0.msg_id();
-        let ntcp2 = block.0.to_ntcp2_bytes();
         let found = self.incomplete.contains_key(&msg_id);
+        if !found && !self.admit_new(now) {
+            warn!(
+                msg_id,
+                "handle_first_fragment: incomplete limit reached, fragment dropped"
+            );
+            return None;
+        }
+        let ntcp2 = block.0.to_ntcp2_bytes();
         let entry = self
             .incomplete
             .entry(msg_id)
@@ -187,6 +219,15 @@ impl IncompleteMessages {
             return None; // невалидный номер продолжения
         }
         let msg_id = block.msg_id;
+        let found = self.incomplete.contains_key(&msg_id);
+        if !found && !self.admit_new(now) {
+            warn!(
+                msg_id,
+                fragment_num,
+                "handle_follow_on_fragment: incomplete limit reached, fragment dropped"
+            );
+            return None;
+        }
         let entry = self
             .incomplete
             .entry(msg_id)
@@ -220,6 +261,34 @@ impl IncompleteMessages {
     pub fn cleanup(&mut self, now: Duration, timeout: Duration) {
         self.incomplete
             .retain(|_, m| now <= m.last_insert_time + timeout);
+    }
+
+    /// Пропускает ли набор ещё один новый `msg_id`
+    /// (`SSU2_MAX_NUM_INCOMPLETE_MESSAGES` + эвикция по 5 с).
+    ///
+    /// Повторяет i2pd буквально: предел проверяется строго (`>`), и при
+    /// переполнении достаточно выбросить **хотя бы одну** запись — если же
+    /// ни одна не простояла [`INCOMPLETE_MESSAGES_EVICTION_TIMEOUT`],
+    /// новый фрагмент отбрасывается.
+    fn admit_new(&mut self, now: Duration) -> bool {
+        if self.incomplete.len() <= MAX_NUM_INCOMPLETE_MESSAGES {
+            return true;
+        }
+        let before = self.incomplete.len();
+        // i2pd удаляет при `ts >= last + timeout` (в отличие от `CleanUp`,
+        // где сравнение строгое `>`).
+        self.incomplete
+            .retain(|_, m| now < m.last_insert_time + INCOMPLETE_MESSAGES_EVICTION_TIMEOUT);
+        let evicted = before - self.incomplete.len();
+        if evicted == 0 {
+            return false;
+        }
+        debug!(
+            evicted,
+            size = self.incomplete.len(),
+            "admit_new: evicted stale incomplete messages"
+        );
+        true
     }
 
     /// Забирает и разбирает собранное сообщение.

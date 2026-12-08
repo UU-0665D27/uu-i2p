@@ -955,6 +955,9 @@ impl PoolState {
             let Some(data) = session.conn.data_mut() else {
                 return;
             };
+            // Приёмная сторона `CleanUp`: недособранные фрагменты и список
+            // принятых `msgID` (i2pd зовёт раз в 72 с, мы — каждый тик).
+            data.cleanup(now, &policy);
             let mut ctx = SendContext {
                 now,
                 now_ms,

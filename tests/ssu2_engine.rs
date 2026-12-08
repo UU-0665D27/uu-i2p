@@ -388,6 +388,44 @@ fn recv_address_and_new_token_are_reported() {
 }
 
 #[test]
+fn address_block_is_ignored_in_unauthenticated_states() {
+    // i2pd: `Address` отбрасывается в TokenRequest/SessionRequest
+    // (`SSU2Session.cpp:1897`, фикс 6a8fb1cf) — иначе спуфинг источника
+    // подменяет наш внешний адрес.
+    let mut body = Vec::new();
+    body.extend_from_slice(&12345u16.to_be_bytes());
+    body.extend_from_slice(&[10, 0, 0, 1]);
+    let mut payload = Vec::new();
+    write_block(&mut payload, Ssu2BlockType::Address, &body).expect("address");
+
+    for state in [
+        Ssu2SessionState::TokenRequestReceived,
+        Ssu2SessionState::SessionRequestReceived,
+    ] {
+        let mut session = session();
+        session.set_state(state);
+        let report = recv(&mut session, 1, &payload, Duration::ZERO);
+        assert_eq!(report.external_address, None, "state={state:?}");
+        assert_eq!(session.external_address(), None, "state={state:?}");
+    }
+}
+
+#[test]
+fn address_block_is_accepted_in_established_state() {
+    let mut body = Vec::new();
+    body.extend_from_slice(&12345u16.to_be_bytes());
+    body.extend_from_slice(&[10, 0, 0, 1]);
+    let mut payload = Vec::new();
+    write_block(&mut payload, Ssu2BlockType::Address, &body).expect("address");
+
+    let mut session = session();
+    session.set_state(Ssu2SessionState::Established);
+    let report = recv(&mut session, 1, &payload, Duration::ZERO);
+    assert!(report.external_address.is_some());
+    assert!(session.external_address().is_some());
+}
+
+#[test]
 fn recv_router_info_and_relay_go_to_pending() {
     let mut session = session();
     let mut payload = Vec::new();

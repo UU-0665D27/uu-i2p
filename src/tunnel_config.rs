@@ -12,7 +12,9 @@
 //!   `is_gateway` / `is_endpoint`;
 //! - inbound-конфиг (последний хоп отдаёт нам) и outbound-конфиг
 //!   (последний хоп отдаёт в reply-туннель);
-//! - назначение `record_index` (место записи в build-сообщении).
+//! - назначение `record_index` (место записи в build-сообщении);
+//! - запоминание выбранного числа записей build (`num_records`), чтобы
+//!   пересборка того же пути не меняла размер сообщения.
 //!
 //! ## Чего здесь пока нет
 //!
@@ -104,6 +106,8 @@ impl TunnelHopConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelConfig {
     hops: Vec<TunnelHopConfig>,
+    /// Выбранное число записей build; `0` — ещё не выбиралось.
+    num_records: usize,
 }
 
 impl TunnelConfig {
@@ -118,7 +122,10 @@ impl TunnelConfig {
         if let Some(last) = hops.last_mut() {
             last.set_next_ident(our_ident, rng);
         }
-        Ok(Self { hops })
+        Ok(Self {
+            hops,
+            num_records: 0,
+        })
     }
 
     /// Outbound: сообщения идут от нас через `peers` в reply-туннель.
@@ -139,7 +146,10 @@ impl TunnelConfig {
         if let Some(last) = hops.last_mut() {
             last.set_reply_hop(reply_tunnel_id, reply_ident);
         }
-        Ok(Self { hops })
+        Ok(Self {
+            hops,
+            num_records: 0,
+        })
     }
 
     fn create_hops(peers: &[IdentHash], rng: &mut impl Rng) -> Result<Vec<TunnelHopConfig>> {
@@ -180,6 +190,40 @@ impl TunnelConfig {
     #[must_use]
     pub const fn num_hops(&self) -> usize {
         self.hops.len()
+    }
+
+    /// Выбранное число записей build (`0` — ещё не выбиралось).
+    ///
+    /// Как `m_NumRecords` в i2pd (`TunnelConfig.h`): значение сохраняется
+    /// при пересборке того же пути, чтобы случайный cover не менял размер
+    /// сообщения.
+    #[must_use]
+    pub const fn num_records(&self) -> usize {
+        self.num_records
+    }
+
+    /// Запоминает число записей build.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Malformed`], если `num_records` не `0` и не в
+    /// `STANDARD_NUM_RECORDS..=NUM_TUNNEL_BUILD_RECORDS` либо меньше
+    /// числа хопов (записи некуда класть).
+    pub fn set_num_records(&mut self, num_records: usize) -> Result<()> {
+        if num_records != 0 {
+            if !(crate::tunnel_build_message::STANDARD_NUM_RECORDS..=NUM_TUNNEL_BUILD_RECORDS)
+                .contains(&num_records)
+            {
+                return Err(I2PError::Malformed("tunnel config: bad record count"));
+            }
+            if num_records < self.hops.len() {
+                return Err(I2PError::Malformed(
+                    "tunnel config: record count below hop count",
+                ));
+            }
+        }
+        self.num_records = num_records;
+        Ok(())
     }
 
     /// Первый хоп.

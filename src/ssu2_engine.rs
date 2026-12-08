@@ -428,6 +428,33 @@ impl Ssu2DataSession {
         self.last_activity
     }
 
+    /// Число недособранных I2NP-сообщений (`m_IncompleteMessages.size ()`).
+    #[must_use]
+    pub const fn incomplete_len(&self) -> usize {
+        self.incomplete.len()
+    }
+
+    /// i2pd `CleanUp` (`SSU2Session.cpp:3500`) для приёмной стороны:
+    /// выбрасывает недособранные сообщения, провисевшие дольше
+    /// [`Ssu2Policy::incomplete_messages_cleanup_timeout`], и чистит список
+    /// принятых `msgID`.
+    ///
+    /// В i2pd `CleanUp` вызывается раз в [`crate::ssu2_policy`]-интервал
+    /// уборки; у нас — на каждом тике сессии (как и проверка `Path
+    /// Challenge`, см. [`crate::ssu2_pool`]). Возвращает число выброшенных
+    /// недособранных сообщений.
+    pub fn cleanup<P: Ssu2Policy>(&mut self, now: Duration, policy: &P) -> usize {
+        let before = self.incomplete.len();
+        self.incomplete
+            .cleanup(now, policy.incomplete_messages_cleanup_timeout());
+        let dropped = before - self.incomplete.len();
+        if dropped > 0 {
+            warn!(dropped, "cleanup: incomplete messages expired");
+        }
+        self.received_msg_ids.cleanup(now, self.last_activity);
+        dropped
+    }
+
     /// Номер следующего отправляемого пакета (`m_SendPacketNum`).
     #[must_use]
     pub const fn send_packet_num(&self) -> u32 {
@@ -695,13 +722,7 @@ impl Ssu2DataSession {
                     report.new_token = Some((block.expires, block.token));
                 }
             }
-            BlockEvent::Address(body) => {
-                if let Ok(address) = AddressBlock::parse(&body) {
-                    debug!(?address, "apply_event: external address from peer");
-                    self.external_address = Some(address);
-                    report.external_address = Some(address);
-                }
-            }
+            BlockEvent::Address(body) => self.apply_address(&body, report),
             BlockEvent::RouterInfo(body) => report.pending.push(PendingBlock::RouterInfo(body)),
             BlockEvent::RelayRequest(body) => report.pending.push(PendingBlock::RelayRequest(body)),
             BlockEvent::RelayResponse(body) => {
@@ -709,6 +730,31 @@ impl Ssu2DataSession {
             }
             BlockEvent::RelayIntro(body) => report.pending.push(PendingBlock::RelayIntro(body)),
             BlockEvent::PeerTest(body) => report.pending.push(PendingBlock::PeerTest(body)),
+        }
+    }
+
+    /// Применяет блок `Address` (наш внешний адрес глазами пира).
+    ///
+    /// i2pd игнорирует `Address` из неаутентифицированных состояний
+    /// `TokenRequestReceived`/`SessionRequestReceived`
+    /// (`SSU2Session.cpp:1897`, фикс `6a8fb1cf`): там источник можно
+    /// спуфить, и пир подменил бы наш внешний адрес.
+    fn apply_address(&mut self, body: &[u8], report: &mut RecvReport) {
+        let state = self.lifecycle.state();
+        if matches!(
+            state,
+            Ssu2SessionState::TokenRequestReceived | Ssu2SessionState::SessionRequestReceived
+        ) {
+            warn!(
+                ?state,
+                "apply_address: Address block from unauthenticated state ignored"
+            );
+            return;
+        }
+        if let Ok(address) = AddressBlock::parse(body) {
+            debug!(?address, "apply_address: external address from peer");
+            self.external_address = Some(address);
+            report.external_address = Some(address);
         }
     }
 

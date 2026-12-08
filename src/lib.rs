@@ -24,6 +24,7 @@ pub mod i2np;
 pub mod i2np_message;
 pub mod ident_metrics;
 pub mod identity;
+pub mod inbound_tunnel;
 pub mod lease;
 pub mod lease_set;
 pub mod lease_set2;
@@ -32,6 +33,7 @@ pub mod netdb;
 pub mod netdb_requests;
 pub mod ntcp2;
 pub mod ntcp2_pool;
+pub mod outbound_tunnel;
 pub mod private_keys;
 pub mod profiling;
 pub mod ratchet_tagset;
@@ -73,6 +75,7 @@ pub mod tunnel_gateway;
 pub mod tunnel_layer;
 pub mod tunnel_messages;
 pub mod tunnel_participating;
+pub mod tunnel_pool;
 pub mod tunnel_reassembly;
 pub mod variable_tunnel_build;
 
@@ -99,6 +102,7 @@ pub use garlic_body::GarlicBody;
 pub use hash::I2PHash;
 pub use i2np::{I2npHeader, I2npMessageType};
 pub use i2np_message::{I2npBody, I2npMessage};
+pub use inbound_tunnel::InboundTunnel;
 pub use lease::{LEASE_SIZE, LEASE2_SIZE, Lease, MAX_NUM_LEASES};
 pub use lease_set::{ENCRYPTION_KEY_SIZE, LeaseSet, NETDB_STORE_TYPE_LEASESET};
 pub use lease_set2::{
@@ -112,6 +116,7 @@ pub use lsdb::{
 pub use netdb::{AcceptAllReachability, I2pdReachability, InsertOutcome, NetDb, Reachability};
 pub use ntcp2::Ntcp2Local;
 pub use ntcp2_pool::{Ntcp2Pool, Ntcp2Timers, PoolEvent};
+pub use outbound_tunnel::OutboundTunnel;
 pub use private_keys::I2PPrivateKeys;
 pub use ratchet_tagset::{MAX_TAG_INDEX, RatchetTagSet};
 pub use router::{
@@ -130,15 +135,13 @@ pub use router_info_address::{
 pub use short_tunnel_build::{SHORT_TUNNEL_BUILD_HEADER_SIZE, ShortTunnelBuildBody};
 pub use signature::{CryptoKeyType, SigningKeyType};
 pub use ssu2_pool::{Ssu2Event, Ssu2Local, Ssu2Pool};
-pub use streaming::{
-    DataMessage, StreamingPacket, unwrap_data_message, wrap_data_message,
-};
+pub use streaming::{DataMessage, StreamingPacket, unwrap_data_message, wrap_data_message};
 pub use tag::{I2PAesKey, I2PTag, IdentHash, SessionTag};
 pub use transport_ban::{BanList, IP_BAN_TIME_MS, IP_BAN_TIME_VARIANCE_MS};
 pub use tunnel_build_crypto::{GarlicReplyKeys, HopCrypto, RecordKeys};
 pub use tunnel_build_message::{
-    BuildReplyResult, STANDARD_NUM_RECORDS, ShortBuildRequest, build_short_tunnel_request,
-    process_short_build_reply,
+    BuildReplyResult, MEDIUM_NUM_RECORDS, NUM_RECORDS_COVER_RATE, STANDARD_NUM_RECORDS,
+    ShortBuildRequest, build_short_tunnel_request, choose_num_records, process_short_build_reply,
 };
 pub use tunnel_build_record::{
     BuildOptions, BuildRetCode, EncryptedShortRecord, NUM_TUNNEL_BUILD_RECORDS,
@@ -153,6 +156,15 @@ pub use tunnel_participating::{
     BUILD_RET_TUNNEL_ID_EXISTS, BuildHandling, BuildNext, DEFAULT_AVAILABLE_BANDWIDTH_KB,
     MAX_PARTICIPATING_TUNNELS, ParticipatingTunnel, TunnelDataAction, TunnelParticipation,
     TunnelRole, build_reply_message, build_request_message,
+};
+pub use tunnel_pool::{
+    HopRequest, InboundLease, RouterPeer, TUNNEL_CREATION_TIMEOUT, TUNNEL_EXPIRATION_THRESHOLD,
+    TUNNEL_EXPIRATION_TIMEOUT, TUNNEL_POOL_MANAGE_INTERVAL,
+    TUNNEL_POOL_MAX_INBOUND_TUNNELS_QUANTITY, TUNNEL_POOL_MAX_NUM_BUILD_REQUESTS,
+    TUNNEL_POOL_MAX_OUTBOUND_TUNNELS_QUANTITY, TUNNEL_POOL_TUNNEL_CREATED_RECENTLY_INTERVAL,
+    TUNNEL_RECREATION_THRESHOLD, TunnelBuildRequest, TunnelDirection, TunnelKey,
+    TunnelManageResult, TunnelPeerSelector, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome,
+    TunnelState,
 };
 pub use tunnel_reassembly::{
     FragmentReassembler, MAX_PARTIAL_MESSAGES, MAX_REASSEMBLED_MESSAGE_SIZE,

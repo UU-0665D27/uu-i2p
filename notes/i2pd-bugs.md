@@ -1,9 +1,9 @@
 # Баги и уязвимости в самом i2pd
 
 Список находок по коду i2pd (не по нашему порту). Референс-клон для разбора:
-`/home/u_uu/FOR_LLM/libi2pd` (i2pd, HEAD `5bcf6101`, см.
-`notes/i2pd-baseline.md`). Нумерация — сквозная, чтобы на неё ссылаться из
-коммитов и заметок.
+`/home/u_uu/Documents/o/code/c/I2PD/libi2pd` (по состоянию на 2026-12-07 ещё HEAD
+`bbfd3485`, зеркало отстаёт от источника; см. `notes/i2pd-baseline.md`).
+Нумерация — сквозная, чтобы на неё ссылаться из коммитов и заметок.
 
 Пункты 1-4 найдены на HEAD `7ab983ac`, пункты 5-11 — на `79ae673d`,
 пункт 12 — на `5bcf6101` (там же он и исправлен), пункт 13 — на
@@ -13,6 +13,32 @@
 `libi2pd_client/Torrents*`, `Makefile.linux` и UPnP-патч, ни один из
 пунктов 1-11 эти файлы не затрагивает — значит, все они по-прежнему не
 исправлены.
+
+Пункты 15-16 найдены на `3.0.0-90-ge20cf4c9` в сборке `i2pd-fuzzing`
+(ASan+UBSan, фаззеры `fuzz_leaseset*`). Для 16 сетевой путь через
+ECIES-сессию закрыт в `b8936035`; сам off-by-one в
+`ExtractExpirationTimestamp` при этом не исправлен.
+
+**Перепроверка 2026-12-07 на `3.0.0-244-ga75bfb78`** (все 26 пунктов по
+коду HEAD, `notes/i2pd-baseline.md`). Затем эталон сдвинулся на
+`3.0.0-245-gc536494c` (`c536494c`, atomic `m_Profile` в `RouterInfo`) —
+на статусы ниже это не влияет, разобран один коммит:
+
+- исправлено апстримом: **10** (`55fde4b6`), **24** (`de22c170`),
+  **26** (`fd436b14`, фикс совпал с предложенным нами);
+- по-прежнему открыто: **15, 16, 18, 19, 21, 22, 23, 25** (проверено
+  по коду; см. отметки в разделах);
+- не перепроверялось после обновления (SSU2/ECIES-код переписан,
+  номера строк уже неактуальны): **1–9, 11, 14, 17, 20**.
+
+Новый пункт, найденный на этом же стенде (не из перепроверки): **27** —
+усечение MTU в `SSU2Server::SetLocalAddress` (UBSan на loopback с MTU
+65536).
+
+Дополнительно к 12: тот же класс ошибки («не проверять
+`EVP_DigestSign*`/`d2i_*`, оставить подпись неинициализированной») был в
+`ECDSASigner::Sign`; закрыт `38c987d2` (2026-12-07) — `memset`
+подписи, проверка контекста, результата и `d2i_ECDSA_SIG`.
 
 Для каждой находки: что именно, где, как воспроизводится, чем грозит и в каком
 фиксе (если есть) i2pd это починил.
@@ -266,6 +292,10 @@
   сессии оттуда.
 - Статус: не исправлено на `79ae673d` и на `3.0.0-5-g9725b8b2`
   (`libi2pd/util.cpp:826` — граница та же).
+- **Исправлено апстримом** в `55fde4b6` («fix end address of
+  198.18.0.0/15 in reserved IPv4 ranges», 2026-11-15): верхняя граница
+  стала `198.19.255.255`. Проверено на `3.0.0-244-ga75bfb78`
+  (`libi2pd/util.cpp:826`).
 - У нас: граница правильная (`is_reserved_v4`, `198.18.0.0`–`198.19.255.255`),
   в коде есть комментарий со ссылкой сюда.
 
@@ -480,6 +510,782 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   `NetDbReq: DatabaseSearchReply for <random target> num=0` и повторял
   запрос на следующем тике. Полный разбор —
   `notes/router-live-i2pd.md`, раздел про exploratory.
+
+## 15. LeaseSet2: OOB read/write `buf[-1]` в `VerifySignature` (crash / OOB)
+
+- Файл: `libi2pd/LeaseSet.cpp`, `LeaseSet2::VerifySignature`
+  (строки 381-394, ключевые — 387-390).
+- Что не так: функция безусловно читает и пишет один байт **перед**
+  переданным буфером:
+  ```cpp
+  if (signatureOffset + verifier->GetSignatureLen () > len) return false;
+  // we assume buf inside DatabaseStore message, so buf[-1] is valid memory
+  uint8_t c = buf[-1];                                  // OOB read
+  const_cast<uint8_t *>(buf)[-1] = m_StoreType;         // OOB write
+  bool verified = verifier->Verify (buf - 1, signatureOffset + 1,
+                                    buf + signatureOffset);
+  const_cast<uint8_t *>(buf)[-1] = c;                   // OOB write (restore)
+  ```
+  Комментарий в коде прямо признаёт допущение: `buf` указывает внутрь
+  `DatabaseStore`, поэтому `buf[-1]` — это store type. Проверка
+  `signatureOffset + GetSignatureLen () > len` контролирует только
+  подпись внутри `[buf, buf+len)`, но не наличие байта перед буфером.
+  При `signatureOffset == len - GetSignatureLen ()` проверка проходит,
+  и дальше идёт обращение на 1 байт до буфера.
+- Триггер: любой вызов `LeaseSet2` с буфером, перед которым нет байта
+  store type, при корректной длине «тела + подпись». В продакшене
+  `Destination::HandleDatabaseStoreMessage` (`Destination.cpp:436`)
+  передаёт `buf + offset`, где перед данными действительно лежит store
+  type, и `NetDb::AddLeaseSet2` (`NetDb.cpp:898`) — то же самое, так что
+  там баг замаскирован. Но публичный конструктор
+  `LeaseSet2 (storeType, buf, len)` и `ReadFromBufferEncrypted`
+  такой гарантии не дают; фаззеры и любой прямой вызов получают OOB.
+- Последствие: OOB read 1 байта и OOB write 1 байта (запись
+  `m_StoreType`, затем восстановление исходного значения). Под ASan —
+  `heap-buffer-overflow`; без санитайзера — SIGSEGV, если буфер начинается
+  на границе страницы, либо тихая порча чужого байта перед буфером
+  (в т.ч. гонка, если буфер общий). Плюс `Verify` получает
+  `buf - 1` — указатель за границу объекта, что само по себе UB даже
+  без разыменования.
+- Фикс в i2pd: не исправлено на `3.0.0-90-ge20cf4c9`. Варианты:
+  передавать в `VerifySignature` данные вместе с байтом store type
+  (`buf - 1`, `len + 1`) и требовать это в контракте, либо собирать
+  подписываемый буфер локально
+  (`storeType || buf[0 .. signatureOffset)`) и вызывать `Verify` на нём.
+- Статус на 2026-12-07: **не исправлено** и на `3.0.0-244-ga75bfb78` —
+  `LeaseSet2::VerifySignature`, `libi2pd/LeaseSet.cpp:388`, всё те же
+  безусловные `buf[-1]` / `buf - 1`.
+- Разбор/репро: фаззеры `fuzz_leaseset2_standard` (вход 439 байт:
+  387 identity + published/expires/flags + type-specific + 40 подписи)
+  и `fuzz_leaseset2_encrypted_outer` (180 байт, `VerifySignature`
+  вызывается безусловно). ASan:
+  ```
+  heap-buffer-overflow READ of size 1
+  #0 LeaseSet2::VerifySignature ... LeaseSet.cpp:387:15
+  #1 LeaseSet2::ReadFromBuffer ... LeaseSet.cpp:368:5
+  #2 LeaseSet2::LeaseSet2 ... LeaseSet.cpp:295:4
+  1 bytes before 439-byte region
+  ```
+
+## 16. LeaseSet v1: off-by-one OOB read в `ExtractExpirationTimestamp` (OOB)
+
+- Файл: `libi2pd/LeaseSet.cpp`,
+  `LeaseSet::ExtractExpirationTimestamp` (строки 180-201, ключевая —
+  188).
+- Что не так: после проверки `if (size > len) return 0;` код читает
+  `uint8_t num = buf[size];` при `size == len`, то есть на 1 байт за
+  концом буфера. Нужно `size >= len` (или `size + 1 > len`).
+  ```cpp
+  if (size > len) return 0;
+  uint8_t num = buf[size];   // OOB read при size == len
+  size++;                    // num
+  if (size + num*LEASE_SIZE > len) return 0;
+  ```
+- Триггер: `IsNewer (buf, len)` вызывается из
+  `Destination::HandleDatabaseStoreMessage` (`Destination.cpp:436`)
+  **до** `Update`/валидации, поэтому усечённый LeaseSet доходит до
+  парсера. Достаточно, чтобы `len` совпал с
+  `identityFullLen + 256 + signingPublicKeyLen` (ровно без байта `num`):
+  для 387-байтной identity (certificate type 0, length 0) это
+  387 + 256 + 128 = 771 байт.
+- Последствие: OOB read 1 байта. После чтения `num` значение `size`
+  становится `len + 1`, поэтому следующая проверка
+  `size + num*LEASE_SIZE > len` всегда истинна и функция возвращает 0 —
+  то есть читается ровно один байт за границей. Под ASan —
+  `heap-buffer-overflow`; без санитайзера чтение может попасть в
+  соседнюю память, но результат далее не используется (кроме `num`,
+  который сразу отбрасывается проверкой).
+- Фикс в i2pd: **сетевой путь закрыт в `b8936035`**
+  (`don't parse LeaseSet1 came from ECIESx25519 session`). В
+  `Destination::HandleDatabaseStoreMessage` LS1 теперь создаётся только
+  при `from == nullptr`; если LS1 пришёл через ECIES-сессию, он не
+  парсится и в `m_RemoteLeaseSets` не попадает:
+  ```cpp
+  if (!from)
+  {
+      leaseSet = std::make_shared<i2p::data::LeaseSet> (...);
+      if (!SupportsEncryptionType (ELGAMAL))
+          leaseSet->SetIsIncompatibleCrypto (true);
+  }
+  else
+      LogPrint (eLogError, "Destination: LeaseSet1 received from ECIESx25519 session");
+  ```
+  Сам off-by-one в `ExtractExpirationTimestamp` **остался** — фикс
+  защищает только конкретный вход. Правка самого бага:
+  `if (size >= len) return 0;` перед чтением `num` (плюс аналогичная
+  проверка в других местах, где считается `size`). Фаззер
+  `fuzz_leaseset_v1` на `b8936035` по-прежнему воспроизводит OOB.
+  Остаточный путь: LS1 через classic garlic (`from == nullptr`) всё ещё
+  принимается — дестинация поддерживает ElGamal (в её LS2 есть
+  ElGamal-key section), и `IsNewer` там тоже вызывается. `ASan` это не
+  ловит, потому что classic-payload лежит в `I2NPMessage` фиксированного
+  размера (`I2NP_MAX_MESSAGE_SIZE = 62708`), но логический OOB read
+  остаётся.
+- Разбор/репро: фаззер `fuzz_leaseset_v1`, вход 772 байта
+  (387 identity + 256 нулей + 128 нулей + один байт `num = 0`); ASan
+  сообщает `0 bytes after 772-byte region` на `LeaseSet.cpp:188:17`.
+  Трасса: `ExtractExpirationTimestamp` ← `IsNewer` ←
+  `LLVMFuzzerTestOneInput` (`fuzz_leaseset_v1.cpp:21`).
+- Репро по сети: подтверждено на локальном стенде
+  (`i2pd_asan_ubsan_3.0.0-90-ge20cf4c9`), пример
+  `examples/uu-i2p-poc-i2pd-lease-set1-oob.rs` в `uu-i2p`.
+  В отличие от находки 15 (LS2, `buf[-1]`) здесь чтение выходит за
+  **логический** конец сообщения, поэтому нужен буфер точного размера.
+  Он есть на пути New Session: i2pd расшифровывает garlic-payload в
+  `std::vector<uint8_t> payload(len - 16)`
+  (`ECIESX25519AEADRatchetSession.cpp:376`), и `HandlePayload` идёт по
+  блокам без запаса в конце.
+  Схема POC:
+  1. POC подключается к i2pd по SSU2 и объявляет себя флудфиллом
+     (`f` в caps, опубликованный SSU2v4-адрес).
+  2. Клиентский destination i2pd C (HTTP-прокси) запрашивает у нас
+     `LeaseSet` фейкового destination'а D; мы отвечаем `DatabaseStore`.
+  3. i2pd шлёт NS к D; в NS приложен собственный `LeaseSet2` C. Из него
+     берём lease, а static-ключ — из самого NS (`res.remote_static`).
+     **Важно:** в LS2 C первой идёт key section
+     `EciesMlKem768X25519Aead` (32 байта), и `encryption_key()` в
+     `uu-i2p` возвращает именно её; для classic-X25519 NS нужен ключ из
+     секции `EciesX25519Aead`, он же static из NS.
+  4. Мы сами инициируем NS к C (Alice = POC, Bob = i2pd) и кладём в
+     garlic-payload два `DatabaseStore`-клова:
+     - валидный `LeaseSet` (type 1) — i2pd добавляет его в
+       `m_RemoteLeaseSets` (`Destination: New remote LeaseSet added`);
+     - тот же LS1 без байта `num` (префикс
+       `identityFullLen + 256 + signingPublicKeyLen`) — ключ и store
+       type совпадают, поэтому вызывается `IsNewer` → `buf[size]` за
+       концом вектора.
+     Последний клов должен заканчиваться ровно на конце payload'а —
+     тогда OOB-байт попадает в красную зону ASan.
+  5. NS доставляется через lease C (`TunnelGateway`), i2pd расшифровывает
+     payload в вектор точного размера и падает.
+  Живая трасса ASan (payload 1567 байт, `READ of size 1`,
+  `0 bytes after 1567-byte region`):
+  ```text
+  #0 LeaseSet::ExtractExpirationTimestamp        LeaseSet.cpp:188:17
+  #1 LeaseSet::IsNewer                           LeaseSet.cpp:205:10
+  #2 LeaseSetDestination::HandleDatabaseStoreMessage Destination.cpp:436:20
+  #3 LeaseSetDestination::HandleCloveI2NPMessage Destination.cpp:386:5
+  #4 GarlicDestination::HandleECIESx25519GarlicClove Garlic.cpp:1061:6
+  #5 ECIESX25519AEADRatchetSession::HandlePayload ECIESX25519AEADRatchetSession.cpp:416:20
+  #6 ECIESX25519AEADRatchetSession::HandleNewIncomingSession ECIESX25519AEADRatchetSession.cpp:389:3
+  #7 ECIESX25519AEADRatchetSession::HandleNextMessage ECIESX25519AEADRatchetSession.cpp:1028:12
+  #8 GarlicDestination::HandleGarlicMessage      Garlic.cpp:546:20
+  ```
+  В логе i2pd перед падением видно оба шага: валидный LS1
+  (`Destination: Remote LeaseSet` → `Read num=1` → `New remote LeaseSet
+  added`), затем усечённый (`Destination: Remote LeaseSet` → ASan).
+  Запуск (стенд на `127.0.0.1:12345`, HTTP-прокси `127.0.0.1:4445`):
+  ```text
+  UU_I2P_LIVE_RI=~/.local/opt/i2pd-uu/datadir/router.info \
+  UU_I2P_LIVE_SSU2=127.0.0.1:12345 \
+      cargo run --example uu-i2p-poc-i2pd-lease-set1-oob
+  ```
+  Пример печатает b32-адрес и `curl`-команду через HTTP-прокси; запрос к
+  адресу — триггер (без него i2pd не полезет за `LeaseSet`).
+- Проверка фикса `b8936035`: тот же POC на пересобранном стенде
+  (`i2pd_asan_ubsan_3.0.0-92-gb8936035`) ASan больше не вызывает. В логе
+  оба LS1-клова отбиваются:
+  ```text
+  Destination: Remote LeaseSet
+  Destination: LeaseSet1 received from ECIESx25519 session
+  Destination: New remote LeaseSet failed
+  ```
+  (первая строка — LS2 для D, дальше по одному разу на каждый LS1-клов;
+  `IsNewer` не вызывается). Т.е. сетевой путь через NS закрыт, но сам
+  off-by-one в `ExtractExpirationTimestamp` остался и ловится фаззером.
+- Статус на 2026-12-07: на `3.0.0-244-ga75bfb78` **не исправлено** —
+  `LeaseSet.cpp:188`, проверка всё ещё `if (size > len)`, чтение
+  `buf[size]` при `size == len`.
+
+## 17. `IdentityEx::FromBuffer`: утечка `m_ExtendedBufferPtr` при повторном разборе (memory leak)
+
+- Файл: `libi2pd/Identity.cpp`, `IdentityEx::FromBuffer` (строки 262-309,
+  ключевые — 271-302); деструктор — 209-213.
+- Что не так: буфер расширенного сертификата бывает двух видов — inline
+  `m_ExtendedBuffer[8]` при `m_ExtendedLen <= MAX_EXTENDED_BUFFER_SIZE`
+  и heap-указатель `m_ExtendedBufferPtr` при `m_ExtendedLen > 8`.
+  `FromBuffer` сохраняет старое значение (`oldLen = m_ExtendedLen`), но
+  освобождает heap-буфер только в одной ветке — когда новый
+  `m_ExtendedLen` тоже `> 8` **и** больше старого (строки 283-284).
+  Во всех остальных переходах «heap → inline/ноль» указатель теряется:
+  ```cpp
+  size_t oldLen = m_ExtendedLen;
+  m_ExtendedLen = bufbe16toh (m_StandardIdentity.certificate + 1);
+  ...
+  else
+      memcpy (m_ExtendedBuffer, buf + DEFAULT_IDENTITY_SIZE, m_ExtendedLen); // 292
+  ...
+  else
+      m_ExtendedLen = 0;                                                    // 302
+  ```
+  После этого `m_ExtendedLen <= 8`, поэтому деструктор (условие
+  `if (m_ExtendedLen > MAX_EXTENDED_BUFFER_SIZE)`) старый блок уже не
+  удаляет. То же самое при ошибке «сертификат длиннее буфера»:
+  `m_ExtendedLen = 0; return 0;` (строки 296-298).
+- Триггер: повторно использовать один и тот же объект `IdentityEx`:
+  1) разобрать identity с `extendedLen = 41` (`> 8`) — выделяется
+     `new uint8_t[41]`;
+  2) разобрать identity с `extendedLen = 0` (или `<= 8`, или битым
+     сертификатом) — heap-блок остаётся без владельца.
+  На практике так делают переиспользуемые `IdentityEx` в
+  `NetDb`/`Destination`/`I2CP` (`identity->FromBuffer (...)`).
+- Последствие: утечка памяти размером `extendedLen` на каждый переход
+  «большой сертификат → маленький/нулевой». При потоке входящих
+  RouterInfo/LeaseSet с валидной подписью и большим сертификатом это
+  неограниченный рост RSS (DoS по памяти), если объект переиспользуется.
+  LSan: `41-byte direct leak`, точка выделения — `Identity.cpp:288`.
+- Фикс в i2pd: не исправлено на `b8936035`. Достаточно в начале
+  `FromBuffer` (и `operator=`) освобождать старый указатель при переходе
+  в inline-режим:
+  ```cpp
+  if (oldLen > MAX_EXTENDED_BUFFER_SIZE && m_ExtendedLen <= MAX_EXTENDED_BUFFER_SIZE)
+      delete[] m_ExtendedBufferPtr;
+  ```
+  и не забыть про ветку `m_ExtendedLen = 0` при ошибке длины.
+- Разбор/репро: `fuzzers/fuzz_identity_invariant.cpp` (детерминированный
+  триггер: первый разбор с `extendedLen > 8`, второй — с `extendedLen = 0`),
+  запуск под ASan+LSan:
+  ```text
+  ./build/fuzz_identity_invariant -runs=1 corpus/fuzz_identity_invariant
+  ```
+
+## 18. `Mapping::ToBuffer`: запись 2 байт при `len < 2` (OOB write, латентный)
+
+- Файл: `libi2pd/util.cpp`, `Mapping::ToBuffer` (строки 279-291,
+  ключевая — 289).
+- Что не так: функция всегда пишет 2-байтовый префикс размера, не
+  проверяя длину буфера:
+  ```cpp
+  size_t offset = 2;
+  for (auto it: m_Options)
+  {
+      if (len <= offset) break;      // для len 0/1 цикл не выполняется
+      ...
+  }
+  htobe16buf (buf, offset - 2);      // безусловная запись buf[0..1]
+  return offset;
+  ```
+  При `len == 0` или `len == 1` цикл пропускается, и `htobe16buf`
+  пишет два байта в буфер, который их не вмещает. `WriteString`
+  (строки 293-302) от такой ситуации защищён (`if (!len) return 0;`),
+  а `ToBuffer` — нет.
+- Триггер: `i2p::util::Mapping m; uint8_t buf[1]; m.ToBuffer (buf, 1);`
+  (даже пустой `Mapping`). ASan: `WRITE of size 2` в
+  `memcpy`/`htobe16buf`, `stack-buffer-overflow`.
+- Последствие: порча одного байта за буфером. Сейчас все вызовы в
+  `libi2pd` передают буферы не меньше 2 байт (например, опции
+  `Datagram`/`I2NP`), поэтому баг латентный, но публичный API не
+  защищает контрактом и легко ломается при рефакторинге.
+- Фикс в i2pd: не исправлено на `b8936035`. Добавить в начало:
+  ```cpp
+  if (len < 2) return 0;
+  ```
+- Статус на 2026-12-07: на `3.0.0-244-ga75bfb78` **не исправлено**
+  (`Mapping::ToBuffer` переехал в `libi2pd/util.cpp:279`, запись
+  `htobe16buf (buf, offset - 2)` по-прежнему безусловна).
+- Разбор/репро: `fuzzers/fuzz_mapping_invariant.cpp` (проверка
+  `ToBuffer` на буферах длиной 0/1/2) и отдельный пробник с
+  `uint8_t buf[1]`.
+
+## 19. `RouterInfo`: `m_Timestamp` не инициализируется конструкторами (robustness / UB)
+
+- Файл: `libi2pd/RouterInfo.cpp`, конструкторы (строки 42-56, 58-75),
+  `ReadFromBuffer (bool)` (163-203), `IsNewer` (601-607);
+  объявление поля — `libi2pd/RouterInfo.h:370`.
+- Что не так: ни `RouterInfo ()`, ни `RouterInfo (const path&)`, ни
+  `RouterInfo (shared_ptr<Buffer>&&, len)` не инициализируют
+  `m_Timestamp` (в списках инициализации его нет). Значение появляется
+  только в `ReadFromBuffer (const uint8_t *, size_t)` (строка 209) или
+  в `SetRouterIdentity` (126). При этом `ReadFromBuffer (bool)` умеет
+  выходить **до** разбора тела: короткий буфер, RSA-подпись, неверная
+  подпись, битое тело (строки 173-202) — во всех этих случаях
+  `m_Timestamp` остаётся неинициализированным, а `m_RouterIdentity`
+  уже может быть выставлен (строка 171).
+- Триггер: `RouterInfo r (path)` для файла с валидным identity, но
+  битым телом/подписью, затем `r.GetTimestamp ()` или `r.IsNewer (buf, len)`.
+  `RouterInfo (path)` вызывает `ReadFromFile → ReadFromBuffer (false)`
+  (строки 155-161), т.е. путь достижим при загрузке netDb с диска.
+- Последствие: `IsNewer` сравнивает входящий timestamp с мусором →
+  произвольное «новее/старее»; `GetTimestamp` может дать гигантское
+  значение. Сейчас в `NetDb::LoadRouterInfo` (`NetDb.cpp:534-553`)
+  такие объекты отсекаются проверкой `!IsUnreachable ()` до чтения
+  timestamp, поэтому через netDb баг не эксплуатируется. Это дефект
+  контракта класса: любой новый вызывающий, читающий `GetTimestamp`
+  до проверки `IsUnreachable`, получит UB.
+- Фикс в i2pd: не исправлено на `b8936035`. Инициализировать поле
+  нулём во всех конструкторах (`m_Timestamp (0)`) либо в
+  `ReadFromBuffer (bool)` при раннем выходе.
+- Статус на 2026-12-07: на `3.0.0-244-ga75bfb78` **не исправлено** —
+  конструкторы (42-56 и далее) по-прежнему без `m_Timestamp`, поле в
+  `RouterInfo.h:370` без инициализатора.
+- Разбор/репро: `fuzzers/fuzz_routerinfo_invariant.cpp` (проверки
+  timestamp/`IsNewer` под `IsParsed ()`); отдельный пробник на
+  `RouterInfo (path)` с обрезанным RI.
+
+## 20. `BlindedPublicKey (string_view)`: неинициализированный публичный ключ в усечённом b33 (info leak / UB)
+
+- Файл: `libi2pd/Blinding.cpp`, `BlindedPublicKey::BlindedPublicKey
+  (std::string_view)` (строки 45-82), `IsValid` (84-94), `ToB33`
+  (96-110); поле — `libi2pd/Blinding.h:50`.
+- Что не так: `m_PublicKey` — это `std::array<uint8_t, 32>` без
+  инициализатора, а конструктор заполняет его только при
+  `offset + m_PublicKey.size () <= l` (строка 75). Проверка длины
+  буфера в начале требует лишь `l >= 32` (строка 50), поэтому для
+  `l == 32, 33, 34` (3-байтовый заголовок + меньше 32 байт ключа)
+  `memcpy` не выполняется, но `m_SigType` уже равен 11, и
+  `IsValid ()` возвращает `true`. `ToB33 ()` затем безусловно
+  копирует 32 неинициализированных байта и считает по ним CRC:
+  ```cpp
+  if (m_PublicKey.size () > 32) return ""; // не спасает: размер всегда 32
+  memcpy (addr + 3, m_PublicKey.data (), m_PublicKey.size ());
+  uint32_t checksum = crc32 (0, addr + 3, m_PublicKey.size ());
+  ```
+  При этом строка лога «Public key in b33 address is too short…»
+  печатается, но объект остаётся «валидным».
+- Триггер: 53-символьный b33 (декодируется в 33 байта; порог
+  `B33_ADDRESS_THRESHOLD == 52`, поэтому `AddressBook` выбирает ветку
+  b33). Пример детерминированной строки:
+  ```text
+  dnqxiqkbifaucqkbifaucqkbifaucqkbifaucqkbifaucqkbifauc
+  ```
+  (flags=0, sigtype=11, blindedSigType=11, за заголовком 30 байт).
+  Проверено пробником с placement new поверх памяти, заполненной
+  `0xAA`: `IsValid()==1`, `ToB33()` вернул все 32 байта `0xAA`.
+- Путь в продакшене: `AddressBookFilesystemStorage::LoadFromFile`
+  (`libi2pd_client/AddressBook.cpp:198`) читает строки `name,b33` из
+  index-файла; `Address::Address (string_view)` (333-347) при
+  `length > 52` создаёт `BlindedPublicKey` и по `IsValid ()` помечает
+  адрес как `eAddressBlindedPublicKey`. Дальше:
+  * `AddressBookFilesystemStorage::Save` (`AddressBook.cpp:249`)
+    записывает `ToB33 ()` обратно в index-файл — утечка содержимого
+    кучи/стека на диск;
+  * `HTTPProxy` (`libi2pd_client/HTTPProxy.cpp:532-537`) подставляет
+    `ToB33 ()` в заголовок `Host` — те же байты уходят удалённому
+    серверу.
+- Последствие: чтение неинициализированной памяти (UB) и утечка до
+  32 байт памяти процесса в файл/сетевой запрос. Требует, чтобы в
+  локальном index-файле адресной книги оказался усечённый b33;
+  самостоятельный сетевой триггер не найден, но подписка/импорт
+  адресной книги — реалистичный вектор доставки такого файла.
+- Фикс в i2pd: не исправлено на `b8936035`. Инициализировать
+  `m_PublicKey {}` и/или в конструкторе из b33 при нехватке байт
+  обнулять `m_SigType` (делать `IsValid () == false`), а не только
+  логировать. Проверять `l == offset + m_PublicKey.size ()` для
+  поддерживаемых sigtype.
+- Разбор/репро: пробник на базе `BlindedPublicKey`/`Address`
+  (см. строку выше); `fuzz_addressbook_invariant` этот случай не
+  ловит, потому что round-trip самосогласован — `Address → ToBase32 →
+  Address` сравнивает уже «прочитанные» байты с ними же.
+
+## 21. I2CP: `HostLookupMessageHandler` читает сообщение за пределами `len` (stale/uninit read)
+
+- Файл: `libi2pd_client/I2CP.cpp`,
+  `I2CPSession::HostLookupMessageHandler` (строки 1013-1069, ключевые —
+  1015-1028).
+- Что не так: обработчик не проверяет минимальную длину сообщения.
+  После чтения `sessionID` (2 байта) он сразу читает:
+  ```cpp
+  uint16_t sessionID = bufbe16toh (buf);                 // нужны 2 байта
+  if (sessionID == m_SessionID || sessionID == 0xFFFF)   // 0xFFFF = без сессии
+  {
+      uint32_t requestID = bufbe32toh (buf + 2);         // нужны 6 байт
+      ...
+      switch (buf[10])                                   // нужны 11 байт
+      {
+          case 0: ident = IdentHash (buf + 11); break;   // нужны 43 байта
+          case 1: name = ExtractString (buf + 11, len - 11); // len < 11 -> underflow
+  ```
+  Проверок `len >= 11` (заголовок запроса) и `len >= 43` (хэш для
+  `case 0`) нет. Для `case 1` при `len < 11` выражение `len - 11`
+  переполняется (`size_t`), и `ExtractString` читает до 255 байт за
+  логической границей сообщения.
+- Триггер: I2CP-клиент отправляет `HostLookup` с payload из двух байт
+  `FF FF` (sessionless) и произвольным `I2CP_HEADER.length = 2`.
+  `m_SessionID` инициализируется `0xFFFF`, поэтому условие проходит
+  даже до `CreateSession`.
+- Последствие: в продакшене `m_Payload` — это фиксированный массив
+  `uint8_t m_Payload[65535]` (`I2CP.h:209`), поэтому ASan не видит
+  выхода за объект. Но читаются **неинициализированные** байты при
+  первом сообщении и **остатки предыдущего payload** при последующих —
+  классический stale read (ловится MSan/дифференциальной проверкой).
+  Следствия:
+  * `requestID` в ответе `HostReply` эхом отдаёт stale-байты;
+  * `switch (buf[10])` выбирает ветку по stale-байту;
+  * при stale `case 0` lookup идёт по 32 stale-байтам как по
+    `IdentHash`; при stale `case 1` имя длиной до 255 байт берётся из
+    stale-области (может дойти до `Address`/`BlindedPublicKey`, см.
+    находку 20).
+  Граница доверия — локальный I2CP-клиент (по умолчанию
+  `127.0.0.1:7654`), поэтому это не удалённый info leak между
+  клиентами, но нарушение контракта «обработчик видит только `len`
+  байт» и потенциальный вектор странного поведения/DoS.
+- Фикс в i2pd: не исправлено на `b8936035`. В начале обработчика:
+  ```cpp
+  if (len < 11) return;
+  ...
+  case 0:
+      if (len < 43) return;
+      ident = IdentHash (buf + 11);
+  ```
+  и для `case 1` использовать `len >= 12 ? ExtractString (buf + 11, len - 11) : {}`.
+- Статус на 2026-12-07: на `3.0.0-244-ga75bfb78` **не исправлено** —
+  `I2CP.cpp:1025` по-прежнему читает `buf`, `buf + 2`, `buf[10]` без
+  проверки `len` (`de22c170` правил `SendMsgTo`/`CreateDataMessage` и
+  NULL-`m_Destination`, но не этот обработчик).
+- Разбор/репро: `fuzzers/fuzz_i2cp_invariant.cpp` — дифференциальная
+  проверка containment: один и тот же вход кладётся в `m_Payload` с
+  padding `0x11` и `0x22`, ответы сравниваются. Вход `FF FF` (2 байта)
+  даёт разные `requestID` в `HostReply`, т.е. обработчик прочитал
+  padding. Для остальных обработчиков (`DestLookup`,
+  `SendMessage`, `SendMessageExpires`, `CreateLeaseSet[2]`,
+  `GetBandwidthLimits`) 3000 прогонов прошли без расхождений.
+  Запуск:
+  ```text
+  ./build/fuzz_i2cp_invariant -runs=3000 corpus/fuzz_i2cp_invariant
+  ```
+
+## 22. AddressBook: `GetAddress` ищет `.b32.i2p` как подстроку, а не как суффикс (логика / подмена адреса)
+
+- Файл: `libi2pd_client/AddressBook.cpp`,
+  `AddressBook::GetAddress` (470-494, ключевая строка 472).
+- Что не так: ветка b32 выбирается по `address.find(".b32.i2p")`
+  в любом месте строки, после чего адресом считается `substr(0, pos)`:
+  ```cpp
+  auto pos = address.find(".b32.i2p");
+  if (pos != std::string::npos)
+  {
+      auto addr = std::make_shared<const Address>(address.substr (0, pos));
+      return addr->IsValid () ? addr : nullptr;
+  }
+  ```
+  Для обычного имени `.i2p`, содержащего `.b32.i2p` в середине,
+  `FindAddress` находит запись в адресной книге, а `GetAddress` её
+  игнорирует и разбирает префикс как b32. `LoadHostsFromStream`
+  (587-665) такие имена принимает: он отбрасывает только
+  `name.ends_with(".b32.i2p")`, а `exa.b32.i2pmple.i2p` этому условию
+  не удовлетворяет.
+- Триггер (минимальный):
+  ```text
+  exa.b32.i2px.i2p=<валидный base64 IdentityEx>
+  ```
+  `FindAddress("exa.b32.i2px.i2p")` возвращает сохранённый destination,
+  а `GetAddress(...)` возвращает `Address("exa")` (1 декодированный
+  байт, остальные 31 — неинициализированы, см. находку 23). Для
+  префикса из одного символа (`a.b32.i2px.i2p`) `GetAddress` вообще
+  возвращает `nullptr`.
+- Последствие: имя вида `*.b32.i2p*` не резолвится через адресную
+  книгу, а превращается в b32-адрес из своего префикса. Это обходит
+  `FindAddress`/`m_IsEnabled`, даёт расхождение между двумя публичными
+  API и позволяет подменить destination для такого имени. В
+  `HTTPProxy.cpp:527-537` результат `GetAddress` используется для
+  подключения и для заголовка `Host` (через `ToBase32()`), поэтому
+  байты неинициализированного хэша могут уйти удалённому destination.
+  Триггер — ссылка/запись hosts.txt с таким именем, т.е. доступен
+  удалённо через HTTP-прокси/SOCKS.
+- Фикс в i2pd: не исправлено на `b8936035`. Проверять суффикс:
+  ```cpp
+  if (address.ends_with (".b32.i2p"))
+  {
+      auto b32 = address.substr (0, address.size () - 8);
+      if (b32.size () != 52) return nullptr;
+      ...
+  }
+  ```
+  (и отдельно валидировать длину b32, см. находку 23).
+- Статус на 2026-12-07: на `3.0.0-244-ga75bfb78` **не исправлено** —
+  `libi2pd_client/AddressBook.cpp:472` всё ещё `address.find(".b32.i2p")`.
+- Разбор/репро: `fuzzers/fuzz_addressbook_invariant.cpp` — инвариант
+  «для принятой строки hosts.txt `GetAddress(name) == FindAddress(name)`».
+  Артефакт длинного прогона:
+  `long-addressbook-crash-dab039ee...` (2130 байт). Минимальный вход
+  выше воспроизводит падение на строке 126. В фаззере известный случай
+  теперь пропускается для имён с подстрокой `.b32.i2p` (с комментарием),
+  чтобы длинные прогоны искали другие расхождения.
+
+## 23. `Address (string_view)`: усечённый b32 принимается как валидный, остаток `IdentHash` не инициализирован (info leak / UB)
+
+- Файл: `libi2pd_client/AddressBook.cpp`,
+  `Address::Address (std::string_view)` (333-347), `Address::ToBase32`
+  (355-369); `libi2pd/Tag.h:83-86` (`Tag::FromBase32`),
+  `libi2pd/Base.cpp:223-253` (`Base32ToByteStream`).
+- Что не так: для строк длиной `<= B33_ADDRESS_THRESHOLD` (52)
+  конструктор считает адрес валидным при любом непустом результате
+  декодирования:
+  ```cpp
+  if (identHash.FromBase32 (b32) > 0)
+      addressType = eAddressIndentHash;
+  ```
+  `Base32ToByteStream` возвращает число записанных байт и не требует,
+  чтобы их было ровно 32. Для 2-51 символа записывается 1-31 байт;
+  `IdentHash` — это `Tag<32>` с `Tag () = default`, без инициализации.
+  `IsValid ()` возвращает `true`, а `ToBase32 ()` кодирует все 32
+  байта, включая неинициализированные.
+- Триггер: `Address("exa")` или `AddressBook::GetAddress("exa.b32.i2p")`
+  (ветка `substr(0, pos)` из находки 22). `GetAddress("xx.b32.i2p")`
+  возвращает валидный `Address` с одним заданным байтом хэша.
+- Последствие: чтение неинициализированной памяти (UB) и утечка до
+  31 байта содержимого стека/кучи:
+  * `HTTPProxy.cpp:532-537` подставляет `addr->ToBase32()` в заголовок
+    `Host` — байты уходят удалённому destination;
+  * `AddressBookFilesystemStorage::Save` (`AddressBook.cpp:247`)
+    записывает `identHash.ToBase32()` в index-файл;
+  * логи `AddressBook.cpp:909` содержат тот же хэш.
+  Кроме утечки, destination выбирается по частично
+  неинициализированному хэшу: 2 символа префикса дают 1
+  контролируемый байт, остальные 31 — мусор. Это делает поведение
+  недетерминированным и может направить запрос не туда.
+- Фикс в i2pd: не исправлено на `b8936035`. Требовать точную длину:
+  ```cpp
+  if (b32.size () == 52 && identHash.FromBase32 (b32) == 32)
+      addressType = eAddressIndentHash;
+  ```
+  и инициализировать `identHash {}` в конструкторе.
+- Статус на 2026-12-07: на `3.0.0-244-ga75bfb78` **не исправлено** —
+  `Address::Address (std::string_view)`, `libi2pd_client/AddressBook.cpp:333`,
+  принимает любой непустой результат `FromBase32` для
+  `b32.length () <= B33_ADDRESS_THRESHOLD`; `IdentHash` — `Tag<32>`
+  без инициализации.
+- Разбор/репро: тот же артефакт/минимальный вход, что в находке 22
+  (`exa.b32.i2px.i2p=...`). Round-trip-инвариант
+  `Address -> ToBase32 -> Address` этого не ловит: он сравнивает
+  неинициализированные байты с ними же. Отдельная проверка длины b32
+  в фаззере не добавлена, чтобы известный случай не прерывал длинные
+  прогоны; баг воспроизводится прямым вызовом `Address("exa")`.
+
+## 24. SOCKS5: host size 0 приводит к underflow `m_parseleft` и OOB-записи `dns.value[255]` (OOB write / UB)
+
+- Файл: `libi2pd_client/SOCKS.cpp`,
+  `SOCKSDnsAddress::push_back` (43), `SOCKSHandler::HandleData`
+  `GET5_HOST_SIZE`/`GET5_HOST` (567-573), `EnterState` (385-390).
+- Что не так: `GET5_HOST_SIZE` не отвергает нулевую длину имени:
+  ```cpp
+  case GET5_HOST_SIZE:
+      EnterState(GET5_HOST, *sock_buff); // 0 -> m_parseleft = 0
+  break;
+  case GET5_HOST:
+      m_address.dns.push_back(*sock_buff);
+      m_parseleft--; // 0-- -> 255 (uint8_t)
+      if (m_parseleft == 0) EnterState(GET_PORT);
+  break;
+  ```
+  При `host size == 0` счётчик `m_parseleft` (uint8_t) переполняется
+  на первом же байте, и парсер съедает 256 байт вместо нуля. В
+  `SOCKSDnsAddress::push_back`:
+  ```cpp
+  void push_back (char c) { value[size++] = c; } // size тоже uint8_t
+  ```
+  на 256-м байте `size == 255`, запись идёт в `value[255]`, хотя
+  массив объявлен как `char value[max_socks_hostname_size]` (255
+  элементов, индексы 0..254), после чего `size` переполняется в 0.
+  В `GET4A_HOST` аналогичная проверка есть
+  (`if (m_address.dns.size >= max_socks_hostname_size) ...`), а в
+  `GET5_HOST` её нет.
+- Триггер (SOCKS5 без аутентификации):
+  ```text
+  05 01 00            # version 5, 1 method, AUTH_NONE
+  05 01 00 03 00      # CONNECT, RSV=0, ADDR_DNS, host size = 0
+  41 * 256            # 256 байт "host"
+  00 50               # port (не обязателен для самой OOB-записи)
+  ```
+  Всего 266 байт. UBSan:
+  ```text
+  SOCKS.cpp:43:39: runtime error: implicit conversion from type 'int'
+  of value 256 ... to type 'uint8_t' ... changed the value to 0
+  ```
+- Последствие: запись одного байта за пределы `m_address` — в текущей
+  раскладке это младший байт следующего поля `m_remaining_data_len`
+  (`std::size_t`), т.е. intra-object OOB write (ASan его не видит,
+  потому что объект тот же). Сейчас `m_remaining_data_len`
+  перезаписывается при переходе в `READY`, поэтому практический эффект
+  ограничен, но это UB и layout-dependent повреждение памяти; кроме
+  того, длина имени теряется (`size` становится 0), а парсер
+  захватывает лишние 256 байт, что может путать потоковый протокол.
+- Фикс в i2pd: не исправлено на `b8936035`. В `GET5_HOST_SIZE`
+  отвергать `*sock_buff == 0` (или обрабатывать как пустое имя без
+  входа в `GET5_HOST`), в `GET5_HOST` добавить такую же проверку
+  `m_address.dns.size >= max_socks_hostname_size`, а `push_back`
+  сделать с проверкой границы.
+- **Исправлено апстримом** в `de22c170` (2026-11-13): `GET5_HOST_SIZE`
+  отвергает нулевую длину (`SOCKS: v5 rejected zero-length hostname` +
+  `SocksRequestFailed(SOCKS5_GEN_FAIL)`), проверено на
+  `3.0.0-244-ga75bfb78` (`libi2pd_client/SOCKS.cpp:565`).
+- Статус: закрыто; в `#dev` репорт не отправляли (SOCKS-код писал
+  другой автор), но фикс приехал независимо.
+- Разбор/репро: `fuzzers/fuzz_socks_invariant.cpp`, вход
+  `/tmp/opencode/socks_host0` (266 байт, см. выше). Запуск:
+  ```text
+  ASAN_OPTIONS=detect_leaks=0 ./build/fuzz_socks_invariant /tmp/opencode/socks_host0
+  ```
+  UBSan печатает `SOCKS.cpp:43:39`; инвариант детерминизма не падает,
+  потому что известные неинициализированные `m_port`/`m_cmd`
+  нормализованы в фаззере (находка 23).
+
+  Через `curl` баг не воспроизводится: curl сам собирает SOCKS5-запрос
+  и не отправляет `ATYP=3` с `host size = 0` — пустой хост отсекается
+  ещё при разборе URL (`curl: (3) URL rejected: No host present`).
+  Поэтому отправляем сырые 266 байт через `ncat`. Порт SOCKS-прокси
+  i2pd по умолчанию `4447`; на текущем стенде он слушается (проверено:
+  `05 01 00 -> 05 00`), хотя в `ssu2.conf` стоит
+  `[socksproxy] enabled = false` — видимо, процесс запущен с
+  оверрайдом/другим конфигом. Если у вас прокси выключен, включить:
+  ```bash
+  # ssu2.conf:
+  # [socksproxy]
+  # enabled = true
+  # address = 127.0.0.1
+  # port = 4447
+
+  python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex("0501000501000300") + b"A"*256 + bytes.fromhex("0050"))' \
+    | timeout 2 ncat 127.0.0.1 4447
+  ```
+  Проверено на локальном приёмнике: уходит ровно 266 байт
+  (`05 01 00 05 01 00 03 00`, 256×`41`, `00 50`). На обычной сборке
+  i2pd внешнего падения не будет: запись внутри объекта, ASan её не
+  видит; UB виден в UBSan-сборке (`SOCKS.cpp:43:39`) или в
+  инструментированном фаззере.
+
+## 25. SOCKS5: `nmeth = 0` приводит к underflow `m_parseleft` в `GET5_AUTH` (парсер / протокол)
+
+- Файл: `libi2pd_client/SOCKS.cpp`, `SOCKSHandler::HandleData`,
+  `GET5_AUTHNUM`/`GET5_AUTH` (444-458), `EnterState` (385-390).
+- Что не так: число методов аутентификации не проверяется на 0:
+  ```cpp
+  case GET5_AUTHNUM:
+      EnterState(GET5_AUTH, *sock_buff); // 0 -> m_parseleft = 0
+  break;
+  case GET5_AUTH:
+      m_parseleft--; // 0-- -> 255 (uint8_t)
+      ...
+      if (m_parseleft == 0) { ... }
+  break;
+  ```
+  При `nmeth == 0` счётчик под которым должен сразу вызываться
+  `Socks5ChooseAuth()` (и вернуть отказ, т.к. `m_authchosen` остаётся
+  `AUTH_UNACCEPTABLE`), вместо этого уходит в 255 и парсер съедает
+  следующие 256 байт как «методы аутентификации». Если среди них
+  встретится `0x00` (`AUTH_NONE`), сервер выберет аутентификацию без
+  пароля и перейдёт в `GET5_REQUESTV`, хотя клиент объявил 0 методов.
+- Триггер:
+  ```text
+  05 00          # version 5, nmethods = 0
+  41 * 256       # 256 байт, среди них можно положить 0x00
+  ```
+  UBSan:
+  ```text
+  SOCKS.cpp:447:18: runtime error: implicit conversion from type 'int'
+  of value -1 ... to type 'uint8_t' ... changed the value to 255
+  ```
+- Последствие: нарушение протокола SOCKS5 (сервер должен отвергнуть
+  пустой список методов), desync парсера: реальный запрос клиента
+  может быть съеден как методы аутентификации, после чего сервер ждёт
+  новые байты. OOB-записи, в отличие от находки 24, нет; эффект —
+  логическая ошибка/зависание обработчика до таймаута.
+- Фикс в i2pd: не исправлено на `b8936035`. В `GET5_AUTHNUM`
+  обрабатывать `*sock_buff == 0` сразу через `Socks5ChooseAuth()`
+  (или отправлять отказ), не входя в `GET5_AUTH` с `m_parseleft == 0`.
+- Статус на 2026-12-07: **не исправлено** на `3.0.0-244-ga75bfb78` —
+  соседняя находка 24 закрыта в `de22c170`, а `GET5_AUTHNUM`
+  (`SOCKS.cpp:443`) по-прежнему без проверки нуля:
+  `EnterState(GET5_AUTH, *sock_buff)`.
+- Разбор/репро: `fuzzers/fuzz_socks_invariant.cpp`, вход
+  `/tmp/opencode/socks_nmeth0` (258 байт). Через `ncat`:
+  ```bash
+  python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex("0500") + b"A"*256)' \
+    | timeout 2 ncat 127.0.0.1 4447
+  ```
+  (SOCKS-прокси должен быть включён, см. находку 24).
+
+## 26. Streaming: удалённый Packet остаётся в m_NACKedPackets (категория: UAF/логика)
+
+- Файл: `libi2pd/Streaming.cpp`, `Stream::ProcessAck` (около 744-800),
+  `Stream::ResendPacket` (1818-1830), `Stream::CleanUp` (206-211).
+- Что не так: NACK-нутый пакет не удаляется из `m_SentPackets` (его
+  пропускают через `it++; continue;`), а дополнительно кладётся в
+  `m_NACKedPackets`. То есть `m_NACKedPackets` — это *подмножество*
+  `m_SentPackets`, а не отдельный набор объектов.
+  В начале `ProcessAck` старый список не очищается: новый список
+  собирается в локальный `newNACKedPackets` и подменяется через
+  `m_NACKedPackets.swap(...)` только в конце функции. Поэтому если
+  пакет был NACK-нут в предыдущем ACK, а в текущем ACK он
+  подтверждается (`seqn <= ackThrough` и его нет в NACK-списке), то
+  внутри цикла выполняется:
+  ```cpp
+  it = m_SentPackets.erase (it);
+  m_LocalDestination.DeletePacket (sentPacket); // ~Packet + возврат в пул
+  ```
+  хотя `sentPacket` всё ещё лежит в `m_NACKedPackets`. Удаление
+  происходит до `swap`.
+- Последствие: со `std::list<Packet *>` это «тихо» — узел списка
+  отдельный, а до `swap` по указателю никто не ходит, поэтому
+  dangling-указатель живёт только до конца функции и не используется.
+  Но при замене на `boost::intrusive::list<Packet>` хук находится
+  внутри `Packet`: `list_base_hook::~list_base_hook()` в режиме
+  `safe_link` проверяет `!is_linked()` и падает, а `MemoryPool::Release`
+  перезаписывает первые байты объекта указателем free-list, ломая
+  список. Именно поэтому переход на intrusive и падает.
+- Триггер (поток пакетов):
+  1. ACK №1: `ackThrough >= N`, в NACK-списке есть `N` → пакет `P(N)`
+     остаётся в `m_SentPackets` и попадает в `m_NACKedPackets`.
+  2. ACK №2: `ackThrough >= N`, но `N` в NACK-списке уже нет → `P(N)`
+     удаляется в цикле, пока ещё связан с `m_NACKedPackets`.
+- Фикс: ровно этот подход реализован апстримом в `fd436b14` («use
+  boost::intrusive::list for m_NACKedPackets», 2026-11-10): очищать
+  `m_NACKedPackets` после проверки `ackThrough > m_SequenceNumber` и до
+  цикла, а NACK-нутые пакеты класть сразу в него:
+  ```cpp
+  m_IsNAcked = false;
+  m_IsResendNeeded = false;
+  m_NACKedPackets.clear ();
+  ...
+  m_NACKedPackets.push_back (*it);
+  ```
+  Проверку `ackThrough > m_SequenceNumber` оставляем до `clear()`,
+  чтобы битый ACK не сбрасывал прошлый NACK-список.
+- Важно для intrusive: даже после фикса NACK-нутый пакет одновременно
+  лежит в `m_SentPackets` и `m_NACKedPackets`. Если оба списка сделать
+  intrusive с одним и тем же хуком, будет двойная привязка. Нужен
+  отдельный hook/tag для одного из списков, либо оставить
+  `m_SentPackets` обычным `std::list`, либо хранить в `Packet` флаг
+  `nacked` и фильтровать `m_SentPackets` в `ResendPacket`.
+- Статус: **исправлено апстримом** `fd436b14` (2026-11-10):
+  `m_NACKedPackets` — `boost::intrusive::list<Packet>` (значения, не
+  указатели), список чистится в начале `ProcessAck` до цикла удаления, а
+  NACK-нутые пакеты копируются в него сразу. Проверено на
+  `3.0.0-244-ga75bfb78` (`libi2pd/Streaming.cpp:789`,
+  `libi2pd/Streaming.h:300`). Отправлять репорт уже не нужно.
+
+## 27. SSU2: `mtu` из `GetMTU` усекается в `uint16_t` (OOB / логика)
+
+- Файл: `libi2pd/SSU2.cpp`, `SSU2Server::SetLocalAddress`
+  (строки 175-178 на `3.0.0-244-ga75bfb78`); источник значения —
+  `libi2pd/util.cpp:540` `GetMTUUnix` (`mtu = ifr.ifr_mtu`).
+- Что не так: `uint16_t mtu; GetOption("ssu2.mtu4", mtu); if (!mtu)
+  mtu = GetMTU (localAddress);`, а `GetMTU` возвращает `int`. На loopback
+  Linux MTU интерфейса `lo` равен **65536**, т.е. в `uint16_t` он не
+  влезает. В остальных ветках сравнения `(int)SSU2_MIN_PACKET_SIZE`
+  потом всё равно клампят 65536 к 1280, поэтому значение в итоге
+  «случайно правильное», но само усечение — UB, и на интерфейсе с MTU
+  вида 66560 (`66560 & 0xFFFF = 1024` → кламп к 1280) или 68000
+  (`& 0xFFFF = 2488` → кламп к 1500) получается неверный MTU, а не отказ.
+- Триггер: любой запуск на хосте, где MTU > 65535 (loopback в Linux).
+  Воспроизводится в asan+ubsan-сборке на стенде как
+  `runtime error: implicit conversion from type 'int' of value 65536 to
+  type 'uint16_t' changed the value to 0` при
+  `Transports::Start` → `SSU2Server::SetLocalAddress`
+  (`notes/router-live-i2pd.md`, прогон 2026-12-07 на `a75bfb78`).
+- Последствие: неверный/обнулённый MTU (до клампа), скрытое поведение
+  вместо явной ошибки; сам по себе крэш не вызывает.
+- Фикс в i2pd: не исправлено на `3.0.0-244-ga75bfb78`. Брать MTU в
+  `int`/`size_t` и клампить до присваивания:
+  ```cpp
+  int mtu = 0; i2p::config::GetOption ("ssu2.mtu4", mtu);
+  if (mtu <= 0) mtu = i2p::util::net::GetMTU (localAddress);
+  mtu = std::clamp (mtu, (int)SSU2_MIN_PACKET_SIZE, (int)SSU2_MAX_PACKET_SIZE);
+  m_MTU = static_cast<uint16_t>(mtu);
+  ```
+- Разбор/репро: `RUST_LOG=uu_i2p=debug cargo test --test live_i2pd_ssu2 --
+  --ignored` на стенде `3.0.0-244-ga75bfb78`; строка UBSan в
+  `/tmp/opencode/i2pd-ssu2.log` сразу после `Daemon: Starting Transports`.
 
 ## Шаблон новой записи
 

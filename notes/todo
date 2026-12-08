@@ -33,10 +33,10 @@
 ```sh
 grep -rn "database_store_flood_targets" src tests
 grep -rn "create_routing_key" src tests
-grep -rn "NETDB_NEXT_DAY" /home/u_uu/FOR_LLM/libi2pd/NetDb.hpp
-grep -n "void NetDb::Flood" -A60 /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
-grep -n "CreateRoutingKey" /home/u_uu/FOR_LLM/libi2pd/IdentMetrics.cpp
-grep -n "andNextDay" /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
+grep -rn "NETDB_NEXT_DAY" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.hpp
+grep -n "void NetDb::Flood" -A60 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "CreateRoutingKey" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/IdentMetrics.cpp
+grep -n "andNextDay" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
 ```
 
 ## Остаётся на потом
@@ -86,14 +86,14 @@ grep -rn "StreamingPacket\|wrap_data_message" src tests examples
 grep -rn "FLAG_CLOSE\|FLAG_SYNCHRONIZE" src examples
 
 # эталон i2pd
-grep -n "void Stream::SavePacket" -A5 /home/u_uu/FOR_LLM/libi2pd/Streaming.cpp
-grep -n "packet->from = nullptr" /home/u_uu/FOR_LLM/libi2pd/Streaming.cpp
-grep -n "void Stream::ProcessOptions" -A50 /home/u_uu/FOR_LLM/libi2pd/Streaming.cpp
-grep -n "void Stream::HandleNextPacket" -A200 /home/u_uu/FOR_LLM/libi2pd/Streaming.cpp
-grep -n "m_SavedPackets" /home/u_uu/FOR_LLM/libi2pd/Streaming.cpp
-grep -n "already exists" -B10 -A5 /home/u_uu/FOR_LLM/libi2pd/Garlic.cpp
-grep -n "INCOMING_SESSIONS_MINIMAL_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/Garlic.h
-grep -n "ECIESX25519_RESTART_TIMEOUT" /home/u_uu/FOR_LLM/libi2pd/ECIESX25519AEADRatchetSession.cpp
+grep -n "void Stream::SavePacket" -A5 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "packet->from = nullptr" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "void Stream::ProcessOptions" -A50 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "void Stream::HandleNextPacket" -A200 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "m_SavedPackets" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "already exists" -B10 -A5 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Garlic.cpp
+grep -n "INCOMING_SESSIONS_MINIMAL_INTERVAL" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Garlic.h
+grep -n "ECIESX25519_RESTART_TIMEOUT" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/ECIESX25519AEADRatchetSession.cpp
 
 # чем наполнять netDb стенда
 UU_I2P_FLOODFILL=0 target/debug/examples/uu-i2p-router-i2pd ...
@@ -137,11 +137,11 @@ grep -rn "ri_publish_targets\|ri_publish_reply_token\|ri_publish_confirmation_ti
 grep -n "build_own_database_store_with_reply" -A20 src/router_context.rs
 
 # эталон i2pd
-grep -n "m_PublishReplyToken\|m_PublishExcluded" /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
-grep -n "PostDeliveryStatusMessage" -A20 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
-grep -n "uint64_t RouterContext::Publish" -A70 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
-grep -n "ROUTER_INFO_CONFIRMATION_TIMEOUT\|ROUTER_INFO_MAX_PUBLISH_EXCLUDED_FLOODFILLS" /home/u_uu/FOR_LLM/libi2pd/RouterContext.h
-grep -n "ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE" /home/u_uu/FOR_LLM/libi2pd/RouterContext.h
+grep -n "m_PublishReplyToken\|m_PublishExcluded" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "PostDeliveryStatusMessage" -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "uint64_t RouterContext::Publish" -A70 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "ROUTER_INFO_CONFIRMATION_TIMEOUT\|ROUTER_INFO_MAX_PUBLISH_EXCLUDED_FLOODFILLS" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.h
+grep -n "ROUTER_INFO_PUBLISH_INTERVAL_VARIANCE" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.h
 ```
 
 ## Остаётся
@@ -198,9 +198,9 @@ grep -n "ExploratorySelection" -A40 src/netdb.rs
 grep -n "fn exploratory_non_floodfills" -A20 src/router_context.rs
 
 # эталон i2pd
-grep -n "GetExploratoryNonFloodfill" -A45 /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
-grep -n "NETDB_MAX_EXPLORATORY_SELECTION_SIZE\|NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/NetDb.hpp
-grep -n "CreateRoutingKey" -A10 /home/u_uu/FOR_LLM/libi2pd/IdentMetrics.cpp
+grep -n "GetExploratoryNonFloodfill" -A45 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "NETDB_MAX_EXPLORATORY_SELECTION_SIZE\|NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.hpp
+grep -n "CreateRoutingKey" -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/IdentMetrics.cpp
 ```
 
 ## Остаётся
@@ -247,9 +247,9 @@ grep -rn "ri_publish_interval_variance\|ri_publish_jitter\|ri_publish_jitter_ms"
 grep -n "fn publish_own_ri_if_due" -A45 src/router.rs
 
 # эталон i2pd
-grep -n "SchedulePublish\b" -A12 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
-grep -n "ScheduleInitialPublish" -A12 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
-grep -n "ROUTER_INFO_PUBLISH_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/RouterContext.h
+grep -n "SchedulePublish\b" -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "ScheduleInitialPublish" -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "ROUTER_INFO_PUBLISH_INTERVAL" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.h
 ```
 
 ## Остаётся
@@ -297,8 +297,8 @@ grep -rn "next_tick_period\|tick_interval_variance\|fn jitter" src tests
 grep -n "fn run_until" -A50 src/router.rs
 
 # эталон i2pd
-grep -n "ScheduleManageRequests" -A8 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
-grep -n "MANAGE_REQUESTS_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.h
+grep -n "ScheduleManageRequests" -A8 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.cpp
+grep -n "MANAGE_REQUESTS_INTERVAL" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.h
 ```
 
 ## Остаётся
@@ -357,8 +357,8 @@ grep -n "fn handle_garlic" -A45 src/router.rs
 grep -n "I2npMessageType::DeliveryStatus" -A15 src/router_context.rs
 
 # эталон i2pd
-grep -n "HandleCloveI2NPMessage" -A15 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
-grep -n "PostDeliveryStatusMessage" -A25 /home/u_uu/FOR_LLM/libi2pd/RouterContext.cpp
+grep -n "HandleCloveI2NPMessage" -A15 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "PostDeliveryStatusMessage" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
 ```
 
 ## Остаётся
@@ -422,8 +422,8 @@ grep -n "NETDB_MAX_EXPIRATION_TIMEOUT\|NETDB_EXPIRATION_TIMEOUT_THRESHOLD" src/n
 grep -n "pub fn handle_database_store" -A70 src/router_context.rs
 
 # эталон i2pd
-grep -n "bool NetDb::AddRouterInfo (const IdentHash& ident, const uint8_t * buf, int len, bool& updated)" -A60 /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
-grep -n "NETDB_MAX_EXPIRATION_TIMEOUT\|NETDB_CHECK_FOR_EXPIRATION_UPTIME" /home/u_uu/FOR_LLM/libi2pd/NetDb.hpp
+grep -n "bool NetDb::AddRouterInfo (const IdentHash& ident, const uint8_t * buf, int len, bool& updated)" -A60 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "NETDB_MAX_EXPIRATION_TIMEOUT\|NETDB_CHECK_FOR_EXPIRATION_UPTIME" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.hpp
 ```
 
 ## Остаётся
@@ -499,9 +499,9 @@ grep -n "next_exploratory_ms" -B3 -A3 src/router.rs
 grep -n "fn tick" -A45 src/router.rs
 
 # эталон i2pd
-grep -n "HandleExploratoryTimer" -A25 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
-grep -n "void NetDbRequests::Explore" -A45 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
-grep -n "EXPLORATORY_REQUEST_INTERVAL" /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.h
+grep -n "HandleExploratoryTimer" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.cpp
+grep -n "void NetDbRequests::Explore" -A45 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.cpp
+grep -n "EXPLORATORY_REQUEST_INTERVAL" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.h
 ```
 
 ## Остаётся
@@ -567,9 +567,9 @@ grep -n "REQUEST_CACHE_TIME_MS\|is_cached\|cached_len" -B3 -A6 src/netdb_request
 grep -rn "REQUEST_CACHE_TIME_MS" src tests
 
 # эталон i2pd
-grep -n "REQUEST_CACHE_TIME" -B3 -A3 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.h
-grep -n "void NetDbRequests::ManageRequests" -A45 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
-grep -n "CreateRequest" -A20 /home/u_uu/FOR_LLM/libi2pd/NetDbRequests.cpp
+grep -n "REQUEST_CACHE_TIME" -B3 -A3 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.h
+grep -n "void NetDbRequests::ManageRequests" -A45 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.cpp
+grep -n "CreateRequest" -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.cpp
 ```
 
 ## Остаётся
@@ -651,8 +651,8 @@ grep -rn "add_router_info\|InsertOutcome" src tests
 grep -n "fn handle_database_store" -A60 src/router_context.rs
 
 # эталон i2pd
-grep -n "bool NetDb::AddRouterInfo" -A70 /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
-grep -n "m_Requests->RequestComplete (ident, r)" -B25 -A5 /home/u_uu/FOR_LLM/libi2pd/NetDb.cpp
+grep -n "bool NetDb::AddRouterInfo" -A70 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "m_Requests->RequestComplete (ident, r)" -B25 -A5 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
 ```
 
 ## Остаётся
@@ -742,9 +742,9 @@ grep -n "ShortTunnelBuild\|TunnelData" -B3 -A20 src/router_context.rs
 grep -n "fn tick" -A40 src/router.rs
 
 # эталон i2pd
-grep -n "HandleShortTransitTunnelBuildMsg" -A80 /home/u_uu/FOR_LLM/libi2pd/TransitTunnel.cpp
-grep -n "TransitTunnelParticipant::HandleTunnelDataMsg\|TransitTunnelEndpoint::HandleTunnelDataMsg\|TransitTunnelGateway::HandleTunnelDataMsg" -A25 /home/u_uu/FOR_LLM/libi2pd/TransitTunnel.cpp
-grep -n "PostTunnelData\|ProcessTunnelDataMsg" -A25 /home/u_uu/FOR_LLM/libi2pd/Tunnel.cpp
+grep -n "HandleShortTransitTunnelBuildMsg" -A80 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TransitTunnel.cpp
+grep -n "TransitTunnelParticipant::HandleTunnelDataMsg\|TransitTunnelEndpoint::HandleTunnelDataMsg\|TransitTunnelGateway::HandleTunnelDataMsg" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TransitTunnel.cpp
+grep -n "PostTunnelData\|ProcessTunnelDataMsg" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.cpp
 ```
 
 ## Остаётся
@@ -812,7 +812,7 @@ router encryption key из `RouterContext::config()`, поэтому тест з
 grep -n "handle_short_tunnel_build\|handle_tunnel_data\|send_build_next\|expire_tunnels" -B3 -A20 src/router.rs
 grep -n "tunnels\|expire_tunnels" -B2 -A8 src/router_context.rs
 grep -n "Delivery::Tunnel\|Delivery::Router" -B5 -A10 src/router.rs
-grep -n "SendTunnelDataMsg\|HandleTunnelDataMsg" -A30 /home/u_uu/FOR_LLM/libi2pd/TransitTunnel.cpp
+grep -n "SendTunnelDataMsg\|HandleTunnelDataMsg" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TransitTunnel.cpp
 ```
 
 ## Остаётся
@@ -824,3 +824,476 @@ grep -n "SendTunnelDataMsg\|HandleTunnelDataMsg" -A30 /home/u_uu/FOR_LLM/libi2pd
 - Учёт нагрузки/congestion при отказе (`TransitTunnel.cpp:355-377`).
 - «Не наша запись» в `ShortTunnelBuild`: сейчас только лог — i2pd
   пересылает тело дальше, но у нас нет данных о следующем узле.
+
+---
+
+# Итерация 2026-10-27 (13): исходящий туннель создателя (`OutboundTunnel`)
+
+## Статус
+
+Готово, лежит в индексе (не закоммичено): `src/outbound_tunnel.rs`
+(211 строк), `tests/outbound_tunnel.rs` (2 теста), экспорт в
+`src/lib.rs`. `cargo test --all-targets` зелёный,
+`cargo clippy --all-targets` чист.
+
+## Что делает
+
+- `OutboundTunnel::new(config, hop_publics, creator)` — конфиг хопов +
+  статические X25519-ключи хопов; отвергает inbound-конфиг и
+  несовпадение числа ключей.
+- `build(reply_msg_id, request_time_minutes, rng)` —
+  `build_short_tunnel_request` (`tunnel_build_message.rs`), ключи слоёв
+  сохраняются в `TunnelConfig`, `TunnelLayerChain::from_config`.
+- `process_reply(&mut ShortTunnelBuildBody)` — `process_short_build_reply`,
+  результат (`BuildReplyResult`) запоминается, `is_established()`.
+- `wrap(i2np, rng)` / `wrap_message` — один фрагмент с
+  `Delivery::Local` (`flag=0`, 16-битная длина), слои накладываются от
+  последнего хопа к первому (`Tunnel::EncryptTunnelMsg`,
+  `Tunnel.cpp:222-231` у `a75bfb78`).
+- `first_hop()` — кому отправлять `ShortTunnelBuild`/`TunnelData`.
+
+Чего нет: выбора хопов и пула (`TunnelPool`), входящих туннелей,
+`TunnelTest`/пересоздания, `TunnelGateway`, транспорта.
+
+## Тесты
+
+`tests/outbound_tunnel.rs`: `build_wrap_and_process_reply` (3 хопа:
+build → reply → wrap → прогон через `TunnelParticipation` →
+`parse_tunnel_message`), `rejection_leaves_tunnel_unestablished`
+(хоп с `max_tunnels = 0`).
+
+## Grep-выражения
+
+```sh
+grep -rn "OutboundTunnel\|outbound_tunnel" src tests
+grep -rn "build_short_tunnel_request\|process_short_build_reply" src
+grep -n "EncryptTunnelMsg\|Tunnel::Build" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.cpp
+grep -n "class OutboundTunnel" -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.h
+```
+
+## Остаётся
+
+- `TunnelPool`: выбор хопов, поддержание N туннелей, `SetRecreated`
+  (`9e3e5165`), re-clamp variance (`6c11b662`).
+- Подключить пул к `Router`/`RouterContext`, тогда станут возможны
+  `Delivery::Tunnel`/`Delivery::Router`.
+- Правило числа записей — см. итерацию 14 (меняет `build`).
+
+---
+
+# Итерация 2026-12-07 (14): число записей в tunnel build по новому i2pd
+
+## Статус
+
+Готово (не закоммичено). Найдено при сверке с `3.0.0-244-ga75bfb78`
+(`notes/i2pd-baseline.md`). `cargo test --all-targets` зелёный,
+`cargo clippy --all-targets` чист.
+
+Сделано:
+
+- `TunnelConfig::num_records()` / `set_num_records()` — выбранное число
+  живёт в конфиге (`0` = ещё не выбиралось), поэтому пересборка тем же
+  конфигом не перебрасывает cover; аналог `Tunnel::m_NumRecords` +
+  `SetNumRecords` при пересоздании в `TunnelPool`.
+- `tunnel_build_message::choose_num_records(num_hops, rng)` — правило
+  `recordClass = hops + 1`, 4/5/8 и cover 1 из 16.
+- `build_short_tunnel_request` берёт число из конфига, иначе выбирает и
+  запоминает.
+- Тесты: `choose_num_records_matches_i2pd_classes`,
+  `cover_appears_about_one_in_sixteen`, `record_counts_for_all_hop_numbers`
+  (outbound и inbound), `num_records_survives_rebuild`,
+  `four_hop_outbound_uses_five_records_and_keeps_it_on_rebuild`,
+  `end_to_end_inbound_four_hops_uses_five_records`.
+
+## Что изменилось в i2pd
+
+(`c4c5ad15`, `d6f991a6`, `7132bd07`, `e5c3ef3b`; `libi2pd/Tunnel.cpp`)
+
+```cpp
+const int STANDARD_NUM_RECORDS = 4;   // ShortTunnelBuild
+const int MEDIUM_NUM_RECORDS   = 5;   // cover для 4-хоповых inbound
+const int MAX_NUM_RECORDS      = 8;
+const int NUM_RECORDS_COVER_RATE = 16; // 1 из 16 short-build несёт 5-ю запись
+
+int recordClass = insertPhonyRecord ? numHops : numHops + 1;
+if (recordClass <= STANDARD_NUM_RECORDS)
+    numRecords = (rng() % NUM_RECORDS_COVER_RATE) ? 4 : 5;
+else if (recordClass <= MEDIUM_NUM_RECORDS) numRecords = 5;
+else                                        numRecords = 8;
+```
+
+То есть число записей считается по **hops + 1** в обе стороны (у
+inbound создатель уже учтён phony-записью), чтобы размер сообщения не
+выдавал направление туннеля; 1 из 16 «коротких» сборок несёт лишнюю
+5-ю запись как cover. Выбранное число запоминается в конфиге и в
+`Tunnel::m_NumRecords`, чтобы rebuild того же пути не менял размер.
+Тип I2NP-сообщения при этом всё равно `ShortTunnelBuild`
+(`FillI2NPMessageHeader`, `Tunnel.cpp:115`), меняется только размер
+буфера.
+
+## Что у нас было
+
+`src/tunnel_build_message.rs:126`:
+
+```rust
+let num_records = if total <= STANDARD_NUM_RECORDS { 4 } else { 8 };
+```
+
+где `total = n + insert_phony`. Для inbound это совпадало с
+`recordClass`, для **outbound — нет**: 4-хоповый исходящий собирал 4
+записи вместо 5 (класс `hops + 1`). Cover-политики и хранения
+`num_records` не было.
+
+## Тестируемый шов (сделан)
+
+`choose_num_records(num_hops, rng)` + `TunnelConfig::set_num_records`:
+
+- outbound 4 хопа → 5;
+- outbound 3 хопа → 4, а при `rng % 16 == 0` → 5;
+- inbound 3 хопа (2 + phony) → 4;
+- inbound 4 хопа (3 + phony) → 5;
+- ≥5 хопов в любую сторону → 8;
+- повторный build того же `TunnelConfig` сохраняет прежнее число
+  (аналог `GetNumRecords`/`SetNumRecords`).
+
+Поле хранить в `TunnelConfig` (и/или в `OutboundTunnel`), чтобы
+`build()` не пересчитывал cover при пересборке.
+
+## Grep-выражения
+
+```sh
+grep -n "STANDARD_NUM_RECORDS\|NUM_TUNNEL_BUILD_RECORDS\|num_records" src/tunnel_build_message.rs src/short_tunnel_build.rs src/tunnel_config.rs
+grep -n "recordClass\|NUM_RECORDS_COVER_RATE\|GetNumRecords\|SetNumRecords" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.h /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TunnelConfig.h
+grep -rn "build_short_tunnel_request\|OutboundTunnel::build" src tests
+```
+
+## Остаётся
+
+- `SetRecreated` и `TunnelPool::Reconfigure` — в итерации про пул.
+- Inbound-сторона приёма `ShortTunnelBuild` с 5 записями и `num_records`
+  из сообщения — уже разбирается по счётчику из тела, отдельных правок не
+  потребовалось.
+
+---
+
+# Итерация 2026-12-07 (15): SSU2 — лимит недособранных и Address-блок
+
+## Статус
+
+Готово (не закоммичено). `cargo test --all-targets` зелёный,
+`cargo clippy --all-targets` чист.
+
+Сделано:
+
+- `ssu2_fragments::{MAX_NUM_INCOMPLETE_MESSAGES (256),
+  INCOMPLETE_MESSAGES_EVICTION_TIMEOUT (5 с)}` и приватный `admit_new`,
+  повторяющий i2pd буквально: проверка только для нового `msg_id`,
+  строгое `>`, эвикция записей с `now >= last + 5`, дроп нового
+  фрагмента, если ни одной не выброшено. Подключено в
+  `handle_first_fragment` и `handle_follow_on_fragment` (+ `warn!`).
+- `Ssu2DataSession::cleanup(now, policy)` — приёмная часть i2pd `CleanUp`:
+  `IncompleteMessages::cleanup` по
+  `policy.incomplete_messages_cleanup_timeout()` и
+  `ReceivedMsgIds::cleanup`. Раньше оба шва не вызывались ниоткуда.
+  Теперь `cleanup` зовётся в `Ssu2Pool::tick_session` каждый тик (у i2pd —
+  раз в 72 с; у нас так же, как проверка `Path Challenge`).
+- `Ssu2DataSession::apply_address` — `Address`-блок игнорируется в
+  состояниях `TokenRequestReceived`/`SessionRequestReceived`.
+- Тесты: 5 новых в `tests/ssu2_fragments.rs` (дроп при полном наборе,
+  эвикция по 5 с, приём известного `msg_id` за пределом, дроп follow-on,
+  константы), тест сборки из одних только отложенных продолжений,
+  и 2 в `tests/ssu2_engine.rs` (Address игнорируется в
+  неаутентифицированных состояниях и принимается в `Established`).
+
+## Что делаем
+
+1. **Лимит `IncompleteMessages`** (`253b060a`, `f20c084e`):
+   `SSU2_MAX_NUM_INCOMPLETE_MESSAGES = 256`,
+   `SSU2_INCOMPLETE_MESSAGES_EVICTION_TIMEOUT = 5` с. Перед вставкой
+   нового недособранного сообщения: если размер **больше** лимита,
+   выбросить записи с `now >= last_insert_time + 5s`; если не выброшено
+   ни одной — дропнуть новый фрагмент (лог warning). Правило применяется
+   и к first fragment, и к follow-on. У нас
+   `IncompleteMessages::incomplete: BTreeMap<u32, IncompleteMessage>` без
+   предела (`src/ssu2_fragments.rs`).
+2. **Address-блок только аутентифицированным** (`6a8fb1cf`): не
+   применять `BlockEvent::Address` в состояниях `TokenRequestReceived` и
+   `SessionRequestReceived`, иначе источник можно спуфить и подменить наш
+   внешний IP. У нас `Ssu2Engine::apply_event` обновляет
+   `external_address` без проверки состояния (см. `src/ssu2_engine.rs`).
+3. **Нормализация собранного сообщения** (`8f51358f`): i2pd вызывает
+   `msg->FromNTCP2 ()` и для сообщения, собранного из out-of-sequence
+   follow-on. У нас `ntcp2`-представление выставляется первым
+   фрагментом; проверить, что при сборке из follow-on без first
+   fragment заголовок/`msg_id` и флаг `is_last` трактуются так же, и
+   отразить это в тесте.
+
+## Тестируемый шов
+
+- `IncompleteMessages` уже принимает явный `now: Duration` — добавить
+  `with_limit(n)`/константу и тест на эвикцию/дроп.
+- Состояние сессии в `Ssu2Engine` доступно — гейт по состоянию
+  реализуется без новых швов; в `ssu2_peer_test` есть фейковый sink с
+  `on_address`.
+
+## Grep-выражения
+
+```sh
+grep -n "SSU2_MAX_NUM_INCOMPLETE_MESSAGES\|SSU2_INCOMPLETE_MESSAGES_EVICTION_TIMEOUT" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.h
+grep -n "HandleFirstFragment\|HandleFollowOnFragment" -A45 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
+grep -n "eSSU2BlkAddress" -A8 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
+grep -n "FromNTCP2" -B8 -A4 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
+grep -rn "IncompleteMessages\|handle_first_fragment\|handle_follow_on_fragment" src tests
+grep -rn "BlockEvent::Address\|external_address" src
+```
+
+## Остаётся
+
+- После `cleanup` в `tick_session` гонять тест на то, что сессия с
+  висящими недособранными не «протекает» бесконечно (сейчас покрыто
+  уровнем `IncompleteMessages`).
+- Перепроверить §1–§9, §17, §20 из `notes/i2pd-bugs.md` на новом дереве
+  (SSU2/ECIES-код переписан, номера строк устарели).
+
+---
+
+# Итерация 2026-12-07 (16): входящий туннель создателя (`InboundTunnel`)
+
+## Статус
+
+Готово (не закоммичено). Пара к итерации 13: без входящего туннеля пул
+(`TunnelPool`) бесполезен, а `Delivery::Tunnel`/`Delivery::Router` некуда
+доставлять.
+
+Найдено по ходу (важно, отличается от outbound): у inbound-туннеля
+последний настоящий хоп **не** помечен endpoint'ом — `TunnelConfig::inbound`
+вызывает `set_next_ident(our_ident)` (`TunnelConfig.cpp:181-184`), т.е.
+`isEndpoint = false`. Поэтому хоп не делает собственный
+`ShortTunnelBuildReply`, а пересылает создателю сам `ShortTunnelBuild`
+(`TransitTunnel.cpp:496-502`), и `Tunnels::HandleShortTunnelBuildMsg`
+сопоставляет его с ожидающим входящим туннелём по `msgID = replyMsgID`
+(`Tunnel.cpp:739-757`). Наш `InboundTunnel::process_reply` разбирает
+именно это тело; phony-запись (наш `to_peer`) никто не обрабатывает — она
+только cover, её индекс в разборе не используется.
+
+## Что делаем
+
+1. `src/inbound_tunnel.rs` — `InboundTunnel` поверх готовых примитивов:
+   `TunnelConfig::inbound` → `build_short_tunnel_request` (с phony-записью,
+   если хопов < 8) → `process_short_build_reply`, как у
+   `OutboundTunnel`, но по пришедшему обратно `ShortTunnelBuild`
+   (см. «Статус»).
+2. `InboundTunnel::decrypt(&TunnelDataBody)` — снять **все** слои
+   (`TunnelLayerChain::decrypt_tunnel_data`, порядок «последний хоп
+   первым»), проверив, что `tunnel_id` совпадает с
+   `TunnelConfig::tunnel_id()` (для inbound это `next_tunnel_id`
+   последнего хопа — ID, на котором последний хоп отдаёт пакет нам).
+3. `tunnel_id()` / `config()` / `is_established()` / `process_reply()`.
+
+Логика слоёв (важно, чтобы не перепутать направление):
+
+- хопы **добавляют** по слою на каждом шаге (`TunnelEncryption::Encrypt`,
+  `TransitTunnel::EncryptTunnelMsg`, `TransitTunnelGateway` через
+  `m_Gateway.SendBuffer`);
+- создатель снимает все слои тем же проходом, что и в
+  `Tunnel::EncryptTunnelMsg` (`Tunnel.cpp:238-247`) — `Decrypt` по
+  `m_Hops` от последнего к первому. Это ровно
+  `TunnelLayerChain::from_config` + `decrypt_tunnel_data`, что уже
+  проверено на outbound-тестах;
+- поэтому `InboundTunnel::decrypt` == `TunnelLayerChain::decrypt_tunnel_data`,
+  а не «снять один слой последнего хопа».
+
+## Тестируемый шов
+
+`tests/inbound_tunnel.rs`:
+
+- build 3 хопов: записи приняты, `is_established()`;
+- построить plaintext-туннельное сообщение
+  (`build_plain_tunnel_message`), прогнать через
+  `TunnelEncryption` каждого хопа в прямом порядке (как это делают хопы),
+  подменить `tunnel_id` на `config.tunnel_id()` и убедиться, что
+  `InboundTunnel::decrypt` возвращает исходный plaintext, а
+  `parse_tunnel_message` — тот же `Delivery::Local`-блок;
+- неверный `tunnel_id` — ошибка;
+- `decrypt` до `build` — ошибка;
+- 4 хопа → 5 записей (класс `hops + 1` из итерации 14).
+
+## Grep-выражения
+
+```sh
+grep -n "InboundTunnel\|HandleTunnelDataMsg" -B4 -A18 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.cpp
+grep -n "HandleShortTunnelBuildMsg" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.cpp
+grep -n "if (isEndpoint)" -B30 -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TransitTunnel.cpp
+grep -n "SetNextIdent\|CreatePhonyHop" -B4 -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TunnelConfig.cpp
+grep -rn "OutboundTunnel\|TunnelLayerChain" src tests
+grep -n "fn tunnel_id\|fn inbound" -A12 src/tunnel_config.rs
+```
+
+## Остаётся
+
+- `TunnelPool`: выбор хопов, N входящих + N исходящих, связывание
+  (`LeaseSet` выдаёт `first_hop_tunnel_id` входящего туннеля) —
+  сделано в итерации 17, осталась интеграция с `NetDb`/`Router`.
+- `TunnelTest`/`SetRecreated`/re-clamp variance — сделан
+  `recreated`-гейт и `due_for_recreation`; `TunnelTest` отложен.
+- `TunnelGateway` (клиентские I2NP в gateway входящего туннеля) —
+  сейчас в `TunnelParticipation` `InboundGateway` доставляет локально,
+  а i2pd на `TunnelData` в gateway отвечает «not supported».
+
+---
+
+# Итерация 2026-12-07 (17): пул собственных туннелей (`TunnelPool`)
+
+## Статус
+
+Готово (не закоммичено): `src/tunnel_pool.rs` (около 1000 строк),
+`tests/tunnel_pool.rs` (5 тестов), экспорт в `src/lib.rs`.
+`cargo test --all-targets` зелёный, `cargo clippy --all-targets` чист.
+
+## Что делает
+
+- `TunnelPoolConfig` повторяет конструктор `TunnelPool` и
+  `ClampVariance` (`TunnelPool.cpp:38-72`): хопы ≤ 8, туннели ≤ 16,
+  `variance` не выводит `hops` за `1..=8`; `set_explicit_peers`
+  укорачивает пути и оставляет по одному туннелю.
+- Шов `TunnelPeerSelector` (`select_hop`/`find_peer`) отделяет пул от
+  `NetDb`; в i2pd это `SelectNextHop`/`SelectExplicitPeers`.
+- `create_tunnels` — не больше 3 build-запросов на направление,
+  исходящие первыми (как `CreateTunnels`); исходящему нужен
+  установленный входящий, reply идёт на его IBGW
+  (`first_hop_tunnel_id` + `next_ident_hash`).
+- `TunnelBuildRequest` — готовый I2NP `ShortTunnelBuild` + `first_hop`;
+  транспорт и garlic остаются вызывающему.
+- `handle_reply` адресуется по `reply_msg_id`; отказ/битый ответ —
+  `Failed`, как `HandleTunnelBuildResponse == false`.
+- Сроки: pending 30 с, жизнь 660 с, `Expiring` за 60 с до конца,
+  пересоздание за 90 с (`due_for_recreation`), удаление в `expire`.
+- `recreate` сохраняет путь и число записей build (`SetNumRecords`,
+  `TunnelPool.cpp:798,869`); старый туннель помечается `recreated` и
+  живёт до истечения (`Tunnel::Recreate`, `Tunnel.cpp:313-326`).
+- `manage` = истечение → пересоздание → добор; `next_inbound`/
+  `next_outbound` выбирают случайный установленный туннель;
+  `established_inbound_leases` отдаёт пары gateway/tunnel_id для
+  `LeaseSet`.
+
+## Чего нет
+
+- `TunnelTest`, `ProcessGarlicMessage`/`ProcessDeliveryStatus` —
+  нужен garlic-destination и I2NP `TunnelTest`;
+- latency/`IsSlow` и фильтрация far-end по транспортам: у нас пока нет
+  профилей роутеров;
+- нулевые туннели (`ZeroHopsTunnelConfig`) — `hops == 0` возвращает
+  `None` с `debug!`;
+- build через исходящий туннель (garlic): сейчас запрос отдаётся для
+  прямой отправки первому хопу;
+- интеграция с `Router`/`RouterContext`: следующий шаг — реализовать
+  `TunnelPeerSelector` поверх `NetDb` и подключить `manage` к тику
+  роутера, `ShortTunnelBuild`/`ShortTunnelBuildReply` — к
+  `pool.handle_reply`.
+
+## Тесты
+
+`tests/tunnel_pool.rs`:
+
+- `inbound_then_outbound_uses_established_inbound_lease`: 2+2
+  туннеля, reply-путь outbound совпадает с лизом established inbound,
+  выбор/исключение `next_*`, неизвестный `reply_msg_id`;
+- `config_clamps_and_explicit_peers`: клампы 8/16 и variance,
+  explicit peers и обратный порядок для inbound;
+- `recreation_keeps_path_and_record_count`: 4 хопа → 5 записей,
+  `manage` в 580 с пересоздаёт по тому же пути с тем же числом
+  записей, повторно не пересоздаёт, старые умирают на 661 с;
+- `pending_timeout_and_rejection`: 30-секундный таймаут и отказ хопа;
+- `expiring_state_keeps_tunnel_selectable`: `Expiring` остаётся
+  выбираемым до 660 с.
+
+## Grep-выражения
+
+```sh
+grep -n "class TunnelPool" -A60 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TunnelPool.h
+grep -n "ClampVariance\|CreateTunnels (uint64_t\|CreateInboundTunnel\|CreateOutboundTunnel" -A35 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TunnelPool.cpp
+grep -n "void Tunnels::ManageInboundTunnels\|void Tunnels::ManageOutboundTunnels" -A55 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.cpp
+grep -rn "TunnelPool\|tunnel_pool" src tests
+grep -n "fn next_inbound\|fn recreate\|fn create_tunnels" src/tunnel_pool.rs
+```
+
+## Остаётся
+
+- `TunnelPeerSelector` поверх `NetDb` (`GetRandomRouter`-аналог:
+  исключить prev/used, битые профили, перебрать fallback после
+  неудачи) и подключение пула к `RouterContext`.
+- Отправка build через исходящий туннель (garlic `WrapECIESX25519`).
+- `TunnelTest` и обработка `DeliveryStatus` для пула.
+- `LeaseSet` из `established_inbound_leases` (сейчас лизы только
+  отдаются, публикация — отдельно).
+
+---
+
+# Итерация 2026-12-07 (18): «не улететь в бан» — проверки `SessionConfirmed`
+
+## Откуда
+
+В IRC `#dev` (2026-12-07) `orignal` перечислил, за что i2pd и Java
+банят/перестают выбирать роутер: расхождение опубликованного адреса с
+реальным, расхождение `s` в `RouterInfo` и в `SessionConfirmed`, старый
+RI, флуд транзитных build-запросов (Java — короткий бан), Tor-адреса
+(Java). Полный разбор и код-ссылки — `notes/ban-reasons.md`.
+
+## Статус
+
+Записано; код не менялся, только `// TODO(ban)` в `Ntcp2Session::accept`
+(`src/ntcp2.rs`, после разбора RI из `SessionConfirmed`).
+
+У SSU2 всё уже есть — `ssu2_pool::check_session_confirmed_router_info`:
+подпись, свежесть (90 мин / 2 мин в будущее), версия ≥ 0.9.57 или
+high-bandwidth, published host == peer IP, `s` == ключ рукопожатия; при
+`published` и mismatch — `BanList::ban` (i2pd `SSU2Session.cpp:1415-1420`).
+
+## Что доделать в NTCP2
+
+В `Ntcp2Session::accept` сейчас после `process_session_confirmed` RI
+только парсится. Добавить те же проверки, что в `NTCP2.cpp:1047-1119`:
+
+1. `now > ts + NETDB_MIN_EXPIRATION_TIMEOUT` (90 мин) → ошибка
+   `SessionConfirmed` (i2pd `eNTCP2Message3Error`);
+2. `ts > now + NETDB_EXPIRATION_TIMEOUT_THRESHOLD` (2 мин) → то же;
+3. `version < NETDB_MIN_ALLOWED_VERSION (0.9.57)` и не high-bandwidth →
+   `eNTCP2Banned` (`NTCP2.cpp:1058-1063`);
+4. published-адрес RI не равен `stream.peer_addr()` → `eNTCP2Banned`;
+   для IPv6 сравнение /64, для Yggdrasil — байты 1..8
+   (`NTCP2.cpp:1098-1112`);
+5. `addr.s` != `remote_static_pub` → `BanList::ban(peer_ip)` + разрыв
+   (`NTCP2.cpp:1114-1119`);
+6. «старый RI» (timestamp присланного RI старее, чем в netDb) при
+   `profile.IsDuplicated()` → `eNTCP2Banned` (`NTCP2.cpp:1078-1087`).
+
+Пункты 1-3 и 5 удобно вынести в общий хелпер рядом с
+`ssu2_pool::check_session_confirmed_router_info`, но у NTCP2 адрес
+берётся из конкретного `I2PAddress` (NTCP2), а не SSU2 — либо
+параметризовать выбор адреса, либо два тонких враппера.
+
+## Тесты (когда будет код)
+
+`tests/ntcp2_pool.rs` (или `tests/ntcp2.rs`): подделать RI с чужим
+`ts`/`version`/`s`/host и проверить отказ; для бана — `BanList` пул,
+который передаётся в `Ntcp2Pool::with_ban`.
+
+## Grep-выражения
+
+```sh
+grep -n "TODO(ban)" -A10 src/ntcp2.rs
+grep -n "SessionConfirmed is too old\|is from the future\|version is too old\|published host mismatch\|static key mismatch" -B6 -A8 src/ssu2_pool.rs
+grep -n "NETDB_MIN_EXPIRATION_TIMEOUT\|NETDB_EXPIRATION_TIMEOUT_THRESHOLD\|NETDB_MIN_ALLOWED_VERSION" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.hpp
+grep -n "Host mismatch\|Wrong static key\|eNTCP2Banned" -B8 -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NTCP2.cpp
+grep -n "AddBan\|IP_BAN_TIME" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.h /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp
+grep -rn "BanList\|is_banned" src tests
+```
+
+## Остаётся
+
+- Реализовать пункты 1-6 и тесты.
+- Проверить `RouterConfig`/`RouterContext`: публикуемый адрес должен
+  совпадать с реальным внешним (NAT/UPnP), RI обновляться при смене
+  IP (иначе п. 4 у собеседника срабатывает против нас).
+- Убедиться, что при появлении отдельных ключей на транспорт `s` в RI
+  остаётся тем же, что в рукопожатии (сейчас ключ один).

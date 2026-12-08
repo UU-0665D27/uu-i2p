@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use uu_i2p::tunnel_build_crypto::{
@@ -92,25 +94,76 @@ mod tests {
     #[test]
     fn standard_num_records_constant() {
         assert_eq!(STANDARD_NUM_RECORDS, 4);
+        assert_eq!(MEDIUM_NUM_RECORDS, 5);
+        assert_eq!(NUM_RECORDS_COVER_RATE, 16);
+    }
+
+    #[test]
+    fn choose_num_records_matches_i2pd_classes() {
+        let mut rng = StdRng::seed_from_u64(7);
+        // 4 хопа в любую сторону -> класс 5 -> ровно 5 записей
+        assert_eq!(choose_num_records(4, &mut rng), MEDIUM_NUM_RECORDS);
+        // 5+ хопов -> класс >= 6 -> 8 записей
+        assert_eq!(choose_num_records(5, &mut rng), NUM_TUNNEL_BUILD_RECORDS);
+        assert_eq!(choose_num_records(8, &mut rng), NUM_TUNNEL_BUILD_RECORDS);
+        // 1..3 хопа -> класс <= 4 -> 4 или 5 (cover)
+        for _ in 0..128 {
+            assert!(
+                matches!(choose_num_records(2, &mut rng), 4 | 5),
+                "класс <= 4 обязан давать 4 или 5"
+            );
+        }
+    }
+
+    #[test]
+    fn cover_appears_about_one_in_sixteen() {
+        const DRAWS: usize = 4096;
+        let mut rng = StdRng::seed_from_u64(9);
+        let covers = (0..DRAWS)
+            .filter(|_| choose_num_records(2, &mut rng) == MEDIUM_NUM_RECORDS)
+            .count();
+        // ожидание DRAWS / 16 = 256; интервал широкий, но детерминированный
+        assert!((128..=384).contains(&covers), "cover={covers}");
     }
 
     #[test]
     fn record_counts_for_all_hop_numbers() {
         for n in 1..=8usize {
-            // outbound: phony нет
-            let mut cfg = outbound(n, 1);
-            let built = build(&mut cfg, 2);
-            let expected = if n <= 4 { 4 } else { 8 };
-            assert_eq!(built.body.records.len(), expected, "outbound {n}");
-            assert_eq!(built.hops.len(), n);
+            for is_inbound in [false, true] {
+                let mut cfg = if is_inbound {
+                    inbound(n, 1)
+                } else {
+                    outbound(n, 1)
+                };
+                let built = build(&mut cfg, 2);
+                let got = built.body.records.len();
+                let class = n + 1;
+                match class.cmp(&MEDIUM_NUM_RECORDS) {
+                    Ordering::Greater => assert_eq!(got, 8, "n={n} inbound={is_inbound}"),
+                    Ordering::Equal => {
+                        assert_eq!(got, MEDIUM_NUM_RECORDS, "n={n} inbound={is_inbound}");
+                    }
+                    Ordering::Less => assert!(
+                        matches!(got, 4 | 5),
+                        "n={n} inbound={is_inbound}: {got} записей"
+                    ),
+                }
+                assert_eq!(cfg.num_records(), got, "n={n} inbound={is_inbound}");
+                assert_eq!(built.hops.len(), n);
+            }
+        }
+    }
 
-            // inbound: phony, если хопов меньше 8
-            let mut cfg = inbound(n, 1);
-            let built = build(&mut cfg, 2);
-            let total = if n < 8 { n + 1 } else { n };
-            let expected = if total <= 4 { 4 } else { 8 };
-            assert_eq!(built.body.records.len(), expected, "inbound {n}");
-            assert_eq!(built.hops.len(), n);
+    #[test]
+    fn num_records_survives_rebuild() {
+        let mut cfg = inbound(2, 21);
+        let first = build(&mut cfg, 22).body.records.len();
+        assert!(matches!(first, 4 | 5));
+        assert_eq!(cfg.num_records(), first);
+        // другой ГСЧ не должен менять выбранный класс
+        for seed in 23..28 {
+            assert_eq!(build(&mut cfg, seed).body.records.len(), first);
+            assert_eq!(cfg.num_records(), first);
         }
     }
 
@@ -186,15 +239,21 @@ mod tests {
     fn end_to_end_inbound_phony_record_is_restored() {
         let mut cfg = inbound(3, 12);
         let mut built = build(&mut cfg, 13);
-        assert_eq!(built.body.records.len(), 4);
+        let total = built.body.records.len();
+        assert!(matches!(total, 4 | 5), "total={total}");
         run_hops(&mut built, &cfg, &[BuildRetCode::Accept; 3]);
 
-        // единственный слот без настоящего хопа — phony; пройдя все
-        // хопы, он снова выглядит как запись «для нас»
+        // Слоты без настоящего хопа: ровно один phony плюс, возможно,
+        // cover-запись (она заполнена случайными байтами и остаётся ими).
         let real: Vec<usize> = built.hops.iter().map(|h| h.record_index).collect();
-        let phony: Vec<usize> = (0..4).filter(|i| !real.contains(i)).collect();
-        assert_eq!(phony.len(), 1);
-        assert_eq!(built.body.records[phony[0]].to_peer, [0xEE; 16]);
+        let extra: Vec<usize> = (0..total).filter(|i| !real.contains(i)).collect();
+        assert_eq!(extra.len(), total - 3);
+        let phony = extra
+            .iter()
+            .copied()
+            .filter(|&i| built.body.records[i].to_peer == [0xEE; 16])
+            .count();
+        assert_eq!(phony, 1, "phony-запись должна быть ровно одна");
 
         let hops = built.hops.clone();
         let result = process_short_build_reply(&mut built.body, &hops).unwrap();
@@ -204,10 +263,10 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_inbound_four_hops_uses_eight_records() {
+    fn end_to_end_inbound_four_hops_uses_five_records() {
         let mut cfg = inbound(4, 14);
         let mut built = build(&mut cfg, 15);
-        assert_eq!(built.body.records.len(), 8);
+        assert_eq!(built.body.records.len(), 5);
         run_hops(&mut built, &cfg, &[BuildRetCode::Accept; 4]);
         let hops = built.hops.clone();
         let result = process_short_build_reply(&mut built.body, &hops).unwrap();

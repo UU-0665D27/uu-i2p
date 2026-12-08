@@ -502,3 +502,48 @@ NetDb: Exploratory close to glYzfPwGKcmPi8SIzoBJ~93DYYiyyS6apSByEag~A2M= 0 exclu
 эта ветка покрыта `tests/netdb.rs` (выборка) и
 `tests/router_context.rs::lookup_exploratory_returns_non_floodfills`
 (тело `DatabaseSearchReply`).
+
+## Стенд переведён на `3.0.0-244-ga75bfb78` (2026-12-07)
+
+`~/.local/opt/i2pd-uu/run-ssu2.sh` теперь запускает
+`i2pd_asan_ubsan_3.0.0-244-ga75bfb78` (раньше — `3.0.0-92-gb8936035`).
+Остановка старого процесса — только `kill -9 <pid>` (после `killall`
+asan-бинарник зависает и не реагирует).
+
+Прогон `tests/live_i2pd_ssu2.rs` против нового стенда (2026-12-07,
+23:22 UTC): TokenRequest/Retry → SessionRequest → SessionCreated →
+SessionConfirmed → Established → `RouterInfo` в обе стороны, наш
+`Termination` с `reason=0`, i2pd пишет `established` и затем
+`terminated`. В логе стенда по нашей сессии ни одного warning/error.
+
+Что видно в asan+ubsan при старте (не наша вина):
+
+- `libi2pd/SSU2.cpp:176` — `mtu` усекается в `uint16_t`
+  (`runtime error: ... value 65536 ... changed the value to 0`), потому
+  что MTU loopback в Linux равен 65536; это `notes/i2pd-bugs.md`, п. 27;
+- шум из `libstdc++` (`ext/atomicity.h:120`, `__exchange_and_add_single`)
+  — `shared_ptr`-reference-count в `LogPrint`, артефакт gcc 16 + UBSan,
+  к i2pd-коду не относится (мы уже глушили такой же в `libi2pd/Base.cpp`).
+
+## Повторный перевод на `3.0.0-245-gc536494c` (2026-12-07, 23:58 UTC)
+
+Пришёл ответ на наш отчёт про MTU, заодно апстрим сделал
+`c536494c` (atomic `m_Profile`). `run-ssu2.sh` переключён на
+`i2pd_asan_ubsan_3.0.0-245-gc536494c`, старый процесс снят `kill -9`,
+datadir почищен скриптом. Стенд поднялся, SSU2 слушает `127.0.0.1:12345`,
+HTTP-прокси `:4445`.
+
+Новое UBSan-сообщение в этом бинарнике (тоже не наша вина):
+`libstdc++` `chrono:1780` — `unsigned integer overflow: 1470026 +
+4293499296` внутри `std::chrono::year_month_day::_S_from_days` при печати
+времени в лог (`--logclftime`, `std::format`). Это артефакт gcc 16 +
+UBSan в `format`/`chrono`, к i2pd-логике отношения не имеет; в
+`notes/i2pd-baseline.md` записано как известный шум.
+
+Живой прогон `tests/live_i2pd_ssu2.rs` на этом стенде (2026-12-08,
+00:02 UTC) зелёный: TokenRequest/Retry → SessionRequest → SessionCreated
+→ SessionConfirmed → `established` с обеих сторон, наш `Termination`,
+i2pd пишет `SSU2: Session with 127.0.0.1:… established`. В логе стенда
+по сессии ни warning/error; единственный шум — `Destination: Can't
+publish LeaseSet, no more floodfills found` (в изолированном стенде
+флудфиллов нет, к нам не относится).

@@ -896,30 +896,33 @@ impl RouterInfo {
     /// как `m_SupportedTransports` в i2pd (`RouterInfo.cpp:412`).
     #[must_use]
     pub fn supported_transports(&self) -> CompatibleTransports {
-        self.addresses.iter().fold(
-            CompatibleTransports::NONE,
-            |acc, addr| acc | addr.supported_transports(),
-        )
+        self.addresses
+            .iter()
+            .fold(CompatibleTransports::NONE, |acc, addr| {
+                acc | addr.supported_transports()
+            })
     }
 
     /// Маска транспортов, опубликованных в этом RI
     /// (`m_PublishedTransports`).
     #[must_use]
     pub fn published_transports(&self) -> CompatibleTransports {
-        self.addresses.iter().fold(
-            CompatibleTransports::NONE,
-            |acc, addr| acc | addr.published_transports(),
-        )
+        self.addresses
+            .iter()
+            .fold(CompatibleTransports::NONE, |acc, addr| {
+                acc | addr.published_transports()
+            })
     }
 
     /// Маска транспортов, которыми роутер реально достижим
     /// (`m_ReachableTransports`): публикация или introducer'ы.
     #[must_use]
     pub fn reachable_transports(&self) -> CompatibleTransports {
-        self.addresses.iter().fold(
-            CompatibleTransports::NONE,
-            |acc, addr| acc | addr.reachable_transports(),
-        )
+        self.addresses
+            .iter()
+            .fold(CompatibleTransports::NONE, |acc, addr| {
+                acc | addr.reachable_transports()
+            })
     }
 
     /// Есть ли хоть один адрес с рабочим транспортом

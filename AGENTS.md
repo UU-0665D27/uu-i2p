@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Rust-переписывание i2pd: SSU2, NTCP2, netDb/LSDB, флудфилл-ядро.
-Эталон поведения — C++-клон в `/home/u_uu/FOR_LLM/libi2pd/`; при сомнениях
+Эталон поведения — C++-исходники i2pd в `/home/u_uu/Documents/o/code/c/I2PD/`; при сомнениях
 сверяться с ним и ссылаться на `File.cpp:line` в комментариях. Ветка — `gpt`.
 
 `src/lib.rs` — библиотека, `src/main.rs` — только инициализация tracing.
@@ -35,7 +35,8 @@ cargo clippy --all-targets                     # линты в Cargo.toml, см.
 - Нереализованное помечать `// TODO(имя): ...` (`floodfill`, `ban`,
   `suu2-pool-relay`). Найденные баги i2pd — в `notes/i2pd-bugs.md`,
   разборы живых прогонов — в `notes/router-live-i2pd.md` и
-  `notes/i2pd-live-interop.md`.
+  `notes/i2pd-live-interop.md`; за что i2pd/Java банят роутер —
+  `notes/ban-reasons.md`.
 - Тесты — только `tests/<модуль>.rs`; inline-модулей `#[cfg(test)]` в `src/`
   нет. Сетевые тесты строятся на подделках, см. `tests/router.rs`
   (`FakeTransport`, `FakeClock`, `TestPolicy`, `RecordingObserver`).
@@ -90,7 +91,7 @@ Loopback-interop работает только потому, что стенд �
 RI (i2pd рвёт `SessionConfirmed` при `Host mismatch`).
 
 чтобы обновить оригинальный роутер нужно:
-	1.перейти в /home/u_uu/Documents/o/code/c/i2pd
+	1.перейти в /home/u_uu/Documents/o/code/c/I2PD
 	2.запустить ./uu_build.sh (предупреждение:логов будет очень много, поэтому просто заглуши их.)
 		приглушенная сборка пишет подобное:
 		Everything up-to-date
@@ -108,15 +109,17 @@ RI (i2pd рвёт `SessionConfirmed` при `Host mismatch`).
 		real	0m4,048s
 		user	0m4,770s
 		sys	0m6,191s
-	3.собираются 2 бинарника, один с обычной сборкой, а адин с asan+ubsan с  дополнительными проверками
-		git describe -> 3.0.0-5-g9725b8b2
-		ls *3.0.0-5-g9725b8b2 -> { i2pd_asan_ubsan_3.0.0-5-g9725b8b2  i2pd_fast_debug_3.0.0-5-g9725b8b2 }
-	4.копируешь бинарник i2pd_asan_ubsan.. в /home/u_uu/FOR_LLM/
+	3.собираются 4 бинарника: обычная сборка (cpu), fast_debug, asan+ubsan и tsan
+		git describe -> 3.0.0-245-gc536494c
+		ls *3.0.0-245-gc536494c -> { i2pd_asan_ubsan_…, i2pd_cpu_…, i2pd_fast_debug_…, i2pd_tsan_… }
+	4.бинарники лежат в самом /home/u_uu/Documents/o/code/c/I2PD/ — копировать никуда не нужно
 	5.в /home/u_uu/.local/opt/i2pd-uu/run-ssu2.sh заменяешь переменную I2PD на новый путь бинарника
 	6.убиваешь процесс i2pd, скрипт подчистит данные стенда и запустит новую версию
-		pidof i2pd_asan_ubsan_3.0.0-5-g9725b8b2 ->2593865
+		pidof i2pd_asan_ubsan_3.0.0-245-gc536494c ->2593865
 		kill -9 2593865
-		нужно именно так потому что из-за killall i2pd_asan_ubsan_3.0.0-5-g9725b8b2 i2pd зависает из-за asan и больше не реагирует.
+		нужно именно так потому что из-за killall i2pd_asan_ubsan_3.0.0-245-gc536494c i2pd зависает из-за asan и больше не реагирует.
+		(фактически последняя полная пересборка ./uu_build.sh шла ~5 мин, а не 4 с:
+		кэш ccache помогает только на повторных; версия в run-ssu2.sh уже 245)
 ## разработка i2pd
 	текущее обсуждение разработки/исправления происходят в irc канале #dev на сервере irc.ilita.i2p
 	пользователь предоставил доступ к логам этого канала через /home/u/.config/hexchat/logs/i2p-ilita/#dev.log

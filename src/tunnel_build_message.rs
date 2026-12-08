@@ -9,7 +9,11 @@
 //! 1. Для inbound-туннеля короче 8 хопов добавляется **phony-запись**:
 //!    `to_peer` — наш ident, ephemeral-ключ настоящий, остальное
 //!    случайное. Ключей у неё нет, в [`HopCrypto`] она не попадает.
-//! 2. Число записей: 4, если хопов (с phony) не больше 4, иначе 8.
+//! 2. Число записей — как `Tunnel::Build` в i2pd: класс считается по
+//!    `hops + 1` в обе стороны (создатель уже учтён phony-записью у
+//!    inbound), 1 из [`NUM_RECORDS_COVER_RATE`] «коротких» сборок несёт
+//!    лишнюю 5-ю запись как cover. Выбор сохраняется в
+//!    [`TunnelConfig`] и пережидает пересборку.
 //! 3. Индексы записей — случайная перестановка `0..num_records`;
 //!    первые `n` достаются настоящим хопам, следующий — phony.
 //! 4. Все слоты заполняются случайными байтами, затем настоящие
@@ -54,6 +58,37 @@ use crate::tunnel_config::TunnelConfig;
 
 /// Число записей в «стандартном» сообщении (`STANDARD_NUM_RECORDS`).
 pub const STANDARD_NUM_RECORDS: usize = 4;
+
+/// Пять записей (`MEDIUM_NUM_RECORDS`): класс 4-хоповых туннелей и cover.
+pub const MEDIUM_NUM_RECORDS: usize = 5;
+
+/// 1 из стольких коротких сборок несёт 5-ю запись как cover
+/// (`NUM_RECORDS_COVER_RATE`).
+pub const NUM_RECORDS_COVER_RATE: u32 = 16;
+
+/// Число записей build по правилу i2pd `Tunnel::Build`
+/// (`Tunnel.cpp`, `recordClass`).
+///
+/// Класс считается по числу хопов **с учётом создателя** (`hops + 1`) в
+/// обе стороны: у inbound создатель уже учтён phony-записью, поэтому
+/// размер сообщения не выдаёт направление туннеля. При классе ≤ 4
+/// включается случайный cover: 1 из [`NUM_RECORDS_COVER_RATE`] сборок
+/// несёт 5-ю запись, чтобы 4-хоповые inbound не выделялись.
+#[must_use]
+pub fn choose_num_records(num_hops: usize, rng: &mut impl Rng) -> usize {
+    let record_class = num_hops + 1;
+    if record_class <= STANDARD_NUM_RECORDS {
+        if rng.next_u32().is_multiple_of(NUM_RECORDS_COVER_RATE) {
+            MEDIUM_NUM_RECORDS
+        } else {
+            STANDARD_NUM_RECORDS
+        }
+    } else if record_class <= MEDIUM_NUM_RECORDS {
+        MEDIUM_NUM_RECORDS
+    } else {
+        NUM_TUNNEL_BUILD_RECORDS
+    }
+}
 
 /// Результат сборки запроса.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,12 +157,24 @@ pub fn build_short_tunnel_request(
         ));
     }
     let insert_phony = config.is_inbound() && n < NUM_TUNNEL_BUILD_RECORDS;
-    let total = n + usize::from(insert_phony);
-    let num_records = if total <= STANDARD_NUM_RECORDS {
-        STANDARD_NUM_RECORDS
+    let required = n + usize::from(insert_phony);
+    // Выбор числа записей. В i2pd `Tunnel::Build` держит результат в
+    // `Tunnel::m_NumRecords`, а конфиг пересоздаваемого туннеля получает
+    // его через `SetNumRecords` (`TunnelPool.cpp:798,869`); у нас число
+    // сохраняется прямо в конфиге, так что обычная пересборка тем же
+    // конфигом ведёт себя как пересоздание в i2pd — cover не пересчитывается.
+    let num_records = if config.num_records() == 0 {
+        let chosen = choose_num_records(n, rng);
+        config.set_num_records(chosen)?;
+        chosen
     } else {
-        NUM_TUNNEL_BUILD_RECORDS
+        config.num_records()
     };
+    if num_records < required {
+        return Err(I2PError::Malformed(
+            "tunnel build: record count is less than number of hops",
+        ));
+    }
 
     let order = shuffled_indices(num_records, rng);
     config.assign_record_indices(&order[..n])?;

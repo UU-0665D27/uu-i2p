@@ -2,7 +2,9 @@ use std::time::Duration;
 use uu_i2p::{
     i2np_message::I2npMessage,
     ssu2_block::{FirstFragmentBlock, FollowOnFragmentBlock, follow_on_frag_byte},
-    ssu2_fragments::IncompleteMessages,
+    ssu2_fragments::{
+        INCOMPLETE_MESSAGES_EVICTION_TIMEOUT, IncompleteMessages, MAX_NUM_INCOMPLETE_MESSAGES,
+    },
     ssu2_policy::SSU2_INCOMPLETE_MESSAGES_CLEANUP_TIMEOUT,
 };
 
@@ -141,6 +143,48 @@ fn out_of_order_fragments_fill_later() {
         .handle_follow_on_fragment(&f3, T1, MAX_FRAGMENTS)
         .expect("complete");
     assert_eq!(msg.payload(), body.as_slice());
+}
+
+#[test]
+fn first_fragment_arriving_last_normalizes_assembled_message() {
+    // i2pd 8f51358f: собранное из отложенных продолжений сообщение тоже
+    // проходит `FromNTCP2 ()`. У нас это делает `from_ntcp2_bytes` в
+    // `take_complete`, поэтому заголовок обязан быть взят из первого
+    // фрагмента, даже если он пришёл последним.
+    let body = payload(70);
+    let data = ntcp2(TYPE_DATABASE_STORE, MSG_ID, &body);
+    let d1 = &data[20..40];
+    let d2 = &data[40..60];
+    let d3 = &data[60..79];
+    let d4 = &data[79..];
+
+    let mut msgs = IncompleteMessages::new();
+    for (num, part, is_last) in [
+        (1u8, d1, false),
+        (2, d2, false),
+        (3, d3, false),
+        (4, d4, true),
+    ] {
+        let block = FollowOnFragmentBlock {
+            frag: follow_on_frag_byte(num, is_last),
+            msg_id: MSG_ID,
+            data: part,
+        };
+        assert!(
+            msgs.handle_follow_on_fragment(&block, T0, MAX_FRAGMENTS)
+                .is_none()
+        );
+    }
+    assert!(msgs.contains(MSG_ID), "всё ждёт первого фрагмента");
+
+    let msg = msgs
+        .handle_first_fragment(&first_block(&data[..20]), T1)
+        .expect("первый фрагмент завершает сборку");
+    assert_eq!(msg.msg_id(), MSG_ID);
+    assert_eq!(msg.header().message_type as u8, TYPE_DATABASE_STORE);
+    assert_eq!(msg.payload(), body.as_slice());
+    assert_eq!(msg.header().size, u16::try_from(body.len()).unwrap());
+    assert!(msgs.is_empty());
 }
 
 #[test]
@@ -332,4 +376,93 @@ fn default_policy_timeout_is_thirty_seconds() {
         SSU2_INCOMPLETE_MESSAGES_CLEANUP_TIMEOUT,
         Duration::from_secs(30)
     );
+}
+
+// ---- предел числа недособранных -----------------------------------------
+
+/// Заполняет набор `n` недособранными сообщениями возраста `T0`.
+fn fill(msgs: &mut IncompleteMessages, n: usize) {
+    let data = ntcp2(TYPE_DATABASE_STORE, 0, &payload(40));
+    for k in 0..n {
+        let id = u32::try_from(k).expect("id fits") + 1;
+        let mut stream = data.clone();
+        stream[1..5].copy_from_slice(&id.to_be_bytes());
+        assert!(
+            msgs.handle_first_fragment(&first_block(&stream[..20]), T0)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn new_message_is_dropped_when_limit_is_full_and_nothing_is_stale() {
+    // Свежие записи (возраст 0 с) выбросить нельзя -> новый фрагмент
+    // отбрасывается, i2pd `SSU2Session.cpp:2215`.
+    let mut msgs = IncompleteMessages::new();
+    fill(&mut msgs, MAX_NUM_INCOMPLETE_MESSAGES + 1);
+    assert_eq!(msgs.len(), MAX_NUM_INCOMPLETE_MESSAGES + 1);
+
+    let data = ntcp2(TYPE_DATABASE_STORE, 0x00ff_ffff, &payload(40));
+    assert!(
+        msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+            .is_none()
+    );
+    assert!(!msgs.contains(0x00ff_ffff), "новый msg_id отброшен");
+    assert_eq!(msgs.len(), MAX_NUM_INCOMPLETE_MESSAGES + 1);
+}
+
+#[test]
+fn stale_messages_are_evicted_before_dropping_new_one() {
+    let mut msgs = IncompleteMessages::new();
+    fill(&mut msgs, MAX_NUM_INCOMPLETE_MESSAGES + 1);
+
+    // Простояли ровно порог эвикции: i2pd удаляет при `ts >= last + 5`.
+    let now = T0 + INCOMPLETE_MESSAGES_EVICTION_TIMEOUT;
+    let data = ntcp2(TYPE_DATABASE_STORE, 0x00ff_ffff, &payload(40));
+    assert!(
+        msgs.handle_first_fragment(&first_block(&data[..20]), now)
+            .is_none()
+    );
+    assert!(msgs.contains(0x00ff_ffff), "после эвикции новый принят");
+    assert_eq!(msgs.len(), 1);
+}
+
+#[test]
+fn known_msg_id_is_accepted_even_at_limit() {
+    // Предел проверяется только для нового `msg_id`: перезапись первого
+    // фрагмента уже известного сообщения проходит.
+    let mut msgs = IncompleteMessages::new();
+    fill(&mut msgs, MAX_NUM_INCOMPLETE_MESSAGES + 1);
+
+    let data = ntcp2(TYPE_DATABASE_STORE, 1, &payload(40));
+    assert!(
+        msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+            .is_none()
+    );
+    assert!(msgs.contains(1));
+    assert_eq!(msgs.len(), MAX_NUM_INCOMPLETE_MESSAGES + 1);
+}
+
+#[test]
+fn follow_on_at_limit_is_dropped_without_evictable_entries() {
+    let mut msgs = IncompleteMessages::new();
+    fill(&mut msgs, MAX_NUM_INCOMPLETE_MESSAGES + 1);
+
+    let block = FollowOnFragmentBlock {
+        frag: follow_on_frag_byte(1, true),
+        msg_id: 0x00ff_ffff,
+        data: &payload(16),
+    };
+    assert!(
+        msgs.handle_follow_on_fragment(&block, T0, MAX_FRAGMENTS)
+            .is_none()
+    );
+    assert!(!msgs.contains(0x00ff_ffff), "продолжение отброшено целиком");
+    assert_eq!(msgs.len(), MAX_NUM_INCOMPLETE_MESSAGES + 1);
+}
+
+#[test]
+fn limit_constants_match_i2pd() {
+    assert_eq!(MAX_NUM_INCOMPLETE_MESSAGES, 256);
+    assert_eq!(INCOMPLETE_MESSAGES_EVICTION_TIMEOUT, Duration::from_secs(5));
 }

@@ -4,7 +4,7 @@
 готов работать в сети, POC не делаем; здесь только зафиксированы факты и
 точные строки i2pd.
 
-Референс: `/home/u_uu/FOR_LLM/libi2pd` (i2pd, HEAD `7ab983ac`, **уже с фиксом**).
+Референс: `/home/u_uu/Documents/o/code/c/I2PD/libi2pd` (i2pd, HEAD `7ab983ac`, **уже с фиксом**).
 Файл: `libi2pd/ECIESX25519AEADRatchetSession.cpp`.
 
 ## 1. Null-deref в `HandleNextKey` (forward-ветка)
