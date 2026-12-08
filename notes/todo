@@ -1524,3 +1524,96 @@ grep -n "WrapECIESX25519Message\|SubmitECIESx25519Key\|HandleECIESx25519TagMessa
   (`lastHop->ident == lastHop->nextIdent`). Нужны два удалённых роутера;
   пока путь покрыт только unit/`tests/router*`.
 - Остальное из итерации 20 (`TunnelTest`, свой трафик, `LeaseSet` пула).
+
+---
+
+# Итерация 2026-12-08 (22): TunnelTest — проверка своих туннелей
+
+## Откуда
+
+Пул строит туннели и принимает build-ответы, но не проверяет их живыми
+сообщениями и не знает задержку. i2pd раз в
+`TUNNEL_POOL_MANAGE_INTERVAL` (10 с) гоняет `TunnelTest` из своего
+исходящего в свой входящий: тест заворачивается в одноразовый
+ECIES-garlic на ключ своего роутера (`SubmitECIESx25519Key`), OBEP
+исходящего отдаёт его `Delivery::Tunnel` на IBGW входящего, а
+получатель считает задержку и восстанавливает `TestFailed`-туннели.
+Это же даёт первый код, который реально шлёт что-то **через свой
+исходящий туннель** (`OutboundTunnel::wrap_blocks` + `TunnelData`
+первому хопу) — задел для своего трафика.
+
+## Что делаем
+
+По i2pd:
+
+- `I2NPProtocol.cpp:105-114`, `I2NPProtocol.h:52-55`: тело 12 байт —
+  `msg_id: u32` + `timestamp: u64` (монотонные микросекунды). У нас уже
+  есть `TunnelTestBody` (`tunnel_messages.rs`), менять нечего.
+- `TunnelPool.cpp:416-478` (`TestTunnels`, новые тесты): пары
+  «установленный исходящий + установленный входящий» после shuffle,
+  zip; на пару — случайный `msg_id`, случайные key/tag,
+  `SubmitECIESx25519Key`, `WrapECIESX25519Message`, затем
+  `outbound->SendTunnelDataMsgTo(inbound->GetNextIdentHash(),
+  inbound->GetNextTunnelID(), msg)`. `GetNextIdentHash/TunnelID`
+  (`TunnelConfig.h:130-145`) — первый хоп входящего, то есть ровно наш
+  [`InboundLease`].
+- `TunnelPool.cpp:342-370` (`TestTunnels`, старые тесты): всё, что не
+  подтвердилось до следующего manage, считается провалом: сначала
+  `TestFailed` (из `Established`), со второго раза — `Failed` с
+  удалением туннеля (кроме последнего).
+- `TunnelPool.cpp:512-572` (`ProcessTunnelTest`): по `msg_id` находим
+  тест, `dlt = now_us - timestamp`, `Established` + latency-EMA
+  (`Tunnel.h:119-125`: `(old + us) >> 1`), доля по числу хопов.
+- `Tunnel.cpp:344-380` (`CreateTunnelMessageBlock`): блок
+  `Delivery::Tunnel { hash, tunnel_id }`.
+
+У нас: `TunnelState::TestFailed`, `TunnelPool::{tests, test_tunnels,
+process_tunnel_test, wrap_outbound_block}`, `TunnelManageResult.tests`
+/ `transmits`, `RouterContext::manage_tunnels` заворачивает тест в
+garlic (`wrap_symmetric_garlic`) и отдаёт `TunnelTransmit`,
+`Router::tick` их отправляет, `Router::handle_message` принимает
+`TunnelTest` (тип 231).
+
+## Grep-выражения
+
+```sh
+grep -n "enum TunnelState\|struct TunnelManageResult\|fn manage\|fn test_tunnels\|fn process_tunnel_test\|fn wrap_outbound_block\|latency" -B6 -A40 src/tunnel_pool.rs
+grep -n "fn manage_tunnels\|fn handle_tunnel_test\|fn wrap_symmetric_garlic" -B8 -A40 src/router_context.rs
+grep -n "TunnelTest" -B6 -A20 src/router.rs src/tunnel_messages.rs
+grep -n "TestTunnels\|ProcessTunnelTest\|CreateTunnelTestMsg\|AddLatencySample" -B10 -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TunnelPool.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/I2NPProtocol.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/I2NPProtocol.h /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.h
+```
+
+## Сделано (2026-12-08)
+
+- `TunnelState::TestFailed`; у пула `tests` (`msg_id` → пара
+  outbound/inbound), `latency_us` у обоих видов.
+- `TunnelPool::{test_tunnels, process_tunnel_test, wrap_outbound_block,
+  latency_us}`; `manage` после `create_tunnels` зовёт `test_tunnels`
+  (порядок `ManageTunnels`), провал первого теста — `TestFailed`,
+  второго — удаление кроме последнего.
+- `TunnelManageResult.{failed, tests, transmits}`; `TunnelTest` несёт
+  `InboundLease` IBGW входящего.
+- `RouterContext::manage_tunnels` заворачивает тест в `TunnelData` +
+  одноразовый garlic (`GarlicReplyKeys` в `tag_keys`), `Router::tick`
+  отправляет `transmits`, `Router::handle_message` принимает
+  `TunnelTest` и зовёт `process_tunnel_test`.
+- Тесты: полный путь `manage → TunnelData → garlic по тегу →
+  process` с проверкой задержки (tests/router_context.rs), измерение
+  latency/`TestFailed` в пуле (tests/tunnel_pool.rs), неизвестный
+  `TunnelTest` не уходит в observer (tests/router.rs).
+
+## Остаётся
+
+- `SetLeaseSetUpdated` при провале/успехе теста: у нас пока нет
+  публикации `LeaseSet` из пула (следующая итерация).
+- Таймаут теста — только «до следующего manage» (как в i2pd).
+- i2pd при провале последнего туннеля создаёт замену сразу в
+  `TestTunnels`; у нас замена появится на следующем `manage`
+  (до 10-15 с). Эскалация `TestFailed → Failed` в i2pd достижима
+  только если у туннеля окажется второй неподтверждённый тест; сейчас
+  недостижима и у нас, и там.
+- Живой прогон тестов не делает: демо не включает пул, а для
+  настоящего `TunnelTest` нужен установленный свой туннель с чужим
+  хопом; путь покрыт unit-тестами.
+- Остальное из итерации 21/20 (`tag_keys` без срока, свой трафик,
+  `LeaseSet` пула).

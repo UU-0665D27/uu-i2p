@@ -16,8 +16,12 @@ use uu_i2p::{
     router_info_address::I2PAddress,
     short_tunnel_build::ShortTunnelBuildBody,
     timestamp::date_string,
-    tunnel_messages::TunnelDataBody,
-    tunnel_pool::{TunnelPoolConfig, TunnelReplyOutcome},
+    tunnel_config::TunnelHopConfig,
+    tunnel_fragments::{Delivery, FragmentKind, parse_tunnel_message},
+    tunnel_layer::TunnelEncryption,
+    tunnel_messages::{TunnelDataBody, TunnelTestBody},
+    tunnel_participating::{BuildHandling, BuildNext, TunnelParticipation},
+    tunnel_pool::{TunnelBuildRequest, TunnelPoolConfig, TunnelReplyOutcome},
 };
 
 /// Нулевое время для прямых вызовов `send_blocks`: `AckRequest` не
@@ -1826,6 +1830,219 @@ fn manage_tunnels_builds_inbound_from_netdb() {
         I2npMessageType::ShortTunnelBuild
     );
     assert!(ctx.netdb().get(&request.first_hop).is_some());
+}
+
+/// Хоп-фейк для построения туннелей: его `TunnelParticipation` знает
+/// тот же статический X25519-ключ, что опубликован в его `RouterInfo`.
+struct TestHop {
+    ident: IdentHash,
+    part: TunnelParticipation,
+}
+
+fn foreign_hop() -> (FullRouterInfo, TestHop) {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let private: [u8; 32] = keys
+        .crypto_private()
+        .try_into()
+        .expect("x25519 private is 32 bytes");
+    let xkeys = I2PX25519Keys::from_private(&private, None);
+    let ntcp2 = I2PX25519Keys::generate();
+    let cfg = RouterConfig::builder()
+        .keys(keys)
+        .ntcp2_keys(ntcp2, [0x11; 16])
+        .ssu2_intro_key([0x22; 32])
+        .listen_ssu2_published(
+            "127.0.0.1:9000".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .allow_reserved_advertise(true)
+        .build()
+        .expect("config");
+    let ri = cfg.build_router_info(1_700_000_000_000).expect("ri");
+    let ident = *ri.ident_hash();
+    (
+        ri,
+        TestHop {
+            ident,
+            part: TunnelParticipation::new(ident, xkeys),
+        },
+    )
+}
+
+/// Прогоняет build-запрос через фейковых хопов (`TunnelParticipation`),
+/// как это сделала бы сеть, и возвращает тело ответа создателю.
+fn run_build(
+    hops_state: &mut [TestHop],
+    request: &TunnelBuildRequest,
+    hops: &[TunnelHopConfig],
+    creator: IdentHash,
+    now_secs: u64,
+) -> ShortTunnelBuildBody {
+    let mut body = ShortTunnelBuildBody::from_buffer(request.message.payload()).expect("body");
+    let mut from = creator;
+    for hop in hops {
+        let index = hops_state
+            .iter()
+            .position(|h| h.ident == hop.ident)
+            .expect("hop is ours");
+        let outcome = hops_state[index]
+            .part
+            .handle_build_request(&from, &mut body, now_secs * 1000)
+            .expect("build request");
+        match outcome {
+            BuildHandling::Accepted { next, .. } | BuildHandling::Rejected { next, .. } => {
+                match next {
+                    BuildNext::Forward {
+                        body: next_body, ..
+                    } => body = next_body,
+                    BuildNext::Reply { message, .. } => {
+                        return ShortTunnelBuildBody::from_buffer(message.payload())
+                            .expect("reply body");
+                    }
+                }
+            }
+            BuildHandling::NotOurs => panic!("hop {index} not ours"),
+        }
+        from = hop.ident;
+    }
+    body
+}
+
+/// Устанавливает туннель из `TunnelBuildRequest`, отвечая как его хопы.
+fn establish_in_context(
+    ctx: &mut RouterContext,
+    hops_state: &mut [TestHop],
+    request: &TunnelBuildRequest,
+    now_secs: u64,
+) {
+    let hops = match request.key.direction {
+        uu_i2p::TunnelDirection::Inbound => ctx
+            .tunnel_pool()
+            .expect("pool")
+            .inbound(request.key)
+            .expect("inbound")
+            .config()
+            .hops()
+            .to_vec(),
+        uu_i2p::TunnelDirection::Outbound => ctx
+            .tunnel_pool()
+            .expect("pool")
+            .outbound(request.key)
+            .expect("outbound")
+            .config()
+            .hops()
+            .to_vec(),
+    };
+    let creator = *ctx.own_ident_hash();
+    let mut body = run_build(hops_state, request, &hops, creator, now_secs);
+    let outcome = match request.key.direction {
+        uu_i2p::TunnelDirection::Inbound => ctx
+            .handle_inbound_tunnel_build(request.reply_msg_id, &mut body)
+            .expect("inbound reply"),
+        uu_i2p::TunnelDirection::Outbound => ctx
+            .handle_tunnel_build_reply(request.reply_msg_id, &mut body)
+            .expect("outbound reply"),
+    };
+    assert!(
+        matches!(outcome, TunnelReplyOutcome::Established(_)),
+        "туннель должен установиться: {outcome:?}"
+    );
+}
+
+/// `manage_tunnels` заворачивает `TunnelTest` в одноразовый garlic и
+/// отдаёт готовый `TunnelData` через свой исходящий туннель
+/// (`TunnelPool.cpp:455-477`); принимающая сторона снимает garlic по
+/// тегу и подтверждает тест (`ProcessTunnelTest`, `TunnelPool.cpp:512-572`).
+#[test]
+fn manage_tunnels_wraps_and_accepts_tunnel_test() {
+    const NOW_S: u64 = 1_700_000_000;
+    let mut ctx = published_ssu2_ctx();
+    let mut hops_state = Vec::new();
+    for _ in 0..4 {
+        let (ri, hop) = foreign_hop();
+        ctx.netdb_mut().insert(ri);
+        hops_state.push(hop);
+    }
+    ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
+
+    // Входящий, затем исходящий (ему нужен reply-туннель).
+    let inbound = ctx.manage_tunnels(NOW_S, NOW_S * 1000);
+    assert_eq!(inbound.builds.len(), 1);
+    establish_in_context(&mut ctx, &mut hops_state, &inbound.builds[0], NOW_S);
+    let outbound = ctx.manage_tunnels(NOW_S + 20, (NOW_S + 20) * 1000);
+    assert_eq!(outbound.builds.len(), 1);
+    establish_in_context(&mut ctx, &mut hops_state, &outbound.builds[0], NOW_S + 20);
+
+    // Следующий manage (через интервал) создаёт пару и тест.
+    let now_ms = (NOW_S + 40) * 1000;
+    let managed = ctx.manage_tunnels(NOW_S + 40, now_ms);
+    assert_eq!(managed.tests.len(), 1);
+    assert_eq!(managed.transmits.len(), 1, "тест уходит через туннель");
+    let test = &managed.tests[0];
+    assert_eq!(managed.transmits[0].tunnel, test.outbound);
+    assert_eq!(ctx.pending_garlic_keys(), 1);
+
+    // Снимаем слои исходящего туннеля: до endpoint'а доходит блок
+    // `Delivery::Tunnel` на IBGW входящего с garlic внутри.
+    let hops = ctx
+        .tunnel_pool()
+        .expect("pool")
+        .outbound(test.outbound)
+        .expect("outbound")
+        .config()
+        .hops()
+        .to_vec();
+    let mut wire =
+        TunnelDataBody::from_buffer(managed.transmits[0].message.payload()).expect("tunnel data");
+    for hop in &hops {
+        wire = TunnelEncryption::new(&hop.layer_key, &hop.iv_key)
+            .encrypt_tunnel_data(&wire)
+            .expect("hop layer");
+    }
+    let parsed = parse_tunnel_message(&wire).expect("plain tunnel message");
+    assert_eq!(parsed.error, None);
+    assert_eq!(parsed.fragments.len(), 1);
+    let FragmentKind::First {
+        delivery: Delivery::Tunnel { tunnel_id, hash },
+        ..
+    } = &parsed.fragments[0].kind
+    else {
+        panic!("ожидалась доставка в туннель: {:?}", parsed.fragments);
+    };
+    assert_eq!(
+        (*tunnel_id, *hash),
+        (test.inbound.tunnel_id, test.inbound.gateway)
+    );
+
+    let garlic = I2npMessage::from_buffer(&parsed.fragments[0].data).expect("garlic");
+    assert_eq!(garlic.message_type(), I2npMessageType::Garlic);
+    let nested = ctx
+        .handle_router_garlic(garlic.payload())
+        .expect("tag garlic");
+    assert_eq!(nested.len(), 1, "только clove с тестом");
+    assert_eq!(nested[0].message_type(), I2npMessageType::TunnelTest);
+    assert_eq!(
+        ctx.pending_garlic_keys(),
+        0,
+        "ключ одноразовый: тег израсходован"
+    );
+
+    let body = TunnelTestBody::from_buffer(nested[0].payload()).expect("test body");
+    assert_eq!(body, test.body);
+    let dlt = ctx
+        .process_tunnel_test(&body, now_ms + 500)
+        .expect("тест подтверждён");
+    assert_eq!(dlt, 500_000, "+500 мс в микросекундах");
+    assert!(
+        ctx.tunnel_pool()
+            .unwrap()
+            .latency_us(test.outbound)
+            .is_some()
+    );
+    assert!(
+        ctx.process_tunnel_test(&body, now_ms + 1000).is_none(),
+        "повторное подтверждение того же теста — Unknown"
+    );
 }
 
 /// Ответ на неизвестный build-запрос не ломает пул.

@@ -41,7 +41,7 @@ use uu_i2p::{
     tunnel_config::{TunnelConfig, TunnelHopConfig},
     tunnel_fragments::{Delivery, TunnelMessageBlock, build_plain_tunnel_message},
     tunnel_layer::TunnelDecryption,
-    tunnel_messages::{TunnelDataBody, TunnelGatewayBody},
+    tunnel_messages::{TunnelDataBody, TunnelGatewayBody, TunnelTestBody},
     tunnel_participating::build_request_message,
     tunnel_pool::TunnelPoolConfig,
 };
@@ -1446,22 +1446,26 @@ async fn garbage_garlic_does_not_stop_the_loop() {
 // --- необрабатываемые сообщения -------------------------------------------
 
 #[tokio::test]
-async fn unimplemented_tunnel_message_reaches_observer() {
+async fn unknown_tunnel_test_is_ignored() {
     let clock = FakeClock::new(NOW_MS);
     let (mut router, observer) = new_router(context(false), &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (from, _) = foreign_ri(false);
-    let message = I2npMessage::new(I2npMessageType::TunnelTest, vec![0; 8]);
+    // `TunnelTest` разбирается штатно (`ProcessTunnelTest`,
+    // `TunnelPool.cpp:512-572`), но такого `msg_id` пул не ждёт:
+    // сообщение тихо отбрасывается, а не уходит в observer.
+    let body = TunnelTestBody {
+        msg_id: 0xDEAD_BEEF,
+        timestamp: 1,
+    };
+    let message = I2npMessage::new(I2npMessageType::TunnelTest, body.to_buffer().to_vec());
 
     router
         .handle_message(Transport::Ssu2, &from, message)
         .await
         .expect("tunnel test");
 
-    assert_eq!(
-        *observer.unhandled.lock().unwrap(),
-        vec![(from, I2npMessageType::TunnelTest)]
-    );
+    assert!(observer.unhandled.lock().unwrap().is_empty());
     assert_eq!(fake.sent().len(), 0, "туннелей у нас пока нет");
 }
 

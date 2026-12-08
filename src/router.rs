@@ -109,7 +109,7 @@ use crate::{
     ssu2_pool::{Ssu2Event, Ssu2Pool},
     transport_ban::BanList,
     tunnel_fragments::Delivery,
-    tunnel_messages::{TunnelDataBody, TunnelGatewayBody},
+    tunnel_messages::{TunnelDataBody, TunnelGatewayBody, TunnelTestBody},
     tunnel_participating::{BuildHandling, BuildNext, TunnelGatewayAction, build_request_message},
     tunnel_pool::{TunnelBuildRequest, TunnelReplyOutcome},
 };
@@ -1197,14 +1197,20 @@ impl Router {
         // i2pd `Tunnels::ManageTunnels`: истечение/пересоздание своих
         // туннелей и не больше `TUNNEL_POOL_MAX_NUM_BUILD_REQUESTS`
         // запросов на направление за тик (`Tunnel.cpp:216-256`).
-        let managed = self.context.manage_tunnels(now_ms / 1000, now_ms);
+        let mut managed = self.context.manage_tunnels(now_ms / 1000, now_ms);
         if !managed.expired.is_empty() {
             debug!(
                 count = managed.expired.len(),
                 "router: собственные туннели истекли"
             );
         }
-        for request in managed.builds {
+        if !managed.failed.is_empty() {
+            debug!(
+                count = managed.failed.len(),
+                "router: туннели провалили TunnelTest и удалены"
+            );
+        }
+        for request in std::mem::take(&mut managed.builds) {
             let first_hop = request.first_hop;
             if let Err(error) = self.send_tunnel_build(request).await {
                 warn!(
@@ -1212,6 +1218,18 @@ impl Router {
                     %error,
                     "router: build-запрос не отправлен"
                 );
+            }
+        }
+        for transmit in std::mem::take(&mut managed.transmits) {
+            let to = transmit.to;
+            match self.send(&to, transmit.message).await {
+                Ok(()) => trace!(tunnel = ?transmit.tunnel, "router: TunnelTest отправлен"),
+                Err(error) => warn!(
+                    peer = %to.to_base64(),
+                    tunnel = ?transmit.tunnel,
+                    %error,
+                    "router: TunnelTest не отправлен"
+                ),
             }
         }
 
@@ -1638,17 +1656,46 @@ impl Router {
             I2npMessageType::TunnelGateway => {
                 self.handle_tunnel_gateway(from, &message).await?;
             }
-            // `// TODO(step-3b): Data/TunnelBuild*/TunnelTest —`
+            I2npMessageType::TunnelTest => {
+                self.handle_tunnel_test(from, &message)?;
+            }
+            // `// TODO(step-3b): Data/TunnelBuild*/ —`
             // destination-трафик и старые форматы построения.
             I2npMessageType::Data
             | I2npMessageType::TunnelBuild
             | I2npMessageType::TunnelBuildReply
             | I2npMessageType::VariableTunnelBuild
-            | I2npMessageType::VariableTunnelBuildReply
-            | I2npMessageType::TunnelTest => {
+            | I2npMessageType::VariableTunnelBuildReply => {
                 debug!(peer = %from.to_base64(), msg_type = msg_type.name(), "router: туннельный тип (не реализовано)");
                 self.observer.on_unhandled_message(from, &message);
             }
+        }
+        Ok(())
+    }
+
+    /// Обрабатывает `TunnelTest` (type 231), вернувшийся через наши
+    /// туннели.
+    ///
+    /// i2pd `TunnelPool::ProcessTunnelTest` (`TunnelPool.cpp:512-572`):
+    /// по `msg_id` из тела находим пару, восстанавливаем туннели из
+    /// `TestFailed` и обновляем оценку задержки. Неизвестный id —
+    /// сообщение не наше, тихо игнорируем.
+    fn handle_tunnel_test(&mut self, from: &IdentHash, message: &I2npMessage) -> Result<()> {
+        let body = TunnelTestBody::from_buffer(message.payload())?;
+        let now_ms = self.clock.now_ms();
+        if let Some(dlt_us) = self.context.process_tunnel_test(&body, now_ms) {
+            debug!(
+                peer = %from.to_base64(),
+                msg_id = body.msg_id,
+                dlt_us,
+                "router: TunnelTest подтверждён"
+            );
+        } else {
+            debug!(
+                peer = %from.to_base64(),
+                msg_id = body.msg_id,
+                "router: TunnelTest для неизвестного теста"
+            );
         }
         Ok(())
     }

@@ -52,7 +52,7 @@ use crate::{
     error::{I2PError, Result},
     garlic_block::{GarlicBlock, parse_blocks, serialize_blocks},
     garlic_body::GarlicBody,
-    i2np::I2npMessageType,
+    i2np::{I2npHeader, I2npMessageType},
     i2np_message::{I2npBody, I2npMessage},
     ident_metrics::create_routing_key,
     lsdb::{Lsdb, LsdbOutcome},
@@ -64,11 +64,14 @@ use crate::{
     short_tunnel_build::ShortTunnelBuildBody,
     timestamp::{date_string, now_s},
     tunnel_build_crypto::GarlicReplyKeys,
-    tunnel_fragments::TunnelMessageBlock,
-    tunnel_messages::TunnelDataBody,
+    tunnel_fragments::{Delivery, TunnelMessageBlock},
+    tunnel_messages::{TunnelDataBody, TunnelTestBody},
     tunnel_participating::{TunnelDataAction, TunnelGatewayAction, TunnelParticipation},
     tunnel_peer_selector::NetDbPeerSelector,
-    tunnel_pool::{TunnelManageResult, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome},
+    tunnel_pool::{
+        TunnelManageResult, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome, TunnelTest,
+        TunnelTransmit,
+    },
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
@@ -829,24 +832,114 @@ impl RouterContext {
         self.tunnel_pool.as_mut()
     }
 
-    /// Прокручивает пул: истечение, пересоздание, новые build-запросы.
+    /// Прокручивает пул: истечение, пересоздание, новые build-запросы
+    /// и `TunnelTest` через свои установленные туннели.
     ///
     /// Хопы выбираются из собственного netDb через
     /// [`NetDbPeerSelector`] — тот же шов, что в i2pd
     /// `SelectNextHop` → `GetRandomRouter`. Возвращённые
     /// [`TunnelBuildRequest`](crate::tunnel_pool::TunnelBuildRequest)
-    /// должен отправить вызывающий (роутер): сам `RouterContext` не
-    /// делает ввода-вывода.
+    /// и [`TunnelTransmit`] должен отправить вызывающий (роутер): сам
+    /// `RouterContext` не делает ввода-вывода.
+    ///
+    /// Тест оборачивается в одноразовый ECIES-garlic ровно как
+    /// `TunnelPool.cpp:455-477`: ключ/тег регистрируются у себя
+    /// ([`Self::submit_garlic_reply_keys`]), garlic идёт
+    /// `Delivery::Tunnel` на IBGW проверяемого входящего через
+    /// исходящий туннель.
     ///
     /// Без пула возвращает пустой результат.
     pub fn manage_tunnels(&mut self, now_secs: u64, now_ms: u64) -> TunnelManageResult {
-        let Some(pool) = self.tunnel_pool.as_mut() else {
+        let Some(mut pool) = self.tunnel_pool.take() else {
             return TunnelManageResult::default();
         };
         let high_bandwidth = pool.config().high_bandwidth();
         let selector = NetDbPeerSelector::new(&self.netdb, &self.own_ri, now_ms)
             .with_high_bandwidth(high_bandwidth);
-        pool.manage(now_secs, &selector)
+        let mut result = pool.manage(now_secs, now_ms, &selector);
+
+        let tests = std::mem::take(&mut result.tests);
+        let mut transmits = Vec::new();
+        for test in &tests {
+            match self.wrap_tunnel_test(&mut pool, test) {
+                Ok(mut sent) => transmits.append(&mut sent),
+                Err(error) => {
+                    warn!(
+                        outbound = ?test.outbound,
+                        error = %error,
+                        "router: TunnelTest не отправлен"
+                    );
+                }
+            }
+        }
+        result.tests = tests;
+        result.transmits = transmits;
+        self.tunnel_pool = Some(pool);
+        result
+    }
+
+    /// Заворачивает один `TunnelTest` в garlic и в `TunnelData`
+    /// исходящего туннеля (`TestTunnels`, `TunnelPool.cpp:455-477`).
+    fn wrap_tunnel_test(
+        &mut self,
+        pool: &mut TunnelPool,
+        test: &TunnelTest,
+    ) -> Result<Vec<TunnelTransmit>> {
+        let mut key = [0u8; 32];
+        self.rng.fill(&mut key);
+        let tag: u64 = self.rng.random();
+
+        // Тело — `TunnelTest` (12 байт), I2NP msg_id совпадает с
+        // `msg_id` тела, как в `CreateTunnelTestMsg` (`I2NPProtocol.cpp:105-114`).
+        let payload = test.body.to_buffer().to_vec();
+        let header = I2npHeader::new(
+            I2npMessageType::TunnelTest,
+            test.body.msg_id,
+            u16::try_from(payload.len()).unwrap_or(u16::MAX),
+        );
+        let message = I2npMessage::with_header(header, payload);
+        let clove = EciesGarlicClove {
+            delivery: EciesDelivery::Local,
+            message_type: message.message_type(),
+            message_id: message.msg_id(),
+            expiration_secs: u32::try_from(message.expiration_ms() / 1000).unwrap_or(u32::MAX),
+            payload: message.payload().to_vec(),
+        };
+        let wire = self.wrap_symmetric_garlic(&key, tag, &[clove])?;
+        // Ключ регистрируется только когда есть что отправлять.
+        self.submit_garlic_reply_keys(&GarlicReplyKeys {
+            key,
+            tag: tag.to_le_bytes(),
+        });
+        let garlic = I2npMessage::new(I2npMessageType::Garlic, GarlicBody::new(wire).to_buffer()?);
+        let block = TunnelMessageBlock {
+            delivery: Delivery::Tunnel {
+                tunnel_id: test.inbound.tunnel_id,
+                hash: test.inbound.gateway,
+            },
+            message: garlic.to_buffer()?,
+        };
+        // Если отправить не удалось, тег остаётся сиротой навсегда:
+        // снимаем его сразу, чтобы не копить одноразовые ключи.
+        match pool.wrap_outbound_block(test.outbound, &block) {
+            Ok(sent) if !sent.is_empty() => Ok(sent),
+            Ok(_) => {
+                self.tag_keys.remove(&tag);
+                Ok(Vec::new())
+            }
+            Err(error) => {
+                self.tag_keys.remove(&tag);
+                Err(error)
+            }
+        }
+    }
+
+    /// Подтверждает `TunnelTest`, вернувшийся через пару туннелей.
+    ///
+    /// `Some(dlt_us)` — задержка в микросекундах и обновлённые
+    /// `Established`-состояния; `None` — такого теста пул не ждёт.
+    pub fn process_tunnel_test(&mut self, body: &TunnelTestBody, now_ms: u64) -> Option<u64> {
+        self.tunnel_pool.as_mut()?.process_tunnel_test(body, now_ms)
     }
 
     /// Отдаёт ответ на build-запрос **входящего** туннеля.

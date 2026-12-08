@@ -24,13 +24,17 @@
 //!   (30 с), `TUNNEL_POOL_TUNNEL_CREATED_RECENTLY_INTERVAL` (120 с);
 //! - пересоздание по тому же пути с сохранением числа записей build
 //!   (`RecreateInboundTunnel`/`RecreateOutboundTunnel` +
-//!   `SetNumRecords`, см. итерацию 14).
+//!   `SetNumRecords`, см. итерацию 14);
+//! - `TunnelTest` (`TestTunnels`/`ProcessTunnelTest`): пары
+//!   «исходящий + входящий», `TestFailed` при неподтверждённом тесте,
+//!   EMA-оценка задержки (`AddLatencySample`). Тело теста заворачивает
+//!   в garlic и отправляет через исходящий туннель
+//!   [`RouterContext::manage_tunnels`](crate::RouterContext::manage_tunnels).
 //!
 //! ## Чего здесь нет
 //!
-//! - `TunnelTest` (нужен `TunnelTest` I2NP и garlic-destination),
-//!   `ProcessGarlicMessage`/`ProcessDeliveryStatus`;
-//! - latency/`IsSlow` и фильтрация дальнего конца по транспортам —
+//! - `ProcessGarlicMessage`/`ProcessDeliveryStatus` destination'ов;
+//! - `IsSlow` и фильтрация дальнего конца по транспортам —
 //!   соответствующие поля [`TunnelReplyOutcome`] и выбор в i2pd
 //!   завязаны на профили роутеров, которых у нас пока нет;
 //!   реальный выбор хопов из netDb — в
@@ -50,9 +54,11 @@
 //! ожидающий туннель (как и в i2pd, где map хранит один указатель на id).
 
 use rand::{Rng, rngs::StdRng};
+use std::collections::HashMap;
 use tracing::{debug, trace, warn};
 
 use crate::error::{I2PError, Result};
+use crate::i2np::I2npMessageType;
 use crate::i2np_message::I2npMessage;
 use crate::inbound_tunnel::InboundTunnel;
 use crate::outbound_tunnel::OutboundTunnel;
@@ -62,7 +68,7 @@ use crate::tunnel_build_crypto::GarlicReplyKeys;
 use crate::tunnel_build_record::NUM_TUNNEL_BUILD_RECORDS;
 use crate::tunnel_config::{TunnelConfig, TunnelHopConfig};
 use crate::tunnel_fragments::TunnelMessageBlock;
-use crate::tunnel_messages::TunnelDataBody;
+use crate::tunnel_messages::{TunnelDataBody, TunnelTestBody};
 use crate::tunnel_participating::build_request_message;
 use crate::tunnel_reassembly::FragmentReassembler;
 
@@ -122,6 +128,12 @@ pub enum TunnelState {
     Pending,
     /// Все хопы приняли туннель.
     Established,
+    /// `TunnelTest` не вернулся до следующего manage
+    /// (`eTunnelStateTestFailed` в i2pd, `TunnelPool.cpp:352-370`).
+    ///
+    /// Из такого состояния туннель возвращает только подтверждённый
+    /// тест; второй провал подряд — [`Self::Failed`].
+    TestFailed,
     /// Построение не удалось (отказ или битый ответ).
     Failed,
     /// До истечения меньше [`TUNNEL_EXPIRATION_THRESHOLD`].
@@ -350,13 +362,51 @@ pub struct TunnelBuildRequest {
     pub garlic: Option<GarlicReplyKeys>,
 }
 
+/// Проверка пары туннелей (`TunnelPool::TestTunnels`,
+/// `TunnelPool.cpp:416-478`).
+///
+/// Тело `TunnelTest` создатель заворачивает в одноразовый ECIES-garlic
+/// (ключ регистрирует у себя) и шлёт **через** исходящий туннель на
+/// IBGW входящего — обработку обёртки делает
+/// [`RouterContext::manage_tunnels`](crate::RouterContext::manage_tunnels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelTest {
+    /// Проверяемый исходящий туннель (через него идёт тест).
+    pub outbound: TunnelKey,
+    /// Проверяемый входящий: куда доставить через OBEP исходящего.
+    pub inbound: InboundLease,
+    /// Тело `TunnelTest` (id + метка времени).
+    pub body: TunnelTestBody,
+}
+
+/// Готовое к отправке сообщение, полученное из пула.
+///
+/// Сейчас так отправляются `TunnelTest`; позже — свой трафик.
+#[derive(Debug)]
+pub struct TunnelTransmit {
+    /// Кому (первый хоп исходящего туннеля).
+    pub to: IdentHash,
+    /// I2NP `TunnelData`.
+    pub message: I2npMessage,
+    /// Через какой туннель ушло (для логов/тестов).
+    pub tunnel: TunnelKey,
+}
+
 /// Результат [`TunnelPool::manage`].
 #[derive(Debug, Default)]
 pub struct TunnelManageResult {
-    /// Истёкшие/проваленные туннели (уже удалены из пула).
+    /// Истёкшие туннели (уже удалены из пула).
     pub expired: Vec<TunnelKey>,
-    /// Что нужно отправить в этом тике.
+    /// Туннели, провалившие `TunnelTest` и удалённые из пула
+    /// (`TunnelPool.cpp:352-402`).
+    pub failed: Vec<TunnelKey>,
+    /// Новые build-запросы этого тика.
     pub builds: Vec<TunnelBuildRequest>,
+    /// Новые проверки, которые вызывающий должен завернуть в garlic и
+    /// отправить.
+    pub tests: Vec<TunnelTest>,
+    /// Готовые `TunnelData` с тестами — отправить первым хопам.
+    pub transmits: Vec<TunnelTransmit>,
 }
 
 /// Итог разбора ответа на build-запрос.
@@ -388,6 +438,10 @@ struct PooledInbound {
     created_at: u64,
     state: TunnelState,
     recreated: bool,
+    /// Оценка задержки, микросекунды (`TunnelBase::m_Latency` в i2pd):
+    /// экспоненциальное среднее `(old + new) >> 1`
+    /// (`Tunnel.h:119-125`).
+    latency_us: Option<u32>,
     /// Сборка фрагментов входящего туннеля (`TunnelEndpoint` в i2pd).
     reassembler: FragmentReassembler,
 }
@@ -401,6 +455,8 @@ struct PooledOutbound {
     created_at: u64,
     state: TunnelState,
     recreated: bool,
+    /// См. [`PooledInbound::latency_us`].
+    latency_us: Option<u32>,
 }
 
 /// Пул собственных туннелей.
@@ -415,6 +471,11 @@ pub struct TunnelPool {
     /// Когда снова строить/пересоздавать туннели
     /// (`TunnelPool::m_NextManageTime`). `0` — ещё не управляли.
     next_manage_at: u64,
+    /// Ожидающие подтверждения тесты: `msg_id` → (outbound, inbound).
+    ///
+    /// i2pd `m_Tests` (`TunnelPool.h`): любой неподтверждённый тест к
+    /// следующему `ManageTunnels` считается провалом.
+    tests: HashMap<u32, (TunnelKey, TunnelKey)>,
 }
 
 impl TunnelPool {
@@ -423,7 +484,7 @@ impl TunnelPool {
     /// `rng` используется и для выбора путей, и для ключей сборки; в
     /// тестах удобно [`StdRng::seed_from_u64`].
     #[must_use]
-    pub const fn new(config: TunnelPoolConfig, our_ident: IdentHash, rng: StdRng) -> Self {
+    pub fn new(config: TunnelPoolConfig, our_ident: IdentHash, rng: StdRng) -> Self {
         Self {
             config,
             our_ident,
@@ -432,6 +493,7 @@ impl TunnelPool {
             next_id: 0,
             rng,
             next_manage_at: 0,
+            tests: HashMap::new(),
         }
     }
 
@@ -529,6 +591,214 @@ impl TunnelPool {
             .map(|t| t.key)
             .collect::<Vec<_>>();
         pick_tunnel(&keys, excluded, &mut self.rng)
+    }
+
+    /// Оценка задержки туннеля, микросекунды (для логов/тестов).
+    #[must_use]
+    pub fn latency_us(&self, key: TunnelKey) -> Option<u32> {
+        match key.direction {
+            TunnelDirection::Inbound => self
+                .inbound
+                .iter()
+                .find(|t| t.key == key)
+                .and_then(|t| t.latency_us),
+            TunnelDirection::Outbound => self
+                .outbound
+                .iter()
+                .find(|t| t.key == key)
+                .and_then(|t| t.latency_us),
+        }
+    }
+
+    /// Новые проверки установленных пар (`TunnelPool::TestTunnels`,
+    /// `TunnelPool.cpp:416-478`).
+    ///
+    /// Сначала всё, что ждало подтверждения с прошлого manage,
+    /// помечается провалившимся; при повторном провале туннель
+    /// удаляется (кроме последнего своего). Потом пары
+    /// «исходящий + входящий» после shuffle zip'ом получают по тесту.
+    ///
+    /// Возвращает новые тесты и удалённые туннели.
+    pub fn test_tunnels(&mut self, now_ms: u64) -> (Vec<TunnelTest>, Vec<TunnelKey>) {
+        let mut failed = Vec::new();
+        let stale = std::mem::take(&mut self.tests);
+        for (_, (outbound, inbound)) in stale {
+            debug!(?outbound, ?inbound, "tunnel pool: TunnelTest не вернулся");
+            self.fail_outbound_test(outbound, &mut failed);
+            self.fail_inbound_test(inbound, &mut failed);
+        }
+
+        let mut outbound_keys = self
+            .outbound
+            .iter()
+            .filter(|t| t.state.is_established())
+            .map(|t| t.key)
+            .collect::<Vec<_>>();
+        let mut inbound_keys = self
+            .inbound
+            .iter()
+            .filter(|t| t.state.is_established())
+            .map(|t| t.key)
+            .collect::<Vec<_>>();
+        if outbound_keys.is_empty() || inbound_keys.is_empty() {
+            return (Vec::new(), failed);
+        }
+        shuffle(&mut outbound_keys, &mut self.rng);
+        shuffle(&mut inbound_keys, &mut self.rng);
+
+        let mut tests = Vec::new();
+        for (&outbound, &inbound) in outbound_keys.iter().zip(&inbound_keys) {
+            let Some(lease) = self.inbound_lease(inbound) else {
+                continue;
+            };
+            let body = TunnelTestBody {
+                msg_id: random_nonzero(&mut self.rng),
+                // i2pd: монотонные микросекунды (`Timestamp.cpp:236-240`).
+                timestamp: now_ms.saturating_mul(1000),
+            };
+            self.tests.insert(body.msg_id, (outbound, inbound));
+            tests.push(TunnelTest {
+                outbound,
+                inbound: lease,
+                body,
+            });
+        }
+        debug!(count = tests.len(), "tunnel pool: новые TunnelTest");
+        (tests, failed)
+    }
+
+    /// Подтверждает тест: `TunnelTest` вернулся через оба туннеля.
+    ///
+    /// `None` — такого `msg_id` пул не ждёт. Иначе — задержка в
+    /// микросекундах (`ProcessTunnelTest`, `TunnelPool.cpp:522-572`):
+    /// туннели возвращаются в `Established`, latency обновляется
+    /// экспоненциальным средним.
+    pub fn process_tunnel_test(&mut self, body: &TunnelTestBody, now_ms: u64) -> Option<u64> {
+        let (outbound, inbound) = self.tests.remove(&body.msg_id)?;
+        let dlt_us = now_ms.saturating_mul(1000).saturating_sub(body.timestamp);
+        let out_hops = self.num_hops(outbound);
+        let in_hops = self.num_hops(inbound);
+        self.restore_outbound(
+            outbound,
+            latency_share(dlt_us, out_hops, out_hops + in_hops),
+        );
+        self.restore_inbound(inbound, latency_share(dlt_us, in_hops, out_hops + in_hops));
+        debug!(
+            msg_id = body.msg_id,
+            dlt_us,
+            ?outbound,
+            ?inbound,
+            "tunnel pool: TunnelTest успешен"
+        );
+        Some(dlt_us)
+    }
+
+    /// Заворачивает блок в `TunnelData` проверяемого исходящего туннеля.
+    ///
+    /// Пустой результат — туннеля нет или он уже не установлен. Блок
+    /// идёт `Delivery::Tunnel` (наш тест — на IBGW своего входящего,
+    /// `CreateTunnelMessageBlock`, `Tunnel.cpp:344-380`).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки [`OutboundTunnel::wrap_blocks`] (нет build'а, слои).
+    pub fn wrap_outbound_block(
+        &mut self,
+        key: TunnelKey,
+        block: &TunnelMessageBlock,
+    ) -> Result<Vec<TunnelTransmit>> {
+        let Some(entry) = self
+            .outbound
+            .iter_mut()
+            .find(|t| t.key == key && t.state.is_established())
+        else {
+            return Ok(Vec::new());
+        };
+        let to = entry.tunnel.first_hop()?.ident;
+        let bodies = entry
+            .tunnel
+            .wrap_blocks(std::slice::from_ref(block), &mut self.rng)?;
+        Ok(bodies
+            .into_iter()
+            .map(|body| TunnelTransmit {
+                to,
+                message: I2npMessage::new(I2npMessageType::TunnelData, body.to_buffer()),
+                tunnel: key,
+            })
+            .collect())
+    }
+
+    fn inbound_lease(&self, key: TunnelKey) -> Option<InboundLease> {
+        let tunnel = self.inbound.iter().find(|t| t.key == key)?;
+        Some(InboundLease {
+            gateway: *tunnel.tunnel.config().next_ident_hash(),
+            tunnel_id: tunnel.tunnel.config().first_hop_tunnel_id(),
+        })
+    }
+
+    fn num_hops(&self, key: TunnelKey) -> u64 {
+        match key.direction {
+            TunnelDirection::Inbound => self
+                .inbound
+                .iter()
+                .find(|t| t.key == key)
+                .map_or(0, |t| t.tunnel.config().num_hops()),
+            TunnelDirection::Outbound => self
+                .outbound
+                .iter()
+                .find(|t| t.key == key)
+                .map_or(0, |t| t.tunnel.config().num_hops()),
+        }
+        .try_into()
+        .unwrap_or(0)
+    }
+
+    fn fail_outbound_test(&mut self, key: TunnelKey, failed: &mut Vec<TunnelKey>) {
+        let Some(pos) = self.outbound.iter().position(|t| t.key == key) else {
+            return;
+        };
+        match self.outbound[pos].state {
+            TunnelState::TestFailed if self.outbound.len() > 1 => {
+                self.outbound[pos].state = TunnelState::Failed;
+                self.outbound.remove(pos);
+                failed.push(key);
+            }
+            TunnelState::Expiring | TunnelState::TestFailed => {}
+            _ => self.outbound[pos].state = TunnelState::TestFailed,
+        }
+    }
+
+    fn fail_inbound_test(&mut self, key: TunnelKey, failed: &mut Vec<TunnelKey>) {
+        let Some(pos) = self.inbound.iter().position(|t| t.key == key) else {
+            return;
+        };
+        match self.inbound[pos].state {
+            TunnelState::TestFailed if self.inbound.len() > 1 => {
+                self.inbound[pos].state = TunnelState::Failed;
+                self.inbound.remove(pos);
+                failed.push(key);
+            }
+            TunnelState::Expiring | TunnelState::TestFailed => {}
+            _ => self.inbound[pos].state = TunnelState::TestFailed,
+        }
+    }
+
+    fn restore_outbound(&mut self, key: TunnelKey, latency_us: u32) {
+        if let Some(entry) = self.outbound.iter_mut().find(|t| t.key == key) {
+            if entry.state != TunnelState::Expiring {
+                entry.state = TunnelState::Established;
+            }
+            entry.latency_us = Some(add_latency_sample(entry.latency_us, latency_us));
+        }
+    }
+
+    fn restore_inbound(&mut self, key: TunnelKey, latency_us: u32) {
+        if let Some(entry) = self.inbound.iter_mut().find(|t| t.key == key) {
+            if entry.state != TunnelState::Expiring {
+                entry.state = TunnelState::Established;
+            }
+            entry.latency_us = Some(add_latency_sample(entry.latency_us, latency_us));
+        }
     }
 
     /// Принимает `TunnelData` своего входящего туннеля.
@@ -776,10 +1046,13 @@ impl TunnelPool {
     pub fn manage(
         &mut self,
         now_secs: u64,
+        now_ms: u64,
         selector: &dyn TunnelPeerSelector,
     ) -> TunnelManageResult {
         let expired = self.expire(now_secs);
         let mut builds = Vec::new();
+        let mut tests = Vec::new();
+        let mut failed = Vec::new();
         // i2pd `TunnelPool::ManageTunnels` зовётся не каждый тик, а раз
         // в `TUNNEL_POOL_MANAGE_INTERVAL` (+ до половины интервала
         // сверху, `TunnelPool.cpp:481-494`). Иначе pending-туннели не
@@ -795,11 +1068,19 @@ impl TunnelPool {
                 }
             }
             builds.extend(self.create_tunnels(now_secs, selector));
+            // i2pd `ManageTunnels`: CreateTunnels, затем TestTunnels.
+            (tests, failed) = self.test_tunnels(now_ms);
             self.next_manage_at = now_secs
                 .saturating_add(TUNNEL_POOL_MANAGE_INTERVAL)
                 .saturating_add(u64::from(self.rng.next_u32()) % (TUNNEL_POOL_MANAGE_INTERVAL / 2));
         }
-        TunnelManageResult { expired, builds }
+        TunnelManageResult {
+            expired,
+            failed,
+            builds,
+            tests,
+            transmits: Vec::new(),
+        }
     }
 
     /// Пора ли строить/пересоздавать (`m_NextManageTime`).
@@ -937,6 +1218,7 @@ impl TunnelPool {
             created_at: now_secs,
             state: TunnelState::Pending,
             recreated: false,
+            latency_us: None,
             reassembler: FragmentReassembler::new(),
         };
         Ok((request, pooled))
@@ -992,6 +1274,7 @@ impl TunnelPool {
             created_at: now_secs,
             state: TunnelState::Pending,
             recreated: false,
+            latency_us: None,
         };
         Ok(Some((request, pooled)))
     }
@@ -1116,6 +1399,36 @@ fn minutes_since_epoch(now_secs: u64) -> u32 {
 fn random_nonzero(rng: &mut dyn Rng) -> u32 {
     let value = rng.next_u32();
     if value == 0 { 1 } else { value }
+}
+
+/// Перемешивание Фишера — Йетса (`std::shuffle` в i2pd).
+fn shuffle<T>(items: &mut [T], rng: &mut dyn Rng) {
+    for i in (1..items.len()).rev() {
+        let bound = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        let j = usize::try_from(rng.next_u32() % bound).unwrap_or(0);
+        items.swap(i, j);
+    }
+}
+
+/// Экспоненциальное среднее задержки (`AddLatencySample`,
+/// `Tunnel.h:119-125`): `(old + new) >> 1`.
+const fn add_latency_sample(old: Option<u32>, sample_us: u32) -> u32 {
+    match old {
+        Some(prev) => prev.saturating_add(sample_us) >> 1,
+        None => sample_us,
+    }
+}
+
+/// Доля туннеля в задержке пары (`ProcessTunnelTest`,
+/// `TunnelPool.cpp:550-566`): пропорционально числу его хопов, иначе
+/// половина.
+fn latency_share(dlt_us: u64, hops: u64, total_hops: u64) -> u32 {
+    let share = dlt_us
+        .saturating_mul(hops)
+        .checked_div(total_hops)
+        .unwrap_or(0);
+    let share = if share == 0 { dlt_us / 2 } else { share };
+    u32::try_from(share).unwrap_or(u32::MAX)
 }
 
 fn pick_tunnel(

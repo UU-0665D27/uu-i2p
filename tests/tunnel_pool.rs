@@ -149,6 +149,76 @@ mod tests {
         TunnelPool::new(config, our_ident(), StdRng::seed_from_u64(seed))
     }
 
+    /// `TunnelTest` измеряет задержку пары и помечает `TestFailed`
+    /// туннели, чей тест не вернулся до следующего manage.
+    #[test]
+    fn tunnel_tests_measure_latency_and_mark_stale() {
+        let config = TunnelPoolConfig::new(1, 1, 2, 2, 0, 0);
+        let mut pool = pool(config, 5);
+        let mut fakes = Fakes::new(10, NOW);
+        let selector = fakes.selector();
+
+        let requests = pool.create_tunnels(NOW, &selector);
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            establish(&mut pool, &mut fakes, request);
+        }
+        let requests = pool.create_tunnels(NOW, &selector);
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            establish(&mut pool, &mut fakes, request);
+        }
+        assert_eq!(pool.established_inbound_count(), 2);
+        assert_eq!(pool.established_outbound_count(), 2);
+
+        // Шаг 1: тест на каждую пару, timestamp — монотонные микросекунды.
+        let now_ms = NOW * 1000;
+        let (tests, failed) = pool.test_tunnels(now_ms);
+        assert!(failed.is_empty(), "первый цикл ничего не проваливает");
+        assert_eq!(tests.len(), 2);
+        for test in &tests {
+            assert_eq!(test.body.timestamp, now_ms * 1000);
+            let lease = pool.established_inbound_leases();
+            assert!(
+                lease
+                    .iter()
+                    .any(|l| l.gateway == test.inbound.gateway
+                        && l.tunnel_id == test.inbound.tunnel_id),
+                "тест идёт на IBGW установленного входящего"
+            );
+        }
+
+        // Шаг 2: один тест вернулся через 10 мс — задержка делится по
+        // числу хопов (по 1), EMA для нового туннеля = первое значение.
+        let first = tests[0];
+        let dlt = pool
+            .process_tunnel_test(&first.body, now_ms + 10)
+            .expect("тест подтверждён");
+        assert_eq!(dlt, 10_000, "10 мс в микросекундах");
+        assert_eq!(pool.latency_us(first.outbound), Some(5_000));
+        assert!(
+            pool.process_tunnel_test(&first.body, now_ms + 20).is_none(),
+            "тест одноразовый"
+        );
+
+        // Шаг 3: второй не вернулся — пара помечается `TestFailed`;
+        // из established остаётся только успешная пара.
+        let (next, failed) = pool.test_tunnels(now_ms + 20);
+        assert!(failed.is_empty(), "первый провал только помечает");
+        assert_eq!(next.len(), 1, "новая проверка только для established");
+        assert_eq!(pool.established_inbound_count(), 1);
+        assert_eq!(pool.established_outbound_count(), 1);
+        assert_eq!(pool.established_inbound_leases().len(), 1);
+
+        // Шаг 4: последний тест тоже не вернулся — все пары TestFailed
+        // (i2pd оставляет туннель в этом состоянии, `TunnelPool.cpp:352-370`).
+        let (last, failed) = pool.test_tunnels(now_ms + 40);
+        assert!(failed.is_empty(), "второго провала у пары ещё нет");
+        assert!(last.is_empty(), "TestFailed-туннели не тестируются");
+        assert_eq!(pool.established_inbound_count(), 0);
+        assert_eq!(pool.established_outbound_count(), 0);
+    }
+
     #[test]
     fn inbound_then_outbound_uses_established_inbound_lease() {
         let config = TunnelPoolConfig::new(2, 2, 2, 2, 0, 0);
@@ -328,7 +398,7 @@ mod tests {
         assert!(due.contains(&old_in));
         assert!(due.contains(&old_out));
 
-        let managed = pool.manage(later, &selector);
+        let managed = pool.manage(later, later * 1000, &selector);
         assert_eq!(managed.expired, Vec::<TunnelKey>::new());
         assert_eq!(managed.builds.len(), 2);
         for request in &managed.builds {

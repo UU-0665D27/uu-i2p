@@ -166,7 +166,7 @@ pub use tunnel_pool::{
     TUNNEL_POOL_MAX_OUTBOUND_TUNNELS_QUANTITY, TUNNEL_POOL_TUNNEL_CREATED_RECENTLY_INTERVAL,
     TUNNEL_RECREATION_THRESHOLD, TunnelBuildRequest, TunnelDirection, TunnelKey,
     TunnelManageResult, TunnelPeerSelector, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome,
-    TunnelState,
+    TunnelState, TunnelTest, TunnelTransmit,
 };
 pub use tunnel_reassembly::{
     FragmentReassembler, MAX_PARTIAL_MESSAGES, MAX_REASSEMBLED_MESSAGE_SIZE,
