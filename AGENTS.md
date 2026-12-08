@@ -62,7 +62,10 @@ cargo clippy --all-targets                     # линты в Cargo.toml, см.
 
 Локальный i2pd: `~/.local/opt/i2pd-uu/run-ssu2.sh`, лог
 `/tmp/opencode/i2pd-ssu2.log`; SSU2 `127.0.0.1:12345`, NTCP2 `:12346`,
-HTTP-прокси `:4445`. В конфиге `reservedrange = false` и `ssu2.version = 2`.
+HTTP-прокси `:4445`. В конфиге `reservedrange = false`, `nat = false`
+(публикует `address4`, иначе у NTCP2-адреса нет `i` и исходящий NTCP2
+невозможен) и `ssu2.version = 2`. После смены адресных опций удалить
+`datadir/router.info`, иначе i2pd переиспользует старый RI.
 Его RI — `~/.local/opt/i2pd-uu/datadir/router.info`.
 
 Live-тесты помечены `#[ignore]` и читают `UU_I2P_LIVE_RI` (опционально

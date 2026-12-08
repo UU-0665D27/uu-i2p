@@ -3,14 +3,21 @@
 //!
 //! Requires a running i2pd (any recent version) with NTCP2 enabled,
 //! listening on a loopback / local address, and the path to its
-//! `RouterInfo` file exported as `UU_I2P_LIVE_RI`.
+//! `RouterInfo` file exported as `UU_I2P_LIVE_RI`. В RI должен быть
+//! *опубликованный* NTCP2-адрес: Alice нужен IV ответчика (`i`), без
+//! него `SessionRequest` не обфусцировать. Стенд получает такой адрес
+//! при `nat = false` (публикуется `address4`); если RI остался от старого
+//! запуска, его надо удалить и дать i2pd собрать заново.
 //!
 //! The test is `#[ignore]` by default so a normal `cargo test` doesn't
 //! depend on external state.
 //!
+//! `UU_I2P_LIVE_NTCP2=host:port` задаёт TCP-точку подключения явно
+//! (например, если RI опубликовал один адрес, а слушается другой).
+//!
 //! Run:
 //!
-//!     UU_I2P_LIVE_RI=/tmp/i2pd-debug.ri \
+//!     UU_I2P_LIVE_RI=~/.local/opt/i2pd-uu/datadir/router.info \
 //!         cargo test --test live_i2pd_ntcp2 -- --ignored --nocapture
 
 use rand::Rng;
@@ -73,14 +80,23 @@ async fn connect_to_live_i2pd_and_receive_router_info() {
         );
     }
 
-    let remote_addr = remote_ri
-        .body()
-        .addresses
-        .iter()
-        .find(|a| a.is_ntcp2() && a.published && !a.host.is_unspecified() && a.port != 0)
-        .expect("remote RI has no published NTCP2 address")
-        .clone();
-    let socket_addr = std::net::SocketAddr::new(remote_addr.host, remote_addr.port);
+    let socket_addr = std::env::var("UU_I2P_LIVE_NTCP2").ok().map_or_else(
+        || {
+            let remote_addr = remote_ri
+                .body()
+                .addresses
+                .iter()
+                .find(|a| a.is_ntcp2() && a.published && !a.host.is_unspecified() && a.port != 0)
+                .expect("remote RI has no published NTCP2 address (set UU_I2P_LIVE_NTCP2)")
+                .clone();
+            std::net::SocketAddr::new(remote_addr.host, remote_addr.port)
+        },
+        |explicit| {
+            explicit
+                .parse()
+                .expect("UU_I2P_LIVE_NTCP2 must be host:port")
+        },
+    );
     info!("will connect to {socket_addr}");
 
     // --- 2. Generate our own keys and RouterInfo -------------------------

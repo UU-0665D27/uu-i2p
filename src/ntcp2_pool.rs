@@ -53,7 +53,8 @@
 //!
 //! [`Ntcp2Pool::listen`] поднимает задачу-приёмник: `accept()` → проверка
 //! источника (`IsInReservedRange`, i2pd `NTCP2Server::HandleAccept`) →
-//! `Ntcp2Session::accept` с таймаутом `NTCP2_ESTABLISH_TIMEOUT` →
+//! `Ntcp2Session::accept` с таймаутом `NTCP2_ESTABLISH_TIMEOUT` → проверка
+//! RI из `SessionConfirmed` ([`check_session_confirmed_router_info`]) →
 //! [`Ntcp2Pool`]-сессия. Одна `pending`-сессия на IP, как у i2pd.
 //!
 //! ## Модель многозадачности
@@ -69,8 +70,11 @@
 //!
 //! - **Post-quantum варианты** (v3/4/5): `Ntcp2Session` отвечает
 //!   `Unsupported` на запрос ML-KEM — как i2pd с `ntcp2.version = 2`.
-//! - **Бан-лист и лимиты** (`NTCP2Server::m_PendingIncomingSessions` по
-//!   адресу у нас есть, общий `Transports::Ban` — нет).
+//! - **Проверка `SessionConfirmed`** — [`check_session_confirmed_router_info`]
+//!   (свежесть, версия, published host, `s=`); бан IP при подмене `s`
+//!   у опубликованного адреса. Не хватает только сверки «RI старее, чем
+//!   в netDb» с профилем `Duplicated` (`NTCP2.cpp:1078-1087`) — для неё
+//!   нужен доступ к netDb/профилям на уровне роутера.
 //! - **Reconnect при разрыве**: следующий `send_to` вернёт ошибку,
 //!   решение о переподключении — на роутере.
 
@@ -78,6 +82,9 @@ use crate::{
     IdentHash,
     error::{I2PError, Result},
     i2np_message::I2npMessage,
+    netdb::{
+        NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_EXPIRATION_TIMEOUT,
+    },
     ntcp2::{
         NTCP2_ESTABLISH_TIMEOUT_SECS, NTCP2_ROUTERINFO_RESEND_INTERVAL_SECS,
         NTCP2_ROUTERINFO_RESEND_INTERVAL_VARIANCE_SECS, NTCP2_TERMINATION_CHECK_TIMEOUT_SECS,
@@ -625,7 +632,34 @@ async fn run_listener(
             pending.lock().await.remove(&peer.ip());
             match session {
                 Ok(Ok(session)) => {
-                    debug!(%peer, "ntcp2 pool: входящая сессия установлена (Bob)");
+                    // i2pd (`NTCP2.cpp:1047-1119`): RI из `SessionConfirmed`
+                    // проверяется до регистрации сессии; при подмене `s` у
+                    // опубликованного адреса источник банится.
+                    let verified = session.remote_router_info().map_or(
+                        Err(I2PError::Malformed(
+                            "ntcp2 pool: SessionConfirmed без RouterInfo",
+                        )),
+                        |ri| {
+                            let key = session.remote_static_pub();
+                            let result = check_session_confirmed_router_info(ri, peer, key);
+                            if result.is_err() && published_static_key_mismatch(ri, peer, key) {
+                                warn!(
+                                    ip = %peer.ip(),
+                                    "ntcp2 pool: `s` не совпал с рукопожатием — баню адрес"
+                                );
+                                shared.ban.ban(peer.ip(), now_ms());
+                            }
+                            result
+                        },
+                    );
+                    let ident = match verified {
+                        Ok(ident) => ident,
+                        Err(error) => {
+                            debug!(%peer, %error, "ntcp2 pool: RouterInfo в SessionConfirmed отвергнут");
+                            return;
+                        }
+                    };
+                    debug!(%peer, ident = %ident.to_base64(), "ntcp2 pool: входящая сессия установлена (Bob)");
                     install_session(&shared, timers, session).await;
                 }
                 Ok(Err(error)) => {
@@ -647,6 +681,124 @@ const fn local_config<'a>(local: &'a Ntcp2Local, ri: &'a [u8]) -> Ntcp2LocalConf
         iv: *local.iv(),
         ri_bytes: ri,
         net_id: local.net_id(),
+    }
+}
+
+/// Признак «у собеседника опубликованный NTCP2-адрес, а `s` в его RI не
+/// совпал с ключом рукопожатия» — за это i2pd банит адрес источника
+/// (`NTCP2.cpp:1114-1119`).
+///
+/// Разбирает RI повторно: нужен только на пути ошибки
+/// [`check_session_confirmed_router_info`], поэтому публичен для тестов, а
+/// не как рабочий API пула.
+#[must_use]
+pub fn published_static_key_mismatch(
+    ri_bytes: &[u8],
+    remote: SocketAddr,
+    static_key: &[u8; 32],
+) -> bool {
+    let Ok(ri) = FullRouterInfo::from_buffer(ri_bytes) else {
+        return false;
+    };
+    let Some(addr) = ntcp2_address_of_family(&ri, remote.is_ipv6()) else {
+        return false;
+    };
+    addr.published && *addr.s.as_bytes() != *static_key
+}
+
+/// Проверяет `RouterInfo`, полученный в `SessionConfirmed` (ответчик).
+///
+/// Зеркалит проверки `NTCP2Session::ProcessSessionConfirmed`
+/// (`NTCP2.cpp:1047-1119`): подпись, свежесть (`timestamp`), версия,
+/// NTCP2-адрес семейства адреса соединения, совпадение опубликованного
+/// `host` с адресом, откуда пришло соединение, и `s=` со статическим
+/// ключом рукопожатия.
+///
+/// Возвращает `ident` собеседника. Неопубликованный адрес — нормальный
+/// случай для NAT: он проходит, если `s=` совпал.
+/// Проверка «RI старее, чем в netDb,
+/// и профиль помечен `Duplicated`» сюда не входит: для неё нужен профиль,
+/// её делает вызывающий с доступом к netDb (`NTCP2.cpp:1078-1087`).
+///
+/// Yggdrasil-адреса отдельно не разбираются: у нас нет их распознавания,
+/// поэтому для IPv6 сравниваются первые 8 байт (`/64`) — как i2pd для
+/// обычных адресов.
+///
+/// # Errors
+///
+/// [`I2PError::Malformed`] — RI не разбирается, подпись не сходится, RI
+/// слишком старый или из будущего, версия слишком старая (и нет `caps=O`),
+/// нет NTCP2-адреса нужного семейства, не совпали `host` или `s=`.
+pub fn check_session_confirmed_router_info(
+    ri_bytes: &[u8],
+    remote: SocketAddr,
+    static_key: &[u8; 32],
+) -> Result<IdentHash> {
+    let ri = FullRouterInfo::from_buffer(ri_bytes)?;
+    // i2pd проверяет подпись ещё при разборе RI (`ExtractRouterInfo` →
+    // конструктор `RouterInfo`); непроверяемый RI не пускается дальше.
+    ri.verify(ri_bytes)?;
+    let now = now_ms();
+    let ts = ri.body().timestamp;
+    if now > ts.saturating_add(millis(NETDB_MIN_EXPIRATION_TIMEOUT)) {
+        return Err(I2PError::Malformed(
+            "ntcp2 pool: RouterInfo in SessionConfirmed is too old",
+        ));
+    }
+    if ts > now.saturating_add(millis(NETDB_EXPIRATION_TIMEOUT_THRESHOLD)) {
+        return Err(I2PError::Malformed(
+            "ntcp2 pool: RouterInfo in SessionConfirmed is from the future",
+        ));
+    }
+    if ri.body().version.unwrap_or(0) < NETDB_MIN_ALLOWED_VERSION
+        && !ri.body().caps.is_high_bandwidth()
+    {
+        return Err(I2PError::Malformed(
+            "ntcp2 pool: RouterInfo version is too old",
+        ));
+    }
+    let addr = ntcp2_address_of_family(&ri, remote.is_ipv6()).ok_or(I2PError::Malformed(
+        "ntcp2 pool: no NTCP2 address of that family in remote RouterInfo",
+    ))?;
+    if addr.published && !published_host_matches(addr.host, remote.ip()) {
+        return Err(I2PError::Malformed(
+            "ntcp2 pool: published host mismatch (address spoofing?)",
+        ));
+    }
+    if *addr.s.as_bytes() != *static_key {
+        return Err(I2PError::Malformed(
+            "ntcp2 pool: static key mismatch in remote RouterInfo",
+        ));
+    }
+    Ok(*ri.ident_hash())
+}
+
+/// NTCP2-адрес того же семейства, что и соединение.
+///
+/// В i2pd: `GetNTCP2V4Address` для v4, `GetYggdrasilAddress` или
+/// `GetNTCP2V6Address` для v6 (`NTCP2.cpp:1090-1092`).
+fn ntcp2_address_of_family(
+    ri: &FullRouterInfo,
+    ipv6: bool,
+) -> Option<&crate::router_info_address::I2PAddress> {
+    if ipv6 {
+        ri.body().ntcp2_v6_address()
+    } else {
+        ri.body().ntcp2_v4_address()
+    }
+}
+
+/// Совпадает ли опубликованный host с адресом соединения.
+///
+/// IPv6 сравнивается по префиксу /64: адрес мог быть «temporary»
+/// (`NTCP2.cpp:1098-1102`).
+fn published_host_matches(published: IpAddr, remote: IpAddr) -> bool {
+    if published == remote {
+        return true;
+    }
+    match (published, remote) {
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.octets()[..8] == b.octets()[..8],
+        _ => false,
     }
 }
 

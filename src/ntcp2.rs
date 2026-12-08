@@ -2701,13 +2701,11 @@ impl Ntcp2Session {
         let alice_ri = FullRouterInfo::from_buffer(&confirmed_info.remote_router_info)?;
         let remote_ident_hash = *alice_ri.ident_hash().as_bytes();
         let remote_static_pub = confirmed_info.remote_static_pub;
-        // TODO(ban): остальные проверки `SessionConfirmed` как в i2pd —
-        // свежесть RI (не старше 90 минут, не в будущем больше 2 минут),
-        // версия >= 0.9.57 или high-bandwidth, опубликованный адрес
-        // == peer_addr() и `s` == `remote_static_pub` (`NTCP2.cpp:1047-1119`).
-        // Для SSU2 это уже есть в
-        // `ssu2_pool::check_session_confirmed_router_info`; при `s`-mismatch
-        // банить IP через `BanList`. Разбор — `notes/ban-reasons.md`.
+        // Проверки `SessionConfirmed` (свежесть, версия, published host,
+        // `s` == ключ рукопожатия) и бан при подмене `s` делает пул —
+        // `ntcp2_pool::check_session_confirmed_router_info`. Осталось:
+        // «RI старее, чем в netDb, и профиль Duplicated» (`NTCP2.cpp:1078-1087`),
+        // для этого нужен доступ к netDb/профилям (см. `notes/ban-reasons.md`).
 
         let data_phase = est.derive_data_phase(false);
         info!(
@@ -3115,11 +3113,12 @@ impl Ntcp2Session {
 
 // --- helpers -------------------------------------------------------------
 
-/// Ищет в `RouterInfo` опубликованный NTCP2-адрес (v4 или v6).
+/// Ищет в `RouterInfo` опубликованный NTCP2-адрес.
 ///
-/// Опубликованный — значит есть `host` (не unspecified) и ненулевой
-/// `port`. У неопубликованных адресов `host` = `0.0.0.0`, к ним
-/// подключиться нельзя.
+/// Alice нужен IV ответчика (`i`) для обфускации `SessionRequest`;
+/// у неопубликованного адреса его нет, поэтому i2pd для исходящих
+/// сессий берёт только опубликованный адрес
+/// (`Transports.cpp:618-627`, `GetPublishedNTCP2V4Address`).
 fn find_ntcp2_address(ri: &FullRouterInfo) -> Option<&I2PAddress> {
     ri.body()
         .addresses

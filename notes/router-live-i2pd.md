@@ -547,3 +547,33 @@ i2pd пишет `SSU2: Session with 127.0.0.1:… established`. В логе ст
 по сессии ни warning/error; единственный шум — `Destination: Can't
 publish LeaseSet, no more floodfills found` (в изолированном стенде
 флудфиллов нет, к нам не относится).
+
+## Публикация адресов стенда для NTCP2 (2026-12-08, 00:24 UTC)
+
+Для исходящего NTCP2 (Alice) нужен IV ответчика (`i` из опубликованного
+NTCP2-адреса): без него `SessionRequest` не обфусцировать. Стенд же
+запускался с `--nat`, поэтому i2pd не брал `address4` и писал в RI
+неопубликованный NTCP2 (`caps`, `s`, `v` без `i`) — наш тест падал с
+«no published NTCP2 address».
+
+Что изменено в стенде:
+
+- в `ssu2.conf` добавлен `nat = false` (при `nat = false` i2pd берёт
+  `address4`/`host` для внешнего адреса, `RouterContext.cpp:127-157`);
+- из `run-ssu2.sh` убран `--nat` (это `bool_switch`, `--nat=false` он не
+  принимает);
+- один раз удалён `datadir/router.info`: при старте i2pd переиспользует
+  сохранённый RI (`RouterContext.cpp:1201-1215`) и не пересобирает
+  адреса, поэтому одних правок конфига недостаточно.
+
+Теперь в RI стенда опубликованы и NTCP2 (`127.0.0.1:12346`, с `i`), и
+SSU2 (`127.0.0.1:12345`). Живые прогоны (2026-12-08, 00:25 UTC):
+
+- `tests/live_i2pd_ntcp2.rs` — зелёный: SessionRequest → SessionCreated →
+  SessionConfirmed → data phase, RI в обе стороны;
+- `tests/live_i2pd_ssu2.rs` — по-прежнему зелёный (опубликованный
+  SSU2-адрес проверку `published host == peer` проходит: 127.0.0.1).
+
+Заодно наш разбор RI приведён к i2pd: неопубликованный NTCP2-адрес
+(без `i`) больше не выбрасывается, а `published` для NTCP2 считается по
+наличию `i` — см. `notes/todo`, итерация 18.

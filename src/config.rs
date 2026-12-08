@@ -322,7 +322,7 @@ impl RouterConfig {
 
             let address = match ep.transport {
                 Transport::Ntcp2 => ep.advertise.map_or_else(
-                    || I2PAddress::ntcp2_unpublished(port, s, iv, is_v4, is_v6),
+                    || I2PAddress::ntcp2_unpublished(port, s, is_v4, is_v6),
                     |ip| I2PAddress::ntcp2_published(ip, port, s, iv),
                 ),
                 Transport::Ssu2 => ep.advertise.map_or_else(

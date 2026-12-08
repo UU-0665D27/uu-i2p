@@ -1241,48 +1241,46 @@ RI, флуд транзитных build-запросов (Java — коротк�
 
 ## Статус
 
-Записано; код не менялся, только `// TODO(ban)` в `Ntcp2Session::accept`
-(`src/ntcp2.rs`, после разбора RI из `SessionConfirmed`).
+Реализовано в `src/ntcp2_pool.rs`:
+`check_session_confirmed_router_info` + `published_static_key_mismatch`,
+вызов — в `run_listener` после `Ntcp2Session::accept` (ответчик, Bob):
 
-У SSU2 всё уже есть — `ssu2_pool::check_session_confirmed_router_info`:
-подпись, свежесть (90 мин / 2 мин в будущее), версия ≥ 0.9.57 или
-high-bandwidth, published host == peer IP, `s` == ключ рукопожатия; при
-`published` и mismatch — `BanList::ban` (i2pd `SSU2Session.cpp:1415-1420`).
+1. подпись RI (`FullRouterInfo::verify`);
+2. свежесть: не старше 90 минут (`NETDB_MIN_EXPIRATION_TIMEOUT`), не
+   в будущем больше 2 минут (`NETDB_EXPIRATION_TIMEOUT_THRESHOLD`);
+3. версия >= `NETDB_MIN_ALLOWED_VERSION` (0.9.57) или caps
+   high-bandwidth;
+4. NTCP2-адрес семейства соединения; published host == адрес источника
+   (IPv6 сравнивается по /64, как временный адрес);
+5. `s` == `remote_static_pub`; если адрес опубликован и `s` не сошёлся —
+   `BanList::ban(peer_ip)` (`NTCP2.cpp:1114-1119`).
 
-## Что доделать в NTCP2
+Тесты — `tests/ntcp2_pool.rs`: свежий RI, host mismatch (и допустимый
+неопубликованный адрес), `s` mismatch + признак бана, старый/будущий
+timestamp, старая версия с high-bandwidth и без, IPv6 /64. Live —
+`tests/live_i2pd_ntcp2.rs` (зелёный на стенде 245).
 
-В `Ntcp2Session::accept` сейчас после `process_session_confirmed` RI
-только парсится. Добавить те же проверки, что в `NTCP2.cpp:1047-1119`:
+Заодно приведён к i2pd разбор адресов RI (`RouterInfo.cpp:291-298,
+369-403, 1351, 1387-1394`):
+- NTCP2-адрес валиден и без `i` (так пишется неопубликованный);
+- `published` для NTCP2 = наличие `i` при явных `host`/`port`, а не
+  просто `host`+`port`;
+- при сериализации `host`/`i` пишутся только у опубликованного NTCP2;
+- `ntcp2_unpublished` больше не принимает IV: в wire-формате его нет.
 
-1. `now > ts + NETDB_MIN_EXPIRATION_TIMEOUT` (90 мин) → ошибка
-   `SessionConfirmed` (i2pd `eNTCP2Message3Error`);
-2. `ts > now + NETDB_EXPIRATION_TIMEOUT_THRESHOLD` (2 мин) → то же;
-3. `version < NETDB_MIN_ALLOWED_VERSION (0.9.57)` и не high-bandwidth →
-   `eNTCP2Banned` (`NTCP2.cpp:1058-1063`);
-4. published-адрес RI не равен `stream.peer_addr()` → `eNTCP2Banned`;
-   для IPv6 сравнение /64, для Yggdrasil — байты 1..8
-   (`NTCP2.cpp:1098-1112`);
-5. `addr.s` != `remote_static_pub` → `BanList::ban(peer_ip)` + разрыв
-   (`NTCP2.cpp:1114-1119`);
-6. «старый RI» (timestamp присланного RI старее, чем в netDb) при
-   `profile.IsDuplicated()` → `eNTCP2Banned` (`NTCP2.cpp:1078-1087`).
-
-Пункты 1-3 и 5 удобно вынести в общий хелпер рядом с
-`ssu2_pool::check_session_confirmed_router_info`, но у NTCP2 адрес
-берётся из конкретного `I2PAddress` (NTCP2), а не SSU2 — либо
-параметризовать выбор адреса, либо два тонких враппера.
-
-## Тесты (когда будет код)
-
-`tests/ntcp2_pool.rs` (или `tests/ntcp2.rs`): подделать RI с чужим
-`ts`/`version`/`s`/host и проверить отказ; для бана — `BanList` пул,
-который передаётся в `Ntcp2Pool::with_ban`.
+Следствие для стенда: чтобы NTCP2-адрес был опубликован (с `i`, без
+которого Alice не может собрать `SessionRequest`), в `ssu2.conf` добавлен
+`nat = false`, `run-ssu2.sh` больше не передаёт `--nat`, а старый
+`datadir/router.info` удалён один раз — иначе i2pd при старте
+переиспользует сохранённый RI и не пересобирает адреса
+(`RouterContext.cpp:1201-1215`).
 
 ## Grep-выражения
 
 ```sh
-grep -n "TODO(ban)" -A10 src/ntcp2.rs
+grep -n "check_session_confirmed_router_info\|published_static_key_mismatch" -B6 -A20 src/ntcp2_pool.rs
 grep -n "SessionConfirmed is too old\|is from the future\|version is too old\|published host mismatch\|static key mismatch" -B6 -A8 src/ssu2_pool.rs
+grep -n "has_i && host_is_public\|TransportStyle::Ntcp2 => has_s" -B6 -A8 src/router_info.rs
 grep -n "NETDB_MIN_EXPIRATION_TIMEOUT\|NETDB_EXPIRATION_TIMEOUT_THRESHOLD\|NETDB_MIN_ALLOWED_VERSION" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.hpp
 grep -n "Host mismatch\|Wrong static key\|eNTCP2Banned" -B8 -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NTCP2.cpp
 grep -n "AddBan\|IP_BAN_TIME" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.h /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp
@@ -1291,7 +1289,9 @@ grep -rn "BanList\|is_banned" src tests
 
 ## Остаётся
 
-- Реализовать пункты 1-6 и тесты.
+- Пункт 6: «старый RI» (timestamp присланного RI старее, чем в netDb)
+  при `profile.IsDuplicated()` → бан (`NTCP2.cpp:1078-1087`). Нужен
+  доступ к netDb/профилям на уровне роутера: хелпер пула его не имеет.
 - Проверить `RouterConfig`/`RouterContext`: публикуемый адрес должен
   совпадать с реальным внешним (NAT/UPnP), RI обновляться при смене
   IP (иначе п. 4 у собеседника срабатывает против нас).

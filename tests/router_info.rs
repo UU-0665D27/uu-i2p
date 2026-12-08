@@ -166,6 +166,36 @@ mod tests {
     }
 
     #[test]
+    fn parse_ntcp2_without_i_is_kept_as_unpublished() {
+        // Так выглядит неопубликованный NTCP2-адрес в RI реального i2pd
+        // (`RouterInfo.cpp:1367-1394`): только `caps`, `s`, `v`.
+        let mut props = Vec::new();
+        props.extend(param(b"caps", b"4"));
+        props.extend(param(b"s", zero_b64(32).as_bytes()));
+        props.extend(param(b"v", b"2"));
+        let mut addr_bytes = vec![0u8];
+        addr_bytes.extend_from_slice(&0u64.to_be_bytes());
+        addr_bytes.extend_from_slice(&lp(b"NTCP2"));
+        addr_bytes.extend_from_slice(&u16::try_from(props.len()).unwrap().to_be_bytes());
+        addr_bytes.extend_from_slice(&props);
+
+        let mut r = Reader::new(&addr_bytes);
+        let addr = parse_address(&mut r)
+            .unwrap()
+            .expect("NTCP2 без `i` — валидный неопубликованный адрес");
+        assert!(addr.is_ntcp2());
+        assert!(!addr.published);
+        assert!(addr.is_v4());
+        assert_eq!(addr.i.as_bytes(), &[0u8; 32]);
+
+        // И обратно: `i` для неопубликованного NTCP2 не пишется.
+        let bytes = serialize_address(&addr);
+        assert!(!bytes.windows(2).any(|w| w == b"i="));
+        let mut r = Reader::new(&bytes);
+        assert_eq!(parse_address(&mut r).unwrap().expect("valid"), addr);
+    }
+
+    #[test]
     fn parse_ssu2_with_introducer_golden() {
         // Хэш introducer'а — не нулевой, чтобы пройти проверку `i_h.is_zero()`.
         let intro_hash_bytes = [0x42u8; 32];
@@ -601,7 +631,6 @@ mod tests {
         roundtrip_addr(&I2PAddress::ntcp2_unpublished(
             0,
             I2PTag::from_array([0x33; 32]),
-            [0x44; 16],
             true,
             false,
         ));
@@ -612,7 +641,6 @@ mod tests {
         roundtrip_addr(&I2PAddress::ntcp2_unpublished(
             0,
             I2PTag::from_array([0x33; 32]),
-            [0x44; 16],
             true,
             true,
         ));

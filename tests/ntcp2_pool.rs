@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use tokio::net::{TcpListener, TcpStream};
     use uu_i2p::{
@@ -11,11 +11,47 @@ mod tests {
         i2np::I2npMessageType,
         i2np_message::I2npMessage,
         ntcp2::{Ntcp2Block, Ntcp2LocalConfig, Ntcp2Session, Ntcp2TerminationReason},
-        ntcp2_pool::Ntcp2Timers,
+        ntcp2_pool::{
+            Ntcp2Timers, check_session_confirmed_router_info, published_static_key_mismatch,
+        },
         private_keys::I2PPrivateKeys,
-        router_info::{FullRouterInfo, RouterInfo},
+        router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
         router_info_address::I2PAddress,
     };
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// RI с заданными timestamp/version/caps/host и static-ключом адреса.
+    fn ri_with(
+        keys: &I2PPrivateKeys,
+        static_pub: [u8; 32],
+        host: IpAddr,
+        timestamp: u64,
+        version: u32,
+        caps: &[u8],
+    ) -> Vec<u8> {
+        let tag = I2PTag::from_array(static_pub);
+        let addr = if host.is_unspecified() {
+            I2PAddress::ntcp2_unpublished(12345, tag, true, false)
+        } else {
+            I2PAddress::ntcp2_published(host, 12345, tag, [7u8; 16])
+        };
+        let body = RouterInfo::builder()
+            .timestamp(timestamp)
+            .add_address(addr)
+            .caps(RouterInfoCaps::parse(caps))
+            .version(version)
+            .net_id(2)
+            .build();
+        FullRouterInfo::from_keys(keys, body)
+            .unwrap()
+            .to_buffer()
+            .unwrap()
+    }
 
     struct Side {
         keys: I2PPrivateKeys,
@@ -48,7 +84,9 @@ mod tests {
                 ntcp2_iv,
             );
             let body = RouterInfo::builder()
-                .timestamp(1_700_000_000_000)
+                .timestamp(now_ms())
+                .version(971)
+                .net_id(2)
                 .add_address(addr)
                 .build();
             let ri_bytes = FullRouterInfo::from_keys(&keys, body)
@@ -656,5 +694,164 @@ mod tests {
             }
             other => panic!("expected RouterInfo, got {other:?}"),
         }
+    }
+
+    const REMOTE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5555);
+
+    #[test]
+    fn session_confirmed_ri_accepts_fresh_published_ri() {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let static_keys = I2PX25519Keys::generate();
+        let static_pub = *static_keys.public_key();
+        let ri = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            now_ms(),
+            971,
+            b"R",
+        );
+        let ident = check_session_confirmed_router_info(&ri, REMOTE, &static_pub).unwrap();
+        assert_eq!(&ident, keys.public().ident_hash());
+        assert!(!published_static_key_mismatch(&ri, REMOTE, &static_pub));
+    }
+
+    #[test]
+    fn session_confirmed_ri_rejects_published_host_mismatch() {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let static_pub = *I2PX25519Keys::generate().public_key();
+        let ri = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+            now_ms(),
+            971,
+            b"R",
+        );
+        assert!(
+            check_session_confirmed_router_info(&ri, REMOTE, &static_pub).is_err(),
+            "адрес в RI не совпадает с источником"
+        );
+        // Ключ тот же — это не повод банить.
+        assert!(!published_static_key_mismatch(&ri, REMOTE, &static_pub));
+
+        // Неопубликованный адрес (host unspecified) допустим: NAT.
+        let unpublished = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            now_ms(),
+            971,
+            b"R",
+        );
+        assert!(
+            check_session_confirmed_router_info(&unpublished, REMOTE, &static_pub).is_ok(),
+            "неопубликованный адрес — норма"
+        );
+    }
+
+    #[test]
+    fn session_confirmed_ri_rejects_static_key_mismatch_and_marks_ban() {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let handshake_key = *I2PX25519Keys::generate().public_key();
+        let ri_key = *I2PX25519Keys::generate().public_key();
+        let ri = ri_with(
+            &keys,
+            ri_key,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            now_ms(),
+            971,
+            b"R",
+        );
+        assert!(check_session_confirmed_router_info(&ri, REMOTE, &handshake_key).is_err());
+        assert!(
+            published_static_key_mismatch(&ri, REMOTE, &handshake_key),
+            "опубликованный адрес + чужой s = бан"
+        );
+    }
+
+    #[test]
+    fn session_confirmed_ri_rejects_stale_and_future_timestamps() {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let static_pub = *I2PX25519Keys::generate().public_key();
+        let now = now_ms();
+        let stale = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            now.saturating_sub(91 * 60 * 1000),
+            971,
+            b"R",
+        );
+        assert!(
+            check_session_confirmed_router_info(&stale, REMOTE, &static_pub).is_err(),
+            "RI старше 90 минут"
+        );
+        let future = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            now.saturating_add(3 * 60 * 1000),
+            971,
+            b"R",
+        );
+        assert!(
+            check_session_confirmed_router_info(&future, REMOTE, &static_pub).is_err(),
+            "RI из будущего больше чем на 2 минуты"
+        );
+    }
+
+    #[test]
+    fn session_confirmed_ri_version_needs_high_bandwidth() {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let static_pub = *I2PX25519Keys::generate().public_key();
+        let old = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            now_ms(),
+            956,
+            b"R",
+        );
+        assert!(
+            check_session_confirmed_router_info(&old, REMOTE, &static_pub).is_err(),
+            "0.9.56 без O — слишком старая версия"
+        );
+        let old_high = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            now_ms(),
+            956,
+            b"OR",
+        );
+        assert!(
+            check_session_confirmed_router_info(&old_high, REMOTE, &static_pub).is_ok(),
+            "high-bandwidth пропускается независимо от версии"
+        );
+    }
+
+    #[test]
+    fn session_confirmed_ipv6_compares_prefix() {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let static_pub = *I2PX25519Keys::generate().public_key();
+        let published: Ipv6Addr = "2001:db8:1:2::1".parse().unwrap();
+        let remote: Ipv6Addr = "2001:db8:1:2::99".parse().unwrap();
+        let ri = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V6(published),
+            now_ms(),
+            971,
+            b"R",
+        );
+        let peer = SocketAddr::new(IpAddr::V6(remote), 5555);
+        assert!(
+            check_session_confirmed_router_info(&ri, peer, &static_pub).is_ok(),
+            "тот же /64 — временный адрес допустим"
+        );
+        let other: Ipv6Addr = "2001:db8:1:3::1".parse().unwrap();
+        let peer = SocketAddr::new(IpAddr::V6(other), 5555);
+        assert!(check_session_confirmed_router_info(&ri, peer, &static_pub).is_err());
     }
 }

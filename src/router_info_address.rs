@@ -276,20 +276,16 @@ impl I2PAddress {
         }
     }
 
-    /// NTCP2, неопубликованный (только caps, без `host`).
+    /// NTCP2, неопубликованный (только `caps`, `s`, `v`, без `host` и `i`).
     ///
     /// `v4`/`v6` → какие семейства адрес поддерживает. i2pd пишет эти
-    /// биты в caps; `host` при этом unspecified.
+    /// биты в caps; `host` при этом unspecified, `i` не пишется вовсе
+    /// (`RouterInfo.cpp:1367-1394`), поэтому IV в такой адрес не входит.
+    /// Исходящую сессию на него и не строят: i2pd берёт для Alice только
+    /// опубликованный адрес (`Transports.cpp:618-627`).
     #[must_use]
-    pub fn ntcp2_unpublished(
-        port: u16,
-        static_key: I2PTag<32>,
-        iv: [u8; 16],
-        v4: bool,
-        v6: bool,
-    ) -> Self {
-        let mut i_bytes = [0u8; 32];
-        i_bytes[..16].copy_from_slice(&iv);
+    pub const fn ntcp2_unpublished(port: u16, static_key: I2PTag<32>, v4: bool, v6: bool) -> Self {
+        let i_bytes = [0u8; 32];
         let mut c = 0u8;
         if v4 {
             c |= caps::V4;

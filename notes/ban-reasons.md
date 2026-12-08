@@ -31,9 +31,8 @@
   `AddBan` + `Terminate` (`NTCP2.cpp:1114-1119`).
 - NTCP2: неопубликованный адрес не банится, но сессия рвётся.
 
-У нас SSU2-часть уже есть: `published_static_key_mismatch` +
-`BanList::ban` в `src/ssu2_pool.rs:~1659`. **NTCP2-части нет** — см.
-`notes/todo`, итерация 18.
+У нас есть обе части: `published_static_key_mismatch` + `BanList::ban`
+в `src/ssu2_pool.rs` и `src/ntcp2_pool.rs` (итерация 18).
 
 ### 2. Опубликованный адрес не совпадает с реальным
 
@@ -114,12 +113,13 @@ Java банит выходные узлы Tor. На нашей стороне н
 
 | проверка | SSU2 | NTCP2 |
 | --- | --- | --- |
-| подпись и разбор RI | `check_session_confirmed_router_info` | `FullRouterInfo::from_buffer` |
-| свежесть/будущее | есть | **нет** |
-| версия ≥ 0.9.57 | есть | **нет** |
-| published host == peer IP | есть | **нет** |
-| `s` == ключ рукопожатия | есть | **нет** |
-| бан IP при `s`-mismatch | есть (`BanList`) | **нет** |
+| подпись и разбор RI | `check_session_confirmed_router_info` | `check_session_confirmed_router_info` |
+| свежесть/будущее | есть | есть |
+| версия ≥ 0.9.57 | есть | есть |
+| published host == peer IP | есть | есть |
+| `s` == ключ рукопожатия | есть | есть |
+| бан IP при `s`-mismatch | есть (`BanList`) | есть (`BanList`) |
+| «старый RI» + `Duplicated` | **нет** (нужен netDb) | **нет** (нужен netDb) |
 
 ## Grep-выражения
 

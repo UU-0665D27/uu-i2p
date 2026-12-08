@@ -38,7 +38,7 @@ mod tests {
 
     #[test]
     fn ntcp2_unpublished_both_families() {
-        let addr = I2PAddress::ntcp2_unpublished(0, key(1), [0; 16], true, true);
+        let addr = I2PAddress::ntcp2_unpublished(0, key(1), true, true);
         assert!(!addr.published);
         assert!(addr.is_v4());
         assert!(addr.is_v6());
@@ -48,7 +48,7 @@ mod tests {
 
     #[test]
     fn ntcp2_unpublished_v4_only() {
-        let addr = I2PAddress::ntcp2_unpublished(0, key(1), [0; 16], true, false);
+        let addr = I2PAddress::ntcp2_unpublished(0, key(1), true, false);
         assert!(addr.is_v4());
         assert!(!addr.is_v6());
         assert_eq!(addr.caps, caps::V4);
@@ -57,7 +57,7 @@ mod tests {
     #[test]
     fn ntcp2_unpublished_neither_family() {
         // вырожденный, но валидный: caps = 0
-        let addr = I2PAddress::ntcp2_unpublished(0, key(1), [0; 16], false, false);
+        let addr = I2PAddress::ntcp2_unpublished(0, key(1), false, false);
         assert!(!addr.is_v4());
         assert!(!addr.is_v6());
         assert_eq!(addr.caps, 0);
@@ -193,7 +193,7 @@ mod tests {
     }
     #[test]
     fn same_subnet_unspecified_is_false() {
-        let a = I2PAddress::ntcp2_unpublished(0, key(1), [0; 16], true, false);
+        let a = I2PAddress::ntcp2_unpublished(0, key(1), true, false);
         let b = I2PAddress::ntcp2_published(ip("1.2.3.4"), 1, key(2), [0; 16]);
         assert!(!a.is_same_subnet(&b));
         assert!(!b.is_same_subnet(&a));
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn constructors_set_cost_per_i2pd() {
         let ntcp2_pub = I2PAddress::ntcp2_published(ip("1.2.3.4"), 1234, key(1), [0; 16]);
-        let ntcp2_unp = I2PAddress::ntcp2_unpublished(0, key(1), [0; 16], true, false);
+        let ntcp2_unp = I2PAddress::ntcp2_unpublished(0, key(1), true, false);
         let ssu2_pub = I2PAddress::ssu2_published(ip("1.2.3.4"), 5000, key(2), key(3));
         let ssu2_unp = I2PAddress::ssu2_unpublished(0, key(2), key(3), true, false);
         assert_eq!(ntcp2_pub.cost(), cost::NTCP2_PUBLISHED);
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn is_compatible_with_unpublished_uses_caps() {
-        let a = I2PAddress::ntcp2_unpublished(0, key(1), [0; 16], false, true);
+        let a = I2PAddress::ntcp2_unpublished(0, key(1), false, true);
         assert!(a.is_compatible_with(&ip("2001:db8::1")));
         assert!(!a.is_compatible_with(&ip("10.0.0.1")));
     }

@@ -583,7 +583,10 @@ pub fn parse_address(r: &mut Reader<'_>) -> Result<Option<I2PAddress>> {
     }
 
     let transport_ok = match transport_style {
-        TransportStyle::Ntcp2 => has_s && has_i,
+        // i2pd (`RouterInfo.cpp:369-373`): NTCP2-адресу достаточно
+        // валидного `s`; `i` необязателен — неопубликованный адрес
+        // пишется без него (только `caps`, `s`, `v`).
+        TransportStyle::Ntcp2 => has_s,
         TransportStyle::Ssu2 => has_s && has_i && is_v2,
         TransportStyle::Unknown => false,
     };
@@ -591,7 +594,17 @@ pub fn parse_address(r: &mut Reader<'_>) -> Result<Option<I2PAddress>> {
         return Ok(None);
     }
 
-    let published = host.is_some() && port != 0;
+    // `host` из `0.0.0.0`/`::` не делает адрес опубликованным: у i2pd
+    // такой host не проходит `isHost` (`RouterInfo.cpp:248-257`).
+    let host_is_public = host.is_some_and(|h| !h.is_unspecified());
+    let published = match transport_style {
+        // NTCP2: наличие `i` означает «опубликован», но без `host`/`port`
+        // i2pd всё равно сбрасывает флаг (`RouterInfo.cpp:382-390`).
+        TransportStyle::Ntcp2 => has_i && host_is_public && port != 0,
+        // SSU2: опубликован, если есть `host` и `port` (`RouterInfo.cpp:397-403`).
+        TransportStyle::Ssu2 => host_is_public && port != 0,
+        TransportStyle::Unknown => false,
+    };
     let ssu = (transport_style == TransportStyle::Ssu2).then_some(SsuExt { mtu, introducers });
 
     Ok(Some(I2PAddress {
@@ -654,16 +667,20 @@ pub fn serialize_address(addr: &I2PAddress) -> Vec<u8> {
         }
     }
 
-    // host — только если published и host задан
-    if addr.published && !addr.host.is_unspecified() {
+    // i2pd (`RouterInfo.cpp:1351`): `isPublished = published && host && port`.
+    let is_published = addr.published && !addr.host.is_unspecified() && addr.port != 0;
+
+    // host — только у опубликованного адреса с явным host.
+    if is_published {
         props.extend(param(b"host", addr.host.to_string().as_bytes()));
     }
 
-    // i — всегда
+    // i — у опубликованного NTCP2 (это и есть признак «опубликован»
+    // при разборе) и у любого SSU2 (`RouterInfo.cpp:1387-1394`).
     let i_str = match addr.transport_style {
-        TransportStyle::Ntcp2 => base64::encode(&addr.i.as_bytes()[..16]),
+        TransportStyle::Ntcp2 if is_published => base64::encode(&addr.i.as_bytes()[..16]),
         TransportStyle::Ssu2 => base64::encode(addr.i.as_bytes()),
-        TransportStyle::Unknown => String::new(),
+        _ => String::new(),
     };
     if !i_str.is_empty() {
         props.extend(param(b"i", i_str.as_bytes()));
