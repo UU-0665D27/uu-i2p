@@ -126,7 +126,7 @@ pub use router::{
     RI_PUBLISH_MAX_EXCLUDED, RI_PUBLISH_TARGETS, Router, RouterObserver, RouterPolicy, SystemClock,
     TICK_INTERVAL_MS, TransportEvent, TransportPool,
 };
-pub use router_context::{RouterContext, StoreHandling};
+pub use router_context::{RouterContext, StoreHandling, TunnelDataHandling};
 pub use router_info::{
     Congestion, MAX_RI_BUFFER_SIZE, RouterInfo, RouterInfoCaps, extract_param, extract_string,
 };
@@ -155,8 +155,8 @@ pub use tunnel_messages::{TunnelDataBody, TunnelGatewayBody, TunnelTestBody};
 pub use tunnel_participating::{
     BUILD_RET_EXPIRED, BUILD_RET_NO_NEXT_TUNNEL_IDREQ, BUILD_RET_NO_TUNNEL_IDREQ,
     BUILD_RET_TUNNEL_ID_EXISTS, BuildHandling, BuildNext, DEFAULT_AVAILABLE_BANDWIDTH_KB,
-    MAX_PARTICIPATING_TUNNELS, ParticipatingTunnel, TunnelDataAction, TunnelParticipation,
-    TunnelRole, build_reply_message, build_request_message,
+    MAX_PARTICIPATING_TUNNELS, ParticipatingTunnel, TunnelDataAction, TunnelGatewayAction,
+    TunnelParticipation, TunnelRole, build_reply_message, build_request_message,
 };
 pub use tunnel_peer_selector::NetDbPeerSelector;
 pub use tunnel_pool::{

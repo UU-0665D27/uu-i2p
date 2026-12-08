@@ -1371,3 +1371,84 @@ grep -n "GetRandomRouter\|SelectNextHop" -A60 /home/u_uu/Documents/o/code/c/I2PD
   не напрямую первому хопу.
 - `TunnelTest`, `Delivery::Tunnel`/`Delivery::Router`,
   `TunnelGateway`, публикация LeaseSet из пула.
+
+---
+
+# Итерация 2026-12-08 (20): доставка из туннелей и TunnelGateway
+
+## Откуда
+
+`TunnelData` уже доходил до конца: транзитный хоп пересылал, endpoint
+собирал фрагменты, но `Delivery::Router`/`Delivery::Tunnel` в роутере
+только логировались, `TunnelGateway` (type 19) вообще не разбирался, а
+`TunnelData` для **своего** входящего туннеля не находил адресата:
+`Router::handle_tunnel_data` смотрел только в `TunnelParticipation`
+(чужие туннели), не в `TunnelPool`.
+
+## Что делаем
+
+По i2pd:
+
+- `TunnelEndpoint::FlushI2NPMsgs` (`TunnelEndpoint.cpp:334-353`):
+  - `Delivery::Local` → `HandleI2NPMessage` (локальная обработка);
+  - `Delivery::Router` → `transports.SendMessage(hash, msg)`;
+  - `Delivery::Tunnel` → `TunnelGateway{tunnel_id, msg}` роутеру `hash`;
+  - `Router`/`Tunnel` допустимы только на **исходящем** туннеле
+    (`!m_IsInbound`); из входящего — дроп (утечка).
+- `Tunnels::HandleTunnelGatewayMsg` (`Tunnel.cpp:721-742`):
+  `TunnelGateway` кладёт вложенный I2NP в gateway-буфер туннеля
+  (`TransitTunnelGateway::SendTunnelDataMsg`, `TransitTunnel.cpp:88-96`)
+  с доставкой `Local` и шлёт `TunnelData` следующему хопу.
+- `Tunnels::Run` (`Tunnel.cpp:652-662`): `GetTunnel` ищет и свои
+  входящие туннели, поэтому `InboundTunnel::HandleTunnelDataMsg`
+  (`Tunnel.cpp:294-311`) снимает все слои и доставляет локально.
+- `TransitTunnel::HandleTunnelDataMsg` для IBGW: «Incoming tunnel message
+  is not supported» — gateway не принимает `TunnelData`.
+
+У нас: `RouterContext::handle_tunnel_data` сначала пробует пул
+(свой входящий), потом участие; новые
+`TunnelDataHandling::{Inbound,OutboundEndpoint}` и
+`TunnelGatewayAction`; `TunnelPool::handle_tunnel_data` с
+`FragmentReassembler` на туннель; `Router::send_to_peer`
+(дозвон по RI из netDb, как `Transports::SendMessage`);
+`OutboundTunnel::wrap_blocks`/`wrap_block` для произвольной доставки.
+
+Заодно закрыт разрыв из итерации 19: ответ на build-запрос
+**входящего** туннеля приходит типом `ShortTunnelBuild` (последний хоп
+не endpoint построения и пересылает тело создателю,
+`Tunnels::HandleShortTunnelBuildMsg`, `Tunnel.cpp:744-763`).
+`Router::handle_short_tunnel_build` теперь сначала ищет свой ожидающий
+входящий по `msg_id` ([`RouterContext::handle_inbound_tunnel_build`]) и
+только потом пытается принять запись как транзитный хоп. Раньше
+входящий туннель пула не мог стать `Established` через роутер вообще,
+а значит не строились и исходящие (им нужен reply-туннель).
+
+## Grep-выражения
+
+```sh
+grep -n "enum TunnelDataHandling\|fn handle_tunnel_data\|fn handle_tunnel_gateway" -B8 -A40 src/router_context.rs
+grep -n "enum TunnelGatewayAction\|fn handle_tunnel_gateway" -B8 -A45 src/tunnel_participating.rs
+grep -n "fn handle_tunnel_data" -B10 -A35 src/tunnel_pool.rs
+grep -n "fn send_to_peer\|fn handle_tunnel_data\|fn handle_tunnel_gateway\|Delivery::Tunnel" -B6 -A30 src/router.rs
+grep -n "fn handle_inbound_tunnel_build\|fn handle_short_tunnel_build" -B8 -A30 src/router_context.rs src/router.rs
+grep -n "fn wrap_blocks\|fn wrap_block\|fn wrap" -B6 -A30 src/outbound_tunnel.rs
+grep -n "eDeliveryTypeTunnel\|eDeliveryTypeRouter\|HandleTunnelGatewayMsg" -B12 -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/TunnelEndpoint.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.cpp
+```
+
+## Остаётся
+
+- Ответ на build-запрос endpoint'а сейчас уходит **напрямую**
+  `ShortTunnelBuildReply` (так проходит тест), а i2pd оборачивает его в
+  ECIES-garlic (`RGarlicKeyAndTag` из записи endpoint'а) и
+  `TunnelGateway` к IBGW reply-туннеля
+  (`TransitTunnel.cpp:463-489`). Для этого нужно: держать
+  `RecordKeys.garlic` в `ParticipatingTunnel` и регистрировать тот же
+  ключ/тег в `EciesGarlicDestination` создателя
+  (`SubmitECIESx25519Key`, `RouterContext.cpp:1340-1358`) — сейчас
+  `build_short_tunnel_request` выводит garlic-ключ, но никуда его не
+  сохраняет.
+- `TunnelTest`: тест-сообщение надо заворачивать в ECIES-garlic к своему
+  destination (`TunnelPool.cpp:455-467`), у нас destination-слой ещё не
+  готов.
+- Отправка своего трафика в исходящий туннель (gateway-сторона
+  destination'а) и публикация `LeaseSet` из пула.

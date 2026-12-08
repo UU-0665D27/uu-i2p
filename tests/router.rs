@@ -23,13 +23,14 @@ use std::{
 };
 
 use rand::SeedableRng;
+use rand::rngs::StdRng;
 use tokio::sync::{mpsc, oneshot};
 use uu_i2p::{
     AeadChaCha20Poly1305, Clock, DatabaseLookup, DatabaseSearchReply, DatabaseStore,
     DeliveryStatus, EciesDelivery, EciesGarlicClove, EncryptedReply, GarlicBlock, GarlicBody,
     I2PError, I2PTag, I2PX25519Keys, I2npBody, I2npMessage, I2npMessageType, IdentHash, LookupType,
-    RI_PUBLISH_MAX_EXCLUDED, ReplyInstruction, Result, Router, RouterConfig, RouterContext,
-    RouterObserver, RouterPolicy, StoreHandling, TransportEvent, TransportPool,
+    OutboundTunnel, RI_PUBLISH_MAX_EXCLUDED, ReplyInstruction, Result, Router, RouterConfig,
+    RouterContext, RouterObserver, RouterPolicy, StoreHandling, TransportEvent, TransportPool,
     config::Transport,
     parse_blocks,
     private_keys::I2PPrivateKeys,
@@ -37,8 +38,8 @@ use uu_i2p::{
     router_info_address::I2PAddress,
     short_tunnel_build::ShortTunnelBuildBody,
     tunnel_build_crypto::{RecordKeys, encrypt_short_request, request_for_hop},
-    tunnel_config::TunnelHopConfig,
-    tunnel_fragments::build_plain_tunnel_message,
+    tunnel_config::{TunnelConfig, TunnelHopConfig},
+    tunnel_fragments::{Delivery, TunnelMessageBlock, build_plain_tunnel_message},
     tunnel_layer::TunnelDecryption,
     tunnel_messages::{TunnelDataBody, TunnelGatewayBody},
     tunnel_participating::build_request_message,
@@ -1922,4 +1923,141 @@ async fn router_short_tunnel_build_reply_unknown_is_ignored() {
         .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), message)
         .await
         .expect("reply handled");
+}
+
+/// Контекст роутера вместе с его статическим X25519-ключом.
+///
+/// Тесты, которые сами собирают build-запись, должны зашифровать её на
+/// тот же router encryption key, что у `RouterContext`
+/// (`ecies_static`, `RouterContext.cpp`).
+fn router_static_context() -> (RouterContext, IdentHash, I2PX25519Keys) {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let private: [u8; 32] = keys
+        .crypto_private()
+        .try_into()
+        .expect("x25519 private is 32 bytes");
+    let static_keys = I2PX25519Keys::from_private(&private, None);
+    let cfg = RouterConfig::builder()
+        .keys(keys)
+        .ntcp2_keys(I2PX25519Keys::generate(), [0x42; 16])
+        .ssu2_intro_key([0x33; 32])
+        .listen_ssu2_published(
+            "127.0.0.1:9999".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .allow_reserved_advertise(true)
+        .build()
+        .expect("config");
+    let ctx = RouterContext::new(cfg).expect("ctx");
+    let ident = *ctx.own_ident_hash();
+    (ctx, ident, static_keys)
+}
+
+/// `OBEP` чужого исходящего туннеля: `Delivery::Router` уходит роутеру
+/// напрямую, `Delivery::Tunnel` — через его gateway, `Local` — себе.
+///
+/// Как `TunnelEndpoint::FlushI2NPMsgs` (`TunnelEndpoint.cpp:334-353`).
+#[tokio::test]
+async fn outbound_endpoint_delivers_router_and_tunnel() {
+    const REPLY_MSG_ID: u32 = 0xDEAD_BEEF;
+    const GATEWAY_TUNNEL_ID: u32 = 0x1234;
+    // Запись build живёт 10 минут: время запроса — текущее время роутера.
+    let request_minutes = u32::try_from(NOW_MS / 60_000).expect("minutes");
+
+    let clock = FakeClock::new(NOW_MS);
+    let (mut ctx, our_ident, static_keys) = router_static_context();
+    // Получатель `Router`/`Tunnel`-доставки: его RI нужен, чтобы
+    // `send_to_peer` дозвонился (i2pd `Transports::SendMessage`).
+    let (peer, peer_bytes) = foreign_ri(false);
+    ctx.netdb_mut()
+        .insert(FullRouterInfo::from_buffer(&peer_bytes).expect("peer ri"));
+    // Этот RI придёт `Local`-доставкой.
+    let (stored_ident, stored_bytes) = foreign_ri(false);
+
+    let (mut router, observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    // Чужой создатель строит 1-хоповый исходящий туннель, endpoint — мы.
+    let creator = IdentHash::from_array([0xCC; 32]);
+    let mut rng = StdRng::seed_from_u64(31);
+    let config =
+        TunnelConfig::outbound(&[our_ident], GATEWAY_TUNNEL_ID, creator, &mut rng).expect("config");
+    let mut tunnel =
+        OutboundTunnel::new(config, vec![*static_keys.public_key()], creator).expect("tunnel");
+    let built = tunnel
+        .build(REPLY_MSG_ID, request_minutes, &mut rng)
+        .expect("build");
+    let request = build_request_message(0x1234_5678, &built.body).expect("request");
+    router
+        .handle_message(Transport::Ssu2, &creator, request)
+        .await
+        .expect("build request");
+
+    let sent = fake.take_sent();
+    assert_eq!(sent.len(), 1, "endpoint отвечает создателю");
+    assert_eq!(sent[0].0, creator);
+    assert_eq!(
+        sent[0].1.message_type(),
+        I2npMessageType::ShortTunnelBuildReply
+    );
+    assert!(
+        router
+            .context()
+            .tunnels()
+            .tunnel(tunnel.first_hop().unwrap().tunnel_id)
+            .is_some(),
+        "участие должно быть принято"
+    );
+
+    // Три блока в одной посылке: local store, Router, Tunnel.
+    let local = store_message(stored_ident, &stored_bytes);
+    let to_router = I2npMessage::new(I2npMessageType::Data, vec![1, 2, 3])
+        .to_buffer()
+        .expect("i2np");
+    let to_tunnel = I2npMessage::new(I2npMessageType::Data, vec![4, 5, 6])
+        .to_buffer()
+        .expect("i2np");
+    let blocks = [
+        TunnelMessageBlock {
+            delivery: Delivery::Local,
+            message: local.to_buffer().expect("store"),
+        },
+        TunnelMessageBlock {
+            delivery: Delivery::Router { hash: peer },
+            message: to_router,
+        },
+        TunnelMessageBlock {
+            delivery: Delivery::Tunnel {
+                tunnel_id: GATEWAY_TUNNEL_ID,
+                hash: peer,
+            },
+            message: to_tunnel.clone(),
+        },
+    ];
+    let bodies = tunnel.wrap_blocks(&blocks, &mut rng).expect("wrap");
+    assert_eq!(bodies.len(), 1, "блоки влезают в одно TunnelData");
+    let message = I2npMessage::new(I2npMessageType::TunnelData, bodies[0].to_buffer());
+    router
+        .handle_message(Transport::Ssu2, &creator, message)
+        .await
+        .expect("tunnel data");
+
+    // `Router` — дозвон и сообщение как есть; `Tunnel` — `TunnelGateway`.
+    assert!(
+        fake.connects().contains(&(peer, None)),
+        "send_to_peer дозванивается по RI"
+    );
+    let sent = fake.take_sent();
+    assert_eq!(sent.len(), 2);
+    // `Local` обработан нами.
+    assert!(router.context().netdb().contains(&stored_ident));
+    assert_eq!(*observer.stored.lock().unwrap(), vec![stored_ident]);
+    assert_eq!(sent[0].0, peer);
+    assert_eq!(sent[0].1.message_type(), I2npMessageType::Data);
+    assert_eq!(sent[0].1.payload(), [1, 2, 3]);
+    assert_eq!(sent[1].0, peer);
+    assert_eq!(sent[1].1.message_type(), I2npMessageType::TunnelGateway);
+    let gateway = TunnelGatewayBody::from_buffer(sent[1].1.payload()).expect("gateway");
+    assert_eq!(gateway.tunnel_id, GATEWAY_TUNNEL_ID);
+    assert_eq!(gateway.data, to_tunnel);
 }

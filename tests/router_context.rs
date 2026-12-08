@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use uu_i2p::{
     DatabaseLookup, DatabaseSearchReply, DatabaseStore, I2PError, I2PTag, I2PX25519Keys,
     I2npMessage, IdentHash, Lease, LeaseSet2, RouterConfig, RouterContext, StoreHandling,
-    StoreType,
+    StoreType, TunnelDataHandling,
     ecies_destination::EciesGarlicDestination,
     garlic_body::GarlicBody,
     i2np::I2npMessageType,
@@ -16,6 +16,7 @@ use uu_i2p::{
     router_info_address::I2PAddress,
     short_tunnel_build::ShortTunnelBuildBody,
     timestamp::date_string,
+    tunnel_messages::TunnelDataBody,
     tunnel_pool::{TunnelPoolConfig, TunnelReplyOutcome},
 };
 
@@ -1754,4 +1755,41 @@ fn unknown_build_reply_is_unknown() {
         .handle_tunnel_build_reply(0xDEAD_BEEF, &mut body)
         .expect("reply");
     assert_eq!(outcome, TunnelReplyOutcome::Unknown);
+}
+
+/// Ответ на неизвестный build-запрос **входящего** туннеля — тоже
+/// `Unknown`, и тело не меняется: вызывающий обработает сообщение как
+/// транзитное.
+#[test]
+fn unknown_inbound_build_reply_is_unknown_and_untouched() {
+    let mut ctx = published_ssu2_ctx();
+    ctx.enable_tunnel_pool(TunnelPoolConfig::new(2, 2, 1, 1, 0, 0));
+    let mut body = ShortTunnelBuildBody::new(vec![]).expect("empty body");
+    let before = body.clone();
+    let outcome = ctx
+        .handle_inbound_tunnel_build(0xDEAD_BEEF, &mut body)
+        .expect("reply");
+    assert_eq!(outcome, TunnelReplyOutcome::Unknown);
+    assert_eq!(body, before);
+}
+
+/// `TunnelData`/`TunnelGateway` для туннеля, которого у нас нет.
+#[test]
+fn tunnel_messages_for_unknown_tunnel_are_dropped() {
+    let mut ctx = published_ssu2_ctx();
+    let msg = TunnelDataBody {
+        tunnel_id: 0xAAAA,
+        iv: [0; 16],
+        encrypted: Box::new([0; 1008]),
+    };
+    assert_eq!(
+        ctx.handle_tunnel_data(&msg, 1_700_000_000_000)
+            .expect("data"),
+        TunnelDataHandling::Unknown
+    );
+    assert!(
+        ctx.handle_tunnel_gateway(0xAAAA, vec![1, 2, 3])
+            .expect("gateway")
+            .is_none()
+    );
 }

@@ -7,10 +7,13 @@ mod tests {
 
     use rand::{SeedableRng, rngs::StdRng};
     use uu_i2p::{
-        BuildHandling, BuildNext, HopRequest, I2PX25519Keys, IdentHash, RouterPeer,
-        ShortTunnelBuildBody, TunnelBuildRequest, TunnelDirection, TunnelKey, TunnelParticipation,
-        TunnelPeerSelector, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome, TunnelState,
+        BuildHandling, BuildNext, HopRequest, I2PX25519Keys, I2npMessage, I2npMessageType,
+        IdentHash, RouterPeer, ShortTunnelBuildBody, TunnelBuildRequest, TunnelDirection,
+        TunnelKey, TunnelParticipation, TunnelPeerSelector, TunnelPool, TunnelPoolConfig,
+        TunnelReplyOutcome, TunnelState,
         tunnel_config::TunnelHopConfig,
+        tunnel_fragments::{Delivery, build_plain_tunnel_message},
+        tunnel_layer::TunnelEncryption,
     };
 
     /// Время в секундах: минута `1_000_000` (удобно для build-записей).
@@ -202,6 +205,54 @@ mod tests {
             pool.handle_reply(0xFFFF_FFFF, &mut empty).unwrap(),
             TunnelReplyOutcome::Unknown
         );
+    }
+
+    #[test]
+    fn established_inbound_accepts_its_tunnel_data() {
+        let mut pool = pool(TunnelPoolConfig::new(2, 0, 1, 0, 0, 0), 2);
+        let mut fakes = Fakes::new(4, NOW);
+        let selector = fakes.selector();
+        let requests = pool.create_tunnels(NOW, &selector);
+        assert_eq!(requests.len(), 1);
+        let key = establish(&mut pool, &mut fakes, &requests[0]);
+        let hops = hops_of(&pool, key);
+        let our_tunnel = pool.inbound(key).unwrap().tunnel_id();
+
+        // I2NP-сообщение с локальной доставкой: флаг 0, длина, payload.
+        let i2np = I2npMessage::new(I2npMessageType::Data, vec![1, 2, 3, 4])
+            .to_buffer()
+            .unwrap();
+        let mut fragment = vec![0x00];
+        fragment.extend_from_slice(&u16::try_from(i2np.len()).unwrap().to_be_bytes());
+        fragment.extend_from_slice(&i2np);
+        let mut rng = StdRng::seed_from_u64(8);
+        let mut wire = build_plain_tunnel_message(&fragment, &mut rng).unwrap();
+
+        // Хопы накладывают слои по пути: gateway первым, последний —
+        // снаружи; владелец снимает их в обратном порядке.
+        for hop in &hops {
+            wire = TunnelEncryption::new(&hop.layer_key, &hop.iv_key)
+                .encrypt_tunnel_data(&wire)
+                .unwrap();
+        }
+        wire.tunnel_id = our_tunnel;
+
+        let now_ms = NOW * 1000;
+        let blocks = pool
+            .handle_tunnel_data(&wire, now_ms)
+            .unwrap()
+            .expect("свой входящий туннель найден");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].delivery, Delivery::Local);
+        assert_eq!(blocks[0].message, i2np);
+
+        // Чужой/неизвестный id (в том числе id первого хопа) — не наш.
+        let mut foreign = wire.clone();
+        foreign.tunnel_id = hops[0].tunnel_id;
+        assert!(pool.handle_tunnel_data(&foreign, now_ms).unwrap().is_none());
+        let mut unknown = wire;
+        unknown.tunnel_id ^= 0xFFFF_FFFF;
+        assert!(pool.handle_tunnel_data(&unknown, now_ms).unwrap().is_none());
     }
 
     #[test]

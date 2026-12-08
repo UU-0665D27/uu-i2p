@@ -48,6 +48,22 @@
 //! Хоп помнит `send_msg_id` из своей записи — он становится `msg_id`
 //! пересылаемого сообщения (так же в `TransitTunnel.cpp:495`).
 //!
+//! ## `TunnelGateway` и `TunnelData`
+//!
+//! Роль решает, что делает туннель с сообщениями (`TransitTunnel.cpp`):
+//!
+//! - [`TunnelRole::Transit`] — только `TunnelData`, снимает слой и
+//!   пересылает следующему хопу;
+//! - [`TunnelRole::OutboundEndpoint`] (`OBEP` чужого исходящего) —
+//!   снимает последний слой и отдаёт собранные блоки вызывающему
+//!   ([`TunnelDataAction::Delivered`]); типы доставки `Local`/`Router`/
+//!   `Tunnel` разбирает `Router`;
+//! - [`TunnelRole::InboundGateway`] (`IBGW`, вход в чужой входящий) —
+//!   принимает `TunnelGateway`, кладёт вложенный I2NP в gateway-буфер и
+//!   шлёт `TunnelData` следующему ([`TunnelGatewayAction`]). `TunnelData`
+//!   на IBGW прийти не может, i2pd такой случай отвергает
+//!   (`TransitTunnel::HandleTunnelDataMsg`).
+//!
 //! ## Чего здесь нет
 //!
 //! - variable (длинного) построения — только short;
@@ -66,6 +82,7 @@
 
 use std::collections::HashMap;
 
+use rand::Rng;
 use tracing::{debug, trace};
 
 use crate::crypto::I2PX25519Keys;
@@ -79,7 +96,8 @@ use crate::tunnel_build_record::{
     BuildOptions, BuildRetCode, OPTION_AVAILABLE_BANDWIDTH, ShortBuildRequestRecord,
     ShortBuildResponseRecord,
 };
-use crate::tunnel_fragments::TunnelMessageBlock;
+use crate::tunnel_fragments::{Delivery, TunnelMessageBlock};
+use crate::tunnel_gateway::TunnelGatewayBuffer;
 use crate::tunnel_layer::TunnelEncryption;
 use crate::tunnel_messages::TunnelDataBody;
 use crate::tunnel_reassembly::FragmentReassembler;
@@ -147,10 +165,34 @@ pub enum TunnelDataAction {
         /// Готовое I2NP-сообщение с `TunnelData`.
         message: I2npMessage,
     },
-    /// Gateway/endpoint: сообщения собраны и адресованы нам.
+    /// `OBEP` чужого исходящего туннеля: сообщения собраны.
+    ///
+    /// Допустимы все типы доставки (`Local`/`Router`/`Tunnel`) — как
+    /// `TunnelEndpoint (false)` в `TunnelEndpoint.cpp:334-353`.
     Delivered(Vec<TunnelMessageBlock>),
     /// Фрагменты ждут продолжения.
     Pending,
+}
+
+/// Что делать с принятым `TunnelGateway`.
+///
+/// `TunnelGateway` приходит на `IBGW` — первый хоп чужого входящего
+/// туннеля. `Tunnels::HandleTunnelGatewayMsg` (`Tunnel.cpp:721-742`)
+/// достаёт вложенный I2NP и отдаёт его `TunnelGatewayBuffer`'у хопа
+/// (`TransitTunnelGateway::SendTunnelDataMsg`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelGatewayAction {
+    /// Туннель наш, но мы в нём не gateway (`TransitTunnel::
+    /// SendTunnelDataMsg`: «We are not a gateway»).
+    NotGateway,
+    /// Вложенное сообщение упаковано в `TunnelData` — отправить
+    /// следующему хопу.
+    Forward {
+        /// Следующий хоп.
+        ident: IdentHash,
+        /// Готовые `TunnelData` (сообщение могло не влезть в одно).
+        messages: Vec<I2npMessage>,
+    },
 }
 
 /// Куда уходит build-сообщение после обработки нашим хопом.
@@ -221,6 +263,8 @@ pub struct ParticipatingTunnel {
     expires_ms: u64,
     encryption: TunnelEncryption,
     reassembler: FragmentReassembler,
+    /// Буфер gateway'я: только у [`TunnelRole::InboundGateway`].
+    gateway: Option<TunnelGatewayBuffer>,
 }
 
 impl ParticipatingTunnel {
@@ -245,6 +289,7 @@ impl ParticipatingTunnel {
             expires_ms: tunnel_expiry_ms(request),
             encryption: TunnelEncryption::new(&keys.layer_key, &keys.iv_key),
             reassembler: FragmentReassembler::new(),
+            gateway: (role == TunnelRole::InboundGateway).then(TunnelGatewayBuffer::new),
         }
     }
 
@@ -318,13 +363,17 @@ impl ParticipatingTunnel {
     ///
     /// Для всех ролей сначала снимается наш слой. Дальше:
     /// транзитный хоп накладывает слой заново и подставляет
-    /// `next_tunnel`, gateway и endpoint собирают фрагменты в
-    /// I2NP-сообщения.
+    /// `next_tunnel`, endpoint собирает фрагменты в I2NP-сообщения.
+    /// Gateway `TunnelData` не принимает: сообщения в чужой входящий
+    /// туннель приходят к нему как `TunnelGateway`
+    /// (`TransitTunnel::HandleTunnelDataMsg`: «Incoming tunnel message is
+    /// not supported»).
     ///
     /// # Errors
     ///
     /// Ошибки AES-слоя и разбора tunnel-сообщения
-    /// (контрольная сумма, нулевой разделитель).
+    /// (контрольная сумма, нулевой разделитель); [`I2PError::Malformed`],
+    /// если `TunnelData` пришёл на gateway.
     pub fn handle_tunnel_data(
         &mut self,
         msg: &TunnelDataBody,
@@ -332,6 +381,11 @@ impl ParticipatingTunnel {
     ) -> Result<TunnelDataAction> {
         if msg.tunnel_id != self.receive_tunnel {
             return Err(I2PError::Malformed("tunnel data: wrong receive tunnel"));
+        }
+        if self.role == TunnelRole::InboundGateway {
+            return Err(I2PError::Malformed(
+                "tunnel data: gateway receives TunnelGateway, not TunnelData",
+            ));
         }
         let plain = self.encryption.encrypt_tunnel_data(msg)?;
         if self.role.re_encrypts() {
@@ -367,6 +421,52 @@ impl ParticipatingTunnel {
                 Ok(TunnelDataAction::Delivered(blocks))
             }
         }
+    }
+
+    /// Кладёт I2NP-сообщение из `TunnelGateway` в туннель.
+    ///
+    /// Соответствует `TransitTunnelGateway::SendTunnelDataMsg` +
+    /// `TunnelGateway::SendBuffer` (`TransitTunnel.cpp:88-96`): блок с
+    /// доставкой `Local` уходит в gateway-буфер, готовые
+    /// tunnel-сообщения шифруются нашим слоем и адресуются
+    /// `next_tunnel`.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки упаковки [`TunnelGatewayBuffer::put_message`] и
+    /// [`TunnelGatewayBuffer::flush`]; на не-gateway — не ошибка, а
+    /// [`TunnelGatewayAction::NotGateway`].
+    pub fn handle_tunnel_gateway(
+        &mut self,
+        data: Vec<u8>,
+        rng: &mut impl Rng,
+    ) -> Result<TunnelGatewayAction> {
+        let Some(gateway) = self.gateway.as_mut() else {
+            return Ok(TunnelGatewayAction::NotGateway);
+        };
+        gateway.put_message(
+            &TunnelMessageBlock {
+                delivery: Delivery::Local,
+                message: data,
+            },
+            rng,
+        )?;
+        let next_tunnel = self.next_tunnel;
+        let ident = self.next_ident;
+        let bodies = gateway.flush(rng, next_tunnel, |plain| {
+            self.encryption.encrypt_tunnel_data(plain)
+        })?;
+        let messages = bodies
+            .into_iter()
+            .map(|body| I2npMessage::new(I2npMessageType::TunnelData, body.to_buffer()))
+            .collect();
+        trace!(
+            receive_tunnel = self.receive_tunnel,
+            next_tunnel,
+            next_ident = %ident.to_base64(),
+            "gateway tunnel: message put"
+        );
+        Ok(TunnelGatewayAction::Forward { ident, messages })
     }
 }
 
@@ -611,6 +711,30 @@ impl TunnelParticipation {
             return Ok(None);
         };
         tunnel.handle_tunnel_data(msg, now_ms).map(Some)
+    }
+
+    /// Обрабатывает `TunnelGateway`: находит туннель по `tunnel_id` из
+    /// заголовка и, если мы его `IBGW`, кладёт вложенное сообщение в
+    /// туннель.
+    ///
+    /// # Errors
+    ///
+    /// См. [`ParticipatingTunnel::handle_tunnel_gateway`].
+    pub fn handle_tunnel_gateway(
+        &mut self,
+        tunnel_id: u32,
+        data: Vec<u8>,
+        rng: &mut impl Rng,
+    ) -> Result<Option<TunnelGatewayAction>> {
+        let Some(tunnel) = self.tunnels.get_mut(&tunnel_id) else {
+            trace!(
+                tunnel_id,
+                known = self.tunnels.len(),
+                "participation: TunnelGateway for unknown tunnel; dropped"
+            );
+            return Ok(None);
+        };
+        tunnel.handle_tunnel_gateway(data, rng).map(Some)
     }
 
     /// Вычищает истёкшие туннели.

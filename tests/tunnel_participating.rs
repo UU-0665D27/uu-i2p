@@ -27,7 +27,7 @@ mod tests {
         tunnel_participating::{
             BUILD_RET_EXPIRED, BUILD_RET_NO_NEXT_TUNNEL_IDREQ, BUILD_RET_NO_TUNNEL_IDREQ,
             BUILD_RET_TUNNEL_ID_EXISTS, BuildHandling, BuildNext, DEFAULT_AVAILABLE_BANDWIDTH_KB,
-            TunnelDataAction, TunnelParticipation, TunnelRole,
+            TunnelDataAction, TunnelGatewayAction, TunnelParticipation, TunnelRole,
         },
     };
 
@@ -538,6 +538,102 @@ mod tests {
             encrypted: Box::new([0; 1008]),
         };
         assert!(part.handle_tunnel_data(&msg, NOW_MS).unwrap().is_none());
+    }
+
+    // ---- TunnelGateway --------------------------------------------------
+
+    /// Прогоняет build по хопам и возвращает их `receive_tunnel`
+    /// вместе с реестрами хопов: тестам gateway'я нужны оба.
+    fn accept_inbound(
+        config: &mut TunnelConfig,
+        keys: Vec<I2PX25519Keys>,
+        seed: u64,
+    ) -> (Vec<u32>, Vec<TunnelParticipation>) {
+        let built = build(config, &keys, seed);
+        let mut parts = participations(keys);
+        let mut body = built.body;
+        let mut from = creator();
+        let mut accepted = Vec::new();
+        for (k, part) in parts.iter_mut().enumerate() {
+            let outcome = handle(part, &from, &mut body);
+            assert_eq!(outcome.code, None, "hop {k} должен принять");
+            accepted.push(outcome.receive_tunnel.unwrap());
+            from = config.hops()[k].ident;
+            if let BuildNext::Forward {
+                body: next_body, ..
+            } = outcome.next
+            {
+                body = next_body;
+            }
+        }
+        (accepted, parts)
+    }
+
+    #[test]
+    fn gateway_packs_message_and_transit_hop_forwards_it() {
+        let mut config = inbound_config(2, 23);
+        let keys = statics(2);
+        let (accepted, mut parts) = accept_inbound(&mut config, keys, 24);
+
+        // IBGW: `TunnelData` — не его сообщение (i2pd
+        // `TransitTunnel::HandleTunnelDataMsg`: «Incoming tunnel message
+        // is not supported»).
+        let wrong = TunnelDataBody {
+            tunnel_id: accepted[0],
+            iv: [0; 16],
+            encrypted: Box::new([0; 1008]),
+        };
+        assert!(parts[0].handle_tunnel_data(&wrong, NOW_MS).is_err());
+
+        // `TunnelGateway` упаковывается в `TunnelData` следующего хопа.
+        let inner = I2npMessage::new(I2npMessageType::Data, vec![0x7; 100])
+            .to_buffer()
+            .unwrap();
+        let mut rng = StdRng::seed_from_u64(25);
+        let action = parts[0]
+            .handle_tunnel_gateway(accepted[0], inner.clone(), &mut rng)
+            .unwrap();
+        let Some(TunnelGatewayAction::Forward { ident, messages }) = action else {
+            panic!("gateway обязан переслать: {action:?}");
+        };
+        assert_eq!(ident, config.hops()[1].ident);
+        assert_eq!(messages.len(), 1, "100 байт влезают в одно TunnelData");
+        assert_eq!(messages[0].message_type(), I2npMessageType::TunnelData);
+        let data = TunnelDataBody::from_buffer(messages[0].payload()).unwrap();
+        assert_eq!(
+            data.tunnel_id,
+            config.hops()[0].next_tunnel_id,
+            "gateway подставляет tunnel_id следующего"
+        );
+
+        // Транзитный хоп снимает слой и отдаёт дальше — создателю.
+        let action = parts[1].handle_tunnel_data(&data, NOW_MS).unwrap();
+        let Some(TunnelDataAction::Forward { ident, message }) = action else {
+            panic!("транзитный хоп обязан переслать: {action:?}");
+        };
+        assert_eq!(ident, creator());
+        let forwarded = TunnelDataBody::from_buffer(message.payload()).unwrap();
+        assert_eq!(forwarded.tunnel_id, config.hops()[1].next_tunnel_id);
+
+        // Не-gateway на `TunnelGateway` отвечает `NotGateway`.
+        let mut rng = StdRng::seed_from_u64(26);
+        assert_eq!(
+            parts[1]
+                .handle_tunnel_gateway(accepted[1], inner, &mut rng)
+                .unwrap(),
+            Some(TunnelGatewayAction::NotGateway)
+        );
+    }
+
+    #[test]
+    fn gateway_for_unknown_tunnel_is_ignored() {
+        let mut part = TunnelParticipation::new(ident(1), I2PX25519Keys::generate());
+        let mut rng = StdRng::seed_from_u64(27);
+        assert!(
+            part.handle_tunnel_gateway(0xAAAA, vec![1, 2, 3], &mut rng)
+                .unwrap()
+                .is_none()
+        );
     }
 
     // ---- срок жизни и полоса -------------------------------------------

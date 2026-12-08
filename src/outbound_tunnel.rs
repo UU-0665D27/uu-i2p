@@ -33,7 +33,8 @@ use crate::tunnel_build_message::{
     BuildReplyResult, ShortBuildRequest, build_short_tunnel_request, process_short_build_reply,
 };
 use crate::tunnel_config::TunnelConfig;
-use crate::tunnel_fragments::build_plain_tunnel_message;
+use crate::tunnel_fragments::{Delivery, TunnelMessageBlock};
+use crate::tunnel_gateway::TunnelGatewayBuffer;
 use crate::tunnel_layer::TunnelLayerChain;
 use crate::tunnel_messages::TunnelDataBody;
 
@@ -168,32 +169,78 @@ impl OutboundTunnel {
         Ok(result)
     }
 
-    /// Кладёт I2NP-сообщение в `TunnelData` и накладывает все слои.
+    /// Кладёт I2NP-сообщение в `TunnelData` с доставкой `Local`.
     ///
     /// `tunnel_id` — ID первого хопа (`TunnelData` уходит именно ему).
-    /// Слои накладываются от последнего хопа к первому, как
-    /// `Tunnel::EncryptTunnelMsg` (`Tunnel.cpp:222-231`).
+    /// Сообщение должно уместиться в одно tunnel-сообщение; для
+    /// фрагментации и других типов доставки — [`Self::wrap_blocks`].
     ///
     /// # Errors
     ///
-    /// [`I2PError::Malformed`], если [`Self::build`] не вызывался; ошибки
-    /// [`build_plain_tunnel_message`] и [`TunnelLayerChain::decrypt_tunnel_data`].
+    /// [`I2PError::Malformed`], если [`Self::build`] не вызывался;
+    /// ошибки [`TunnelGatewayBuffer`] и
+    /// [`TunnelLayerChain::decrypt_tunnel_data`].
     pub fn wrap(&self, i2np: &[u8], rng: &mut impl Rng) -> Result<TunnelDataBody> {
+        let block = TunnelMessageBlock {
+            delivery: Delivery::Local,
+            message: i2np.to_vec(),
+        };
+        self.wrap_block(&block, rng)
+    }
+
+    /// Кладёт один блок с произвольной доставкой в одно `TunnelData`.
+    ///
+    /// `Delivery::Router`/`Delivery::Tunnel` нужны, когда сообщение
+    /// уходит из туннеля не нам (`OutboundTunnel::SendTunnelDataMsgTo`,
+    /// `Tunnel.cpp:419-429`).
+    ///
+    /// # Errors
+    ///
+    /// Как у [`Self::wrap`]; ошибка, если блок не влез в одно
+    /// tunnel-сообщение.
+    pub fn wrap_block(
+        &self,
+        block: &TunnelMessageBlock,
+        rng: &mut impl Rng,
+    ) -> Result<TunnelDataBody> {
+        let mut messages = self.wrap_blocks(std::slice::from_ref(block), rng)?;
+        if messages.len() != 1 {
+            return Err(I2PError::Malformed(
+                "outbound tunnel: block does not fit one TunnelData",
+            ));
+        }
+        messages
+            .pop()
+            .ok_or(I2PError::Malformed("outbound tunnel: empty tunnel message"))
+    }
+
+    /// Кладёт блоки в `TunnelData`, фрагментируя через
+    /// [`TunnelGatewayBuffer`].
+    ///
+    /// Слои накладываются **от последнего хопа к первому** — так первый
+    /// хоп снимает свой слой первым (`Tunnel::EncryptTunnelMsg`,
+    /// `Tunnel.cpp:222-231`). `tunnel_id` — ID первого хопа.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Malformed`], если [`Self::build`] не вызывался;
+    /// ошибки [`TunnelGatewayBuffer`] и
+    /// [`TunnelLayerChain::decrypt_tunnel_data`].
+    pub fn wrap_blocks(
+        &self,
+        blocks: &[TunnelMessageBlock],
+        rng: &mut impl Rng,
+    ) -> Result<Vec<TunnelDataBody>> {
         let chain = self.chain.as_ref().ok_or(I2PError::Malformed(
             "outbound tunnel: build has not been called",
         ))?;
-        // Один фрагмент с локальной доставкой: `flag=0`, 16-битная длина,
-        // само I2NP-сообщение (`Delivery::Local`).
-        let size = u16::try_from(i2np.len())
-            .map_err(|_| I2PError::Malformed("outbound tunnel: I2NP message too large"))?;
-        let mut payload = Vec::with_capacity(3 + i2np.len());
-        payload.push(0);
-        payload.extend_from_slice(&size.to_be_bytes());
-        payload.extend_from_slice(i2np);
-        let plain = build_plain_tunnel_message(&payload, rng)?;
-        let mut wrapped = chain.decrypt_tunnel_data(&plain)?;
-        wrapped.tunnel_id = self.first_hop()?.tunnel_id;
-        Ok(wrapped)
+        let mut gateway = TunnelGatewayBuffer::new();
+        for block in blocks {
+            gateway.put_message(block, rng)?;
+        }
+        gateway.flush(rng, self.first_hop()?.tunnel_id, |plain| {
+            chain.decrypt_tunnel_data(plain)
+        })
     }
 
     /// `TunnelData`-сообщение для первого хопа.

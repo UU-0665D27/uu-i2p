@@ -103,7 +103,7 @@ use crate::{
     i2np_message::{I2npBody, I2npMessage},
     ntcp2::Ntcp2Local,
     ntcp2_pool::{Ntcp2Pool, PoolEvent},
-    router_context::{GarlicReply, RouterContext, StoreHandling},
+    router_context::{GarlicReply, RouterContext, StoreHandling, TunnelDataHandling},
     router_info::FullRouterInfo,
     router_info_address::I2PAddress,
     short_tunnel_build::ShortTunnelBuildBody,
@@ -111,7 +111,7 @@ use crate::{
     transport_ban::BanList,
     tunnel_fragments::Delivery,
     tunnel_messages::{TunnelDataBody, TunnelGatewayBody},
-    tunnel_participating::{BuildHandling, BuildNext, TunnelDataAction, build_request_message},
+    tunnel_participating::{BuildHandling, BuildNext, TunnelGatewayAction, build_request_message},
     tunnel_pool::{TunnelBuildRequest, TunnelReplyOutcome},
 };
 
@@ -1597,8 +1597,10 @@ impl Router {
     /// | `Garlic` | [`RouterContext::handle_garlic`] + ответ (NSR) тому же пиру |
     /// | `DeliveryStatus` | сверка с токеном своей публикации `RouterInfo` |
     /// | `ShortTunnelBuild` | [`RouterContext::tunnels_mut`]: принять/отказать, переслать тело дальше или ответить создателю |
-    /// | `TunnelData` | [`RouterContext::tunnels_mut`]: транзит — переслать, gateway/endpoint — доставить блоки |
-    /// | `TunnelGateway`/`Data`/`TunnelBuild*` | TODO: шаг 3b |
+    /// | `ShortTunnelBuildReply` | ответ нашему пулу по `msg_id` |
+    /// | `TunnelData` | свой входящий — локально, транзит — дальше, `OBEP` — `Local`/`Router`/`Tunnel` |
+    /// | `TunnelGateway` | `IBGW`: вложенный I2NP в туннель, `TunnelData` следующему |
+    /// | `Data`/`TunnelBuild*`/`TunnelTest` | TODO: шаг 3b |
     ///
     /// # Errors
     ///
@@ -1634,10 +1636,12 @@ impl Router {
             I2npMessageType::TunnelData => {
                 self.handle_tunnel_data(kind, from, &message).await?;
             }
-            // `// TODO(step-3b): TunnelGateway/Data/TunnelBuild*/TunnelTest —
-            // исходящие туннели и destination-трафик.`
-            I2npMessageType::TunnelGateway
-            | I2npMessageType::Data
+            I2npMessageType::TunnelGateway => {
+                self.handle_tunnel_gateway(from, &message).await?;
+            }
+            // `// TODO(step-3b): Data/TunnelBuild*/TunnelTest —`
+            // destination-трафик и старые форматы построения.
+            I2npMessageType::Data
             | I2npMessageType::TunnelBuild
             | I2npMessageType::TunnelBuildReply
             | I2npMessageType::VariableTunnelBuild
@@ -1663,6 +1667,19 @@ impl Router {
         message: &I2npMessage,
     ) -> Result<()> {
         let mut body = ShortTunnelBuildBody::from_buffer(message.payload())?;
+        // `Tunnels::HandleShortTunnelBuildMsg` (`Tunnel.cpp:744-763`):
+        // ответ на build-запрос **входящего** туннеля приходит этим же
+        // типом — последний хоп не endpoint построения и пересылает тело
+        // создателю. Ищем свой ожидающий туннель по `msg_id` раньше, чем
+        // искать нашу запись.
+        let reply_msg_id = message.msg_id();
+        let reply = self
+            .context
+            .handle_inbound_tunnel_build(reply_msg_id, &mut body)?;
+        if reply != TunnelReplyOutcome::Unknown {
+            Self::log_tunnel_reply(from, reply_msg_id, reply);
+            return Ok(());
+        }
         let now_ms = self.clock.now_ms();
         let handling = self
             .context
@@ -1722,6 +1739,12 @@ impl Router {
         let outcome = self
             .context
             .handle_tunnel_build_reply(reply_msg_id, &mut body)?;
+        Self::log_tunnel_reply(from, reply_msg_id, outcome);
+        Ok(())
+    }
+
+    /// Пишет в лог итог ответа на наш build-запрос.
+    fn log_tunnel_reply(from: &IdentHash, reply_msg_id: u32, outcome: TunnelReplyOutcome) {
         match outcome {
             TunnelReplyOutcome::Established(key) => {
                 info!(
@@ -1743,32 +1766,43 @@ impl Router {
                 debug!(
                     peer = %from.to_base64(),
                     reply_msg_id,
-                    "router: ShortTunnelBuildReply для неизвестного туннеля"
+                    "router: ответ на build-запрос для неизвестного туннеля"
                 );
             }
         }
-        Ok(())
     }
 
-    /// Отправляет build-запрос первому хопу.
+    /// Отправляет сообщение пиру, при необходимости сначала дозвонившись.
     ///
-    /// Если сессии ещё нет — сначала дозванивается по RI из netDb:
-    /// i2pd `Transports::SendMessage` тоже поднимает соединение, а не
-    /// только пишет в уже открытое.
-    async fn send_tunnel_build(&mut self, request: TunnelBuildRequest) -> Result<()> {
-        let ident = request.first_hop;
-        if !self.sessions.contains_key(&ident) {
+    /// i2pd `Transports::SendMessage` поднимает соединение, а не только
+    /// пишет в уже открытое. Мы дозваниваемся по RI из netDb; если RI
+    /// нет — [`Self::send`] просто попробует транспорты.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки `dial` и отправки.
+    pub(crate) async fn send_to_peer(
+        &mut self,
+        ident: &IdentHash,
+        message: I2npMessage,
+    ) -> Result<()> {
+        if !self.sessions.contains_key(ident) {
             let ri_bytes = self
                 .context
                 .netdb()
-                .get(&ident)
+                .get(ident)
                 .map(FullRouterInfo::to_buffer)
                 .transpose()?;
             if let Some(bytes) = ri_bytes {
                 self.dial(&bytes, None, None).await?;
             }
         }
-        self.send(&ident, request.message).await
+        self.send(ident, message).await
+    }
+
+    /// Отправляет build-запрос первому хопу.
+    async fn send_tunnel_build(&mut self, request: TunnelBuildRequest) -> Result<()> {
+        self.send_to_peer(&request.first_hop, request.message).await
     }
 
     /// Отправляет `ShortTunnelBuild` следующему хопу или
@@ -1784,6 +1818,12 @@ impl Router {
                 tunnel_id,
                 message,
             } => {
+                // TODO(tunnels): i2pd отправляет ответ endpoint'а не
+                // напрямую, а в ECIES-garlic (`RGarlicKeyAndTag` из
+                // Noise-CK) через `TunnelGateway` к IBGW reply-туннеля
+                // (`TransitTunnel.cpp:463-489`). Пока garlic-ключ записи
+                // никуда не сохраняется (`RecordKeys::garlic`), шлём
+                // `ShortTunnelBuildReply` как есть.
                 debug!(
                     peer = %ident.to_base64(),
                     tunnel_id,
@@ -1796,11 +1836,14 @@ impl Router {
 
     /// Обрабатывает входящее `TunnelData`.
     ///
-    /// Транзитный хоп пересылает сообщение следующему
-    /// (`TunnelDataAction::Forward`); gateway/endpoint собирают блоки и
-    /// доставляют их: `Local` — себе (рекурсивно через
-    /// [`Self::handle_message`]), `Tunnel`/`Router` — TODO, пока
-    /// исходящих туннелей нет.
+    /// Куда сообщение попадёт, решает [`RouterContext::handle_tunnel_data`]:
+    ///
+    /// - транзитный хоп — пересылаем следующему;
+    /// - наш входящий туннель — только `Delivery::Local` (рекурсивно
+    ///   через [`Self::handle_message`]); `Tunnel`/`Router` из него
+    ///   отбрасываем: i2pd считает это утечкой (`TunnelEndpoint.cpp:339-349`);
+    /// - `OBEP` чужого исходящего — `Local`, `Router` (напрямую) и
+    ///   `Tunnel` (в `TunnelGateway` gateway'я).
     async fn handle_tunnel_data(
         &mut self,
         kind: TransportKind,
@@ -1809,23 +1852,20 @@ impl Router {
     ) -> Result<()> {
         let body = TunnelDataBody::from_buffer(message.payload())?;
         let now_ms = self.clock.now_ms();
-        let action = self
-            .context
-            .tunnels_mut()
-            .handle_tunnel_data(&body, now_ms)?;
-        match action {
-            None => {
+        let handling = self.context.handle_tunnel_data(&body, now_ms)?;
+        match handling {
+            TunnelDataHandling::Unknown => {
                 debug!(
                     peer = %from.to_base64(),
                     tunnel_id = body.tunnel_id,
                     "router: TunnelData для неизвестного туннеля"
                 );
             }
-            Some(TunnelDataAction::Pending) => {}
-            Some(TunnelDataAction::Forward { ident, message }) => {
+            TunnelDataHandling::Pending => {}
+            TunnelDataHandling::Forward { ident, message } => {
                 self.send(&ident, message).await?;
             }
-            Some(TunnelDataAction::Delivered(blocks)) => {
+            TunnelDataHandling::Inbound(blocks) => {
                 for block in blocks {
                     match block.delivery {
                         Delivery::Local => {
@@ -1834,20 +1874,85 @@ impl Router {
                             // `TunnelData` нашего туннеля (он уже собран).
                             Box::pin(self.handle_message(kind, from, inner)).await?;
                         }
-                        Delivery::Tunnel { tunnel_id, hash } => {
-                            debug!(
-                                tunnel_id,
-                                peer = %hash.to_base64(),
-                                "router: доставка в исходящий туннель не реализована"
-                            );
-                        }
-                        Delivery::Router { hash } => {
-                            debug!(
-                                peer = %hash.to_base64(),
-                                "router: прямая доставка роутеру не реализована"
+                        delivery => {
+                            warn!(
+                                peer = %from.to_base64(),
+                                ?delivery,
+                                "router: доставка не из входящего туннеля отброшена"
                             );
                         }
                     }
+                }
+            }
+            TunnelDataHandling::OutboundEndpoint(blocks) => {
+                for block in blocks {
+                    match block.delivery {
+                        Delivery::Local => {
+                            let inner = I2npMessage::from_buffer(&block.message)?;
+                            Box::pin(self.handle_message(kind, from, inner)).await?;
+                        }
+                        Delivery::Router { hash } => {
+                            let inner = I2npMessage::from_buffer(&block.message)?;
+                            debug!(peer = %hash.to_base64(), "router: доставка роутеру из туннеля");
+                            self.send_to_peer(&hash, inner).await?;
+                        }
+                        Delivery::Tunnel { tunnel_id, hash } => {
+                            let inner = I2npMessage::from_buffer(&block.message)?;
+                            debug!(
+                                tunnel_id,
+                                peer = %hash.to_base64(),
+                                "router: доставка в туннель через gateway"
+                            );
+                            let message = Self::wrap_tunnel_gateway(tunnel_id, &inner)?;
+                            self.send_to_peer(&hash, message).await?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Обрабатывает входящее `TunnelGateway`.
+    ///
+    /// i2pd `Tunnels::HandleTunnelGatewayMsg` (`Tunnel.cpp:721-742`):
+    /// по `tunnel_id` из заголовка находим туннель, в котором мы `IBGW`,
+    /// и отдаём вложенный I2NP его gateway-буферу. Свой исходящий
+    /// туннель тут не участвует: создатель кладёт сообщения в него
+    /// сразу через [`crate::OutboundTunnel`].
+    async fn handle_tunnel_gateway(
+        &mut self,
+        from: &IdentHash,
+        message: &I2npMessage,
+    ) -> Result<()> {
+        let body = TunnelGatewayBody::from_buffer(message.payload())?;
+        let handling = self
+            .context
+            .handle_tunnel_gateway(body.tunnel_id, body.data)?;
+        match handling {
+            None => {
+                debug!(
+                    peer = %from.to_base64(),
+                    tunnel_id = body.tunnel_id,
+                    "router: TunnelGateway для неизвестного туннеля"
+                );
+            }
+            Some(TunnelGatewayAction::NotGateway) => {
+                debug!(
+                    peer = %from.to_base64(),
+                    tunnel_id = body.tunnel_id,
+                    "router: TunnelGateway не на наш gateway"
+                );
+            }
+            Some(TunnelGatewayAction::Forward { ident, messages }) => {
+                debug!(
+                    peer = %from.to_base64(),
+                    tunnel_id = body.tunnel_id,
+                    count = messages.len(),
+                    "router: TunnelGateway принят"
+                );
+                for message in messages {
+                    self.send(&ident, message).await?;
                 }
             }
         }
@@ -1953,6 +2058,21 @@ impl Router {
         if tunnel_id == 0 {
             return Ok(message);
         }
+        Self::wrap_tunnel_gateway(tunnel_id, &message)
+    }
+
+    /// Оборачивает I2NP в `TunnelGateway` безусловно.
+    ///
+    /// `CreateTunnelGatewayMsg` (`I2NPProtocol.cpp:395-415`) не смотрит на
+    /// `tunnelID`: даже нулевой id уходит в заголовке. Так же поступает
+    /// `Delivery::Tunnel` (`TunnelEndpoint.cpp:337-341`); наша
+    /// [`Self::wrap_tunnel_reply`] отличается только для «прямой»
+    /// доставки статусов и lookup-ответов.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки сериализации вложенного сообщения.
+    fn wrap_tunnel_gateway(tunnel_id: u32, message: &I2npMessage) -> Result<I2npMessage> {
         I2npMessage::from_body(I2npBody::TunnelGateway(TunnelGatewayBody {
             tunnel_id,
             data: message.to_buffer()?,

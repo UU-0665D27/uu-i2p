@@ -50,7 +50,7 @@
 //! ожидающий туннель (как и в i2pd, где map хранит один указатель на id).
 
 use rand::{Rng, rngs::StdRng};
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use crate::error::{I2PError, Result};
 use crate::i2np_message::I2npMessage;
@@ -60,7 +60,10 @@ use crate::short_tunnel_build::ShortTunnelBuildBody;
 use crate::tag::IdentHash;
 use crate::tunnel_build_record::NUM_TUNNEL_BUILD_RECORDS;
 use crate::tunnel_config::{TunnelConfig, TunnelHopConfig};
+use crate::tunnel_fragments::TunnelMessageBlock;
+use crate::tunnel_messages::TunnelDataBody;
 use crate::tunnel_participating::build_request_message;
+use crate::tunnel_reassembly::FragmentReassembler;
 
 /// Период управления пулом в i2pd (`TUNNEL_POOL_MANAGE_INTERVAL`).
 pub const TUNNEL_POOL_MANAGE_INTERVAL: u64 = 10;
@@ -379,6 +382,8 @@ struct PooledInbound {
     created_at: u64,
     state: TunnelState,
     recreated: bool,
+    /// Сборка фрагментов входящего туннеля (`TunnelEndpoint` в i2pd).
+    reassembler: FragmentReassembler,
 }
 
 #[derive(Debug)]
@@ -520,6 +525,47 @@ impl TunnelPool {
         pick_tunnel(&keys, excluded, &mut self.rng)
     }
 
+    /// Принимает `TunnelData` своего входящего туннеля.
+    ///
+    /// `None` — туннеля с таким `tunnel_id` нет среди установленных.
+    /// `Some(vec![])` — фрагменты ждут продолжения; иначе собранные
+    /// блоки (у создателя входящего туннеля допустима только
+    /// `Delivery::Local` — проверяет вызывающий).
+    ///
+    /// Соответствует `InboundTunnel::HandleTunnelDataMsg`
+    /// (`Tunnel.cpp:294-311`): снимаем все слои
+    /// [`InboundTunnel::decrypt`] и отдаём фрагменты сборщику. В i2pd
+    /// такой `TunnelData` заодно помечает туннель живым; у нас
+    /// установленным считается только получивший подтверждение
+    /// построения.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки расшифровки и разбора tunnel-сообщения.
+    pub fn handle_tunnel_data(
+        &mut self,
+        msg: &TunnelDataBody,
+        now_ms: u64,
+    ) -> Result<Option<Vec<TunnelMessageBlock>>> {
+        let Some(entry) = self
+            .inbound
+            .iter_mut()
+            .find(|t| t.state.is_established() && t.tunnel.tunnel_id() == msg.tunnel_id)
+        else {
+            return Ok(None);
+        };
+        let plain = entry.tunnel.decrypt(msg)?;
+        let blocks = entry.reassembler.accept(&plain, now_ms)?;
+        trace!(
+            tunnel_id = msg.tunnel_id,
+            key = ?entry.key,
+            messages = blocks.len(),
+            partial = entry.reassembler.partial_len(),
+            "tunnel pool: входящее tunnel-сообщение"
+        );
+        Ok(Some(blocks))
+    }
+
     /// Создаёт недостающие туннели (не больше
     /// [`TUNNEL_POOL_MAX_NUM_BUILD_REQUESTS`] на направление).
     ///
@@ -575,29 +621,64 @@ impl TunnelPool {
         reply_msg_id: u32,
         body: &mut ShortTunnelBuildBody,
     ) -> Result<TunnelReplyOutcome> {
-        if let Some(tunnel) = self
+        match self.handle_inbound_reply(reply_msg_id, body)? {
+            TunnelReplyOutcome::Unknown => self.handle_outbound_reply(reply_msg_id, body),
+            outcome => Ok(outcome),
+        }
+    }
+
+    /// Ответ на build-запрос **входящего** туннеля.
+    ///
+    /// Так приходит `ShortTunnelBuild` от последнего хопа создателю:
+    /// у входящего туннеля `is_endpoint` не выставлен, хоп пересылает
+    /// тело дальше, а создатель находит ожидающий туннель по `msg_id`
+    /// (`Tunnels::HandleShortTunnelBuildMsg`, `Tunnel.cpp:744-763`).
+    ///
+    /// # Errors
+    ///
+    /// Как у [`Self::handle_reply`].
+    pub fn handle_inbound_reply(
+        &mut self,
+        reply_msg_id: u32,
+        body: &mut ShortTunnelBuildBody,
+    ) -> Result<TunnelReplyOutcome> {
+        let Some(tunnel) = self
             .inbound
             .iter_mut()
             .find(|t| t.reply_msg_id == reply_msg_id && t.state == TunnelState::Pending)
-        {
-            return Ok(finish_reply(
-                &mut tunnel.state,
-                tunnel.key,
-                tunnel.tunnel.process_reply(body),
-            ));
-        }
-        if let Some(tunnel) = self
+        else {
+            return Ok(TunnelReplyOutcome::Unknown);
+        };
+        Ok(finish_reply(
+            &mut tunnel.state,
+            tunnel.key,
+            tunnel.tunnel.process_reply(body),
+        ))
+    }
+
+    /// Ответ на build-запрос **исходящего** туннеля
+    /// (`Tunnels::HandleTunnelBuildReplyMsg`).
+    ///
+    /// # Errors
+    ///
+    /// Как у [`Self::handle_reply`].
+    pub fn handle_outbound_reply(
+        &mut self,
+        reply_msg_id: u32,
+        body: &mut ShortTunnelBuildBody,
+    ) -> Result<TunnelReplyOutcome> {
+        let Some(tunnel) = self
             .outbound
             .iter_mut()
             .find(|t| t.reply_msg_id == reply_msg_id && t.state == TunnelState::Pending)
-        {
-            return Ok(finish_reply(
-                &mut tunnel.state,
-                tunnel.key,
-                tunnel.tunnel.process_reply(body),
-            ));
-        }
-        Ok(TunnelReplyOutcome::Unknown)
+        else {
+            return Ok(TunnelReplyOutcome::Unknown);
+        };
+        Ok(finish_reply(
+            &mut tunnel.state,
+            tunnel.key,
+            tunnel.tunnel.process_reply(body),
+        ))
     }
 
     /// Убирает проваленные и истёкшие туннели.
@@ -847,6 +928,7 @@ impl TunnelPool {
             created_at: now_secs,
             state: TunnelState::Pending,
             recreated: false,
+            reassembler: FragmentReassembler::new(),
         };
         Ok((request, pooled))
     }

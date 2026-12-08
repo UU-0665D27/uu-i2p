@@ -62,7 +62,9 @@ use crate::{
     router_info::FullRouterInfo,
     short_tunnel_build::ShortTunnelBuildBody,
     timestamp::{date_string, now_s},
-    tunnel_participating::TunnelParticipation,
+    tunnel_fragments::TunnelMessageBlock,
+    tunnel_messages::TunnelDataBody,
+    tunnel_participating::{TunnelDataAction, TunnelGatewayAction, TunnelParticipation},
     tunnel_peer_selector::NetDbPeerSelector,
     tunnel_pool::{TunnelManageResult, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome},
 };
@@ -111,6 +113,35 @@ pub enum StoreHandling {
     /// `MetaLeaseSet2`, неизвестный).
     NotStorable(StoreType),
 }
+
+/// Что делать с принятым `TunnelData`.
+///
+/// Диспетчер — как `Tunnels::Run` (`Tunnel.cpp:652-662`): i2pd ищет
+/// туннель по `tunnel_id` среди **всех** своих (`m_Tunnels`), поэтому
+/// сначала проверяется свой входящий пул, затем участие в чужих.
+///
+/// Тип доставки зависит от того, чей это туннель: создатель входящего
+/// принимает только `Local`, endpoint чужого исходящего — любой
+/// (`TunnelEndpoint.cpp:334-353`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelDataHandling {
+    /// Такого туннеля у нас нет.
+    Unknown,
+    /// Фрагменты ждут продолжения.
+    Pending,
+    /// Транзитный хоп: отправить следующему.
+    Forward {
+        /// Следующий хоп.
+        ident: IdentHash,
+        /// Готовое `TunnelData`.
+        message: I2npMessage,
+    },
+    /// Наш входящий туннель: сообщения адресованы нам (только `Local`).
+    Inbound(Vec<TunnelMessageBlock>),
+    /// Мы `OBEP` чужого исходящего: допустимы все типы доставки.
+    OutboundEndpoint(Vec<TunnelMessageBlock>),
+}
+
 /// Что caller должен сделать после успешного [`RouterContext::handle_garlic`].
 ///
 /// Сейчас это только ответ на garlic-NS (Bob → Alice): мы получили
@@ -151,6 +182,9 @@ pub struct RouterContext {
     /// Создаётся [`Self::enable_tunnel_pool`]; без него роутер никого не
     /// строит, но по-прежнему участвует в чужих туннелях.
     tunnel_pool: Option<TunnelPool>,
+    /// ГСЧ для швов, которым он нужен вне пула (gateway чужого
+    /// входящего туннеля: фрагментация, IV, padding).
+    rng: StdRng,
     ecies: EciesGarlicDestination,
     netdb_requests: NetDbRequests,
     /// `msg_id` из `DeliveryStatus`, пришедших локальными clove'ами
@@ -544,6 +578,7 @@ impl RouterContext {
             lsdb: Lsdb::new(),
             tunnels,
             tunnel_pool: None,
+            rng: StdRng::from_rng(&mut rand::rng()),
             ecies,
             pending_delivery_status: Vec::new(),
         })
@@ -700,10 +735,33 @@ impl RouterContext {
         pool.manage(now_secs, &selector)
     }
 
-    /// Отдаёт ответ на build-запрос своему пулу.
+    /// Отдаёт ответ на build-запрос **входящего** туннеля.
     ///
-    /// `reply_msg_id` — `msg_id` входящего `ShortTunnelBuildReply`; по
-    /// нему i2pd находит туннель в `Tunnels::HandleTunnelBuildResponse`.
+    /// `reply_msg_id` — `msg_id` входящего `ShortTunnelBuild`, который
+    /// последний хоп переслал создателю (`Tunnels::HandleShortTunnelBuildMsg`,
+    /// `Tunnel.cpp:744-763`). Неизвестный id —
+    /// [`TunnelReplyOutcome::Unknown`], и вызывающий обрабатывает
+    /// сообщение как транзитное.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки разбора записей ответа; сам туннель при этом помечается
+    /// проваленным, как в i2pd.
+    pub fn handle_inbound_tunnel_build(
+        &mut self,
+        reply_msg_id: u32,
+        body: &mut ShortTunnelBuildBody,
+    ) -> Result<TunnelReplyOutcome> {
+        let Some(pool) = self.tunnel_pool.as_mut() else {
+            return Ok(TunnelReplyOutcome::Unknown);
+        };
+        pool.handle_inbound_reply(reply_msg_id, body)
+    }
+
+    /// Отдаёт ответ на build-запрос **исходящего** туннеля.
+    ///
+    /// `reply_msg_id` — `msg_id` входящего `ShortTunnelBuildReply`
+    /// (`Tunnels::HandleTunnelBuildReplyMsg`, `Tunnel.cpp:786-809`).
     /// Неизвестный id — [`TunnelReplyOutcome::Unknown`].
     ///
     /// # Errors
@@ -718,7 +776,61 @@ impl RouterContext {
         let Some(pool) = self.tunnel_pool.as_mut() else {
             return Ok(TunnelReplyOutcome::Unknown);
         };
-        pool.handle_reply(reply_msg_id, body)
+        pool.handle_outbound_reply(reply_msg_id, body)
+    }
+
+    /// Направляет принятый `TunnelData` своему адресату.
+    ///
+    /// Порядок как в `Tunnels::Run` (`Tunnel.cpp:652-662`): сначала
+    /// собственные входящие туннели (их `tunnel_id` — это id последнего
+    /// хопа), затем туннели, в которых мы участвуем.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки расшифровки/разбора tunnel-сообщения и ошибка, если
+    /// `TunnelData` пришёл на gateway чужого входящего туннеля.
+    pub fn handle_tunnel_data(
+        &mut self,
+        msg: &TunnelDataBody,
+        now_ms: u64,
+    ) -> Result<TunnelDataHandling> {
+        if let Some(pool) = self.tunnel_pool.as_mut()
+            && let Some(blocks) = pool.handle_tunnel_data(msg, now_ms)?
+        {
+            return Ok(if blocks.is_empty() {
+                TunnelDataHandling::Pending
+            } else {
+                TunnelDataHandling::Inbound(blocks)
+            });
+        }
+        Ok(match self.tunnels.handle_tunnel_data(msg, now_ms)? {
+            None => TunnelDataHandling::Unknown,
+            Some(TunnelDataAction::Pending) => TunnelDataHandling::Pending,
+            Some(TunnelDataAction::Forward { ident, message }) => {
+                TunnelDataHandling::Forward { ident, message }
+            }
+            Some(TunnelDataAction::Delivered(blocks)) => {
+                TunnelDataHandling::OutboundEndpoint(blocks)
+            }
+        })
+    }
+
+    /// Обрабатывает `TunnelGateway`: вкладывает I2NP в чужой входящий
+    /// туннель, где мы `IBGW`.
+    ///
+    /// `None` — туннеля нет; [`TunnelGatewayAction::NotGateway`] — он
+    /// наш, но мы в нём не gateway (i2pd: «We are not a gateway»).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки упаковки/шифрования tunnel-сообщений.
+    pub fn handle_tunnel_gateway(
+        &mut self,
+        tunnel_id: u32,
+        data: Vec<u8>,
+    ) -> Result<Option<TunnelGatewayAction>> {
+        self.tunnels
+            .handle_tunnel_gateway(tunnel_id, data, &mut self.rng)
     }
 
     /// Убирает истёкшие туннели. Возвращает их `receive_tunnel`.
