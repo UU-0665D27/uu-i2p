@@ -55,11 +55,13 @@ use crate::{
     i2np::{I2npHeader, I2npMessageType},
     i2np_message::{I2npBody, I2npMessage},
     ident_metrics::create_routing_key,
+    local_destination::{LocalDestination, lease_set_lease_count, lease_set_routing_key},
     lsdb::{Lsdb, LsdbOutcome},
     netdb::{
         InsertOutcome, NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MAX_EXPIRATION_TIMEOUT, NetDb,
     },
     netdb_requests::{NetDbRequests, SendAction},
+    private_keys::I2PPrivateKeys,
     router_info::FullRouterInfo,
     short_tunnel_build::ShortTunnelBuildBody,
     timestamp::{date_string, now_s},
@@ -187,6 +189,11 @@ pub struct RouterContext {
     /// Создаётся [`Self::enable_tunnel_pool`]; без него роутер никого не
     /// строит, но по-прежнему участвует в чужих туннелях.
     tunnel_pool: Option<TunnelPool>,
+    /// Свой destination и его опубликованный `LeaseSet2`
+    /// (`LeaseSetDestination` в i2pd). Включается
+    /// [`Self::enable_local_destination`]; без него роутер, как и i2pd,
+    /// `LeaseSet` не публикует.
+    local_destination: Option<LocalDestination>,
     /// ГСЧ для швов, которым он нужен вне пула (gateway чужого
     /// входящего туннеля: фрагментация, IV, padding).
     rng: StdRng,
@@ -260,20 +267,93 @@ impl RouterContext {
             .map(GarlicBlock::EciesGarlicClove)
             .collect();
         let len = serialize_blocks(&blocks)?.len();
-        if let Some(size) = self.symmetric_padding(len) {
+        if let Some(size) = self.garlic_padding(len, Self::SYMMETRIC_GARLIC_OPTIMAL_SIZE) {
             blocks.push(GarlicBlock::Padding(size));
         }
         wrap_symmetric_blocks(key, tag, &blocks)
     }
 
-    /// Размер padding'а по `CreateGarlicPayload`
-    /// (`ECIESX25519AEADRatchetSession.cpp:1479-1487`).
+    /// `OPTIMAL_SIZE` из `WrapECIESX25519Message`
+    /// (`ECIESX25519AEADRatchetSession.cpp:1498`).
+    const SYMMETRIC_GARLIC_OPTIMAL_SIZE: usize = 956;
+
+    /// `OPTIMAL_SIZE` из `WrapECIESX25519MessageForRouter`
+    /// (`ECIESX25519AEADRatchetSession.cpp:1540`).
+    const ROUTER_GARLIC_OPTIMAL_SIZE: usize = 900;
+
+    /// Оборачивает I2NP-сообщение в **роутерный** одноразовый
+    /// `Noise_N`-garlic (`WrapECIESX25519MessageForRouter`,
+    /// `ECIESX25519AEADRatchetSession.cpp:1519-1560`).
     ///
-    /// `OPTIMAL_SIZE` — тот самый `956` из `WrapECIESX25519Message`.
+    /// Это обратная сторона [`Self::handle_router_garlic`]: так i2pd
+    /// публикует `LeaseSet` (`Destination.cpp:711`), шлёт
+    /// `DatabaseLookup` флудфиллу (`NetDbRequests.cpp:304`) и
+    /// `ShortTunnelBuild` через чужой исходящий туннель
+    /// (`Tunnel.cpp:129`).
+    ///
+    /// Внутри — `aepk(32) || AEAD(DateTime || clove(Local) || padding)`
+    /// под `GarlicBody`-обёрткой. Секрет считается с **router
+    /// encryption key** получателя (`recipient`), поэтому расшифровать
+    /// сможет только его `RouterContext`.
+    ///
+    /// # Errors
+    ///
+    /// - [`I2PError::Malformed`] — ключ получателя низкого порядка;
+    /// - ошибки [`serialize_blocks`], AEAD и [`GarlicBody::to_buffer`].
+    pub fn wrap_router_garlic(
+        &mut self,
+        message: &I2npMessage,
+        recipient: &[u8; 32],
+        now_s: u64,
+    ) -> Result<I2npMessage> {
+        let ephemeral = I2PX25519Keys::generate();
+        let aepk = *ephemeral.public_key();
+        let shared = ephemeral
+            .agree(recipient)
+            .ok_or(I2PError::Malformed("router garlic: bad recipient key"))?;
+
+        // Первый `new` — заглушка: `init_noise_n_state` целиком
+        // перезаписывает состояние (как в `unwrap_router_garlic`).
+        let mut noise = NoiseSymmetricState::new(&[0u8; 32], &[0u8; 32], recipient);
+        init_noise_n_state(&mut noise, recipient);
+        noise.mix_hash(&aepk);
+        noise.mix_key(&shared);
+
+        let clove = EciesGarlicClove {
+            delivery: EciesDelivery::Local,
+            message_type: message.message_type(),
+            message_id: message.msg_id(),
+            expiration_secs: u32::try_from(message.expiration_ms() / 1000).unwrap_or(u32::MAX),
+            payload: message.payload().to_vec(),
+        };
+        let mut blocks = vec![
+            GarlicBlock::DateTime(u32::try_from(now_s).unwrap_or(u32::MAX)),
+            GarlicBlock::EciesGarlicClove(clove),
+        ];
+        let len = serialize_blocks(&blocks)?.len();
+        if let Some(size) = self.garlic_padding(len, Self::ROUTER_GARLIC_OPTIMAL_SIZE) {
+            blocks.push(GarlicBlock::Padding(size));
+        }
+        let plain = serialize_blocks(&blocks)?;
+        let mut cipher = vec![0u8; plain.len() + 16];
+        let written = noise.encrypt(&plain, &mut cipher)?;
+        cipher.truncate(written);
+
+        let mut wire = Vec::with_capacity(32 + cipher.len());
+        wire.extend_from_slice(&aepk);
+        wire.extend_from_slice(&cipher);
+        Ok(I2npMessage::new(
+            I2npMessageType::Garlic,
+            GarlicBody::new(wire).to_buffer()?,
+        ))
+    }
+
+    /// Размер padding'а по `CreateGarlicPayload`
+    /// (`ECIESX25519AEADRatchetSession.cpp:1472-1487`).
+    ///
     /// `None` — i2pd не паддит, если до оптимума 0..3 байта.
-    fn symmetric_padding(&mut self, len: usize) -> Option<usize> {
-        const OPTIMAL_SIZE: usize = 956;
-        let delta = i64::try_from(OPTIMAL_SIZE).ok()? - i64::try_from(len).ok()?;
+    fn garlic_padding(&mut self, len: usize, optimal_size: usize) -> Option<usize> {
+        let delta = i64::try_from(optimal_size).ok()? - i64::try_from(len).ok()?;
         if (0..=3).contains(&delta) {
             return None;
         }
@@ -694,6 +774,7 @@ impl RouterContext {
             lsdb: Lsdb::new(),
             tunnels,
             tunnel_pool: None,
+            local_destination: None,
             rng: StdRng::from_rng(&mut rand::rng()),
             ecies,
             tag_keys: HashMap::new(),
@@ -940,6 +1021,194 @@ impl RouterContext {
     /// `Established`-состояния; `None` — такого теста пул не ждёт.
     pub fn process_tunnel_test(&mut self, body: &TunnelTestBody, now_ms: u64) -> Option<u64> {
         self.tunnel_pool.as_mut()?.process_tunnel_test(body, now_ms)
+    }
+
+    // --- Локальный destination -------------------------------------------
+
+    /// Включает свой destination и публикацию его `LeaseSet2`.
+    ///
+    /// В i2pd destination'ы создаёт приложение (`ClientDestination`);
+    /// у нас — явный вызов, потому что роутер, как и `RouterContext` в
+    /// i2pd, сам `LeaseSet` не публикует. После включения
+    /// [`Self::manage_lease_sets`] на каждом тике собирает LS2 из
+    /// установленных входящих туннелей и публикует его.
+    pub fn enable_local_destination(&mut self, keys: I2PPrivateKeys) {
+        self.local_destination = Some(LocalDestination::new(keys));
+    }
+
+    /// Свой destination, если включён.
+    #[must_use]
+    pub const fn local_destination(&self) -> Option<&LocalDestination> {
+        self.local_destination.as_ref()
+    }
+
+    /// Свой destination, если включён (изменяемо).
+    pub const fn local_destination_mut(&mut self) -> Option<&mut LocalDestination> {
+        self.local_destination.as_mut()
+    }
+
+    /// Прокручивает публикацию своего `LeaseSet2`
+    /// (`LeaseSetDestination::UpdateLeaseSet` + `Publish`).
+    ///
+    /// Возвращает готовые `TunnelData` — вызывающий (роутер) отправляет
+    /// их первым хопам. Внутри:
+    ///
+    /// 1. истёкший дедлайн подтверждения снимает токен и просит повтор
+    ///    (`HandlePublishConfirmationTimer`);
+    /// 2. набор лиз пересобирается из установленных входящих туннелей
+    ///    (`UpdateLeaseSet`, `Destination.cpp:283-294`);
+    /// 3. если пора, выбирается флудфилл, его ключ и пара туннелей,
+    ///    `DatabaseStore` заворачивается в роутерный garlic и в
+    ///    `Delivery::Router` исходящего туннеля
+    ///    (`Publish`, `Destination.cpp:660-760`).
+    ///
+    /// Без destination'а или пула возвращает пустой список.
+    pub fn manage_lease_sets(&mut self, now_ms: u64) -> Vec<TunnelTransmit> {
+        let Some(mut dest) = self.local_destination.take() else {
+            return Vec::new();
+        };
+
+        if let Some(token) = dest.handle_timeout(now_ms) {
+            warn!(
+                dest = %dest.ident_hash().to_base64(),
+                token,
+                "router: LeaseSet не подтверждён вовремя, повторяем публикацию"
+            );
+        }
+
+        if let Some(pool) = self.tunnel_pool.as_ref() {
+            let count = lease_set_lease_count(pool.config().inbound_count());
+            let mut leases = pool.established_inbound_leases();
+            leases.truncate(count);
+            if let Err(error) = dest.update_lease_set(now_ms / 1000, &leases) {
+                warn!(%error, "router: LeaseSet2 не собран");
+            }
+        }
+
+        let mut transmits = Vec::new();
+        if dest.due(now_ms) {
+            match self.publish_lease_set(&mut dest, now_ms) {
+                Ok(mut sent) => transmits.append(&mut sent),
+                Err(error) => {
+                    dest.abort_publish();
+                    dest.schedule_retry(now_ms);
+                    warn!(%error, "router: LeaseSet не опубликован");
+                }
+            }
+        }
+
+        self.local_destination = Some(dest);
+        transmits
+    }
+
+    /// Подтверждает публикацию `LeaseSet2` по `msg_id` из
+    /// `DeliveryStatus` (`HandleDeliveryStatusMessage`,
+    /// `Destination.cpp:628-650`).
+    ///
+    /// `true` — это был наш токен.
+    pub fn confirm_lease_set_publish(&mut self, msg_id: u32) -> bool {
+        self.local_destination
+            .as_mut()
+            .is_some_and(|dest| dest.confirm_publish(msg_id))
+    }
+
+    /// Одна попытка публикации `LeaseSet2`.
+    fn publish_lease_set(
+        &mut self,
+        dest: &mut LocalDestination,
+        now_ms: u64,
+    ) -> Result<Vec<TunnelTransmit>> {
+        let Some((outbound, inbound_lease, in_hops, out_hops, in_lat, out_lat)) = ({
+            let Some(pool) = self.tunnel_pool.as_mut() else {
+                dest.schedule_retry(now_ms);
+                debug!("router: LeaseSet не публикуем — пула туннелей нет");
+                return Ok(Vec::new());
+            };
+            let Some(outbound) = pool.next_outbound(None) else {
+                dest.schedule_retry(now_ms);
+                debug!("router: LeaseSet не публикуем — нет установленного исходящего");
+                return Ok(Vec::new());
+            };
+            let Some(inbound) = pool.next_inbound(None) else {
+                dest.schedule_retry(now_ms);
+                debug!("router: LeaseSet не публикуем — нет установленного входящего");
+                return Ok(Vec::new());
+            };
+            let Some(inbound_lease) = pool.inbound_lease(inbound) else {
+                dest.schedule_retry(now_ms);
+                return Ok(Vec::new());
+            };
+            Some((
+                outbound,
+                inbound_lease,
+                pool.num_hops(inbound),
+                pool.num_hops(outbound),
+                pool.latency_us(inbound),
+                pool.latency_us(outbound),
+            ))
+        }) else {
+            return Ok(Vec::new());
+        };
+
+        // `NetDb::GetClosestFloodfill`: ключ маршрутизации текущих суток.
+        let routing_key = lease_set_routing_key(dest.ident_hash(), now_ms / 1000);
+        let (floodfill, floodfill_key) = {
+            let excluded = dest.excluded();
+            let Some(ri) = self
+                .netdb
+                .closest_floodfills_excluding(&routing_key, 1, excluded)
+                .into_iter()
+                .next()
+            else {
+                // i2pd на «больше нет флудфиллов» чистит список
+                // исключённых и повторяет позже
+                // (`Destination.cpp:684-691`).
+                dest.schedule_retry(now_ms);
+                debug!("router: LeaseSet не публикуем — флудфиллов не найдено");
+                return Ok(Vec::new());
+            };
+            (*ri.ident_hash(), ri.encryption_public_key())
+        };
+        let Some(floodfill_key) = floodfill_key else {
+            dest.exclude(floodfill);
+            dest.schedule_retry(now_ms);
+            debug!(floodfill = %floodfill.to_base64(), "router: у флудфилла нет ECIES-ключа");
+            return Ok(Vec::new());
+        };
+
+        let reply = ReplyInstruction {
+            tunnel_id: inbound_lease.tunnel_id,
+            gateway: inbound_lease.gateway,
+        };
+        let timeout = LocalDestination::publish_timeout_ms(in_lat, in_hops, out_lat, out_hops);
+        let token = self.rng.random::<u32>().max(1);
+        let store = dest.begin_publish(now_ms, token, reply, timeout)?;
+        let message = I2npMessage::from_body(I2npBody::DatabaseStore(store))?;
+        let garlic = self.wrap_router_garlic(&message, &floodfill_key, now_ms / 1000)?;
+        let block = TunnelMessageBlock {
+            delivery: Delivery::Router { hash: floodfill },
+            message: garlic.to_buffer()?,
+        };
+        let sent = match self.tunnel_pool.as_mut() {
+            Some(pool) => pool.wrap_outbound_block(outbound, &block)?,
+            None => Vec::new(),
+        };
+        if sent.is_empty() {
+            dest.abort_publish();
+            dest.exclude(floodfill);
+            debug!("router: LeaseSet не ушёл в исходящий туннель");
+            return Ok(Vec::new());
+        }
+        dest.exclude(floodfill);
+        dest.note_sent(now_ms);
+        info!(
+            dest = %dest.ident_hash().to_base64(),
+            floodfill = %floodfill.to_base64(),
+            token,
+            timeout_ms = timeout,
+            "router: LeaseSet2 опубликован через свой исходящий туннель"
+        );
+        Ok(sent)
     }
 
     /// Отдаёт ответ на build-запрос **входящего** туннеля.

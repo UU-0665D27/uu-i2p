@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use uu_i2p::{
     DatabaseLookup, DatabaseSearchReply, DatabaseStore, I2PError, I2PTag, I2PX25519Keys,
-    I2npMessage, IdentHash, Lease, LeaseSet2, RouterConfig, RouterContext, StoreHandling,
-    StoreType, TunnelDataHandling,
+    I2npMessage, IdentHash, Lease, LeaseSet2, ReplyInstruction, RouterConfig, RouterContext,
+    StoreHandling, StoreType, TunnelDataHandling,
     ecies_destination::EciesGarlicDestination,
     garlic_body::GarlicBody,
     i2np::I2npMessageType,
@@ -1177,32 +1177,16 @@ fn array32(bytes: &[u8]) -> [u8; 32] {
 /// (`ECIESX25519AEADRatchetSession.cpp:1520`):
 /// `aepk(32) || AEAD(blocks)`, `Noise_N`, ключ — статический ключ
 /// шифрования получателя.
-fn wrap_router_garlic(router_static_public: &[u8; 32], msg: &I2npMessage) -> I2npMessage {
-    use uu_i2p::{
-        crypto::{NoiseSymmetricState, init_noise_n_state},
-        garlic_block::{GarlicBlock, serialize_blocks},
-    };
-
-    let blocks = serialize_blocks(&[GarlicBlock::EciesGarlicClove(
-        uu_i2p::garlic_block::EciesGarlicClove::wrap_local(msg),
-    )])
-    .expect("serialize blocks");
-
-    let ephemeral = I2PX25519Keys::generate();
-    let mut noise = NoiseSymmetricState::new(&[0u8; 32], &[0u8; 32], router_static_public);
-    init_noise_n_state(&mut noise, router_static_public);
-    noise.mix_hash(ephemeral.public_key());
-    let shared = ephemeral.agree(router_static_public).expect("x25519 agree");
-    noise.mix_key(&shared);
-
-    let mut ciphertext = vec![0u8; blocks.len() + 16];
-    noise
-        .encrypt(&blocks, &mut ciphertext)
-        .expect("noise encrypt");
-
-    let mut wire = ephemeral.public_key().to_vec();
-    wire.extend_from_slice(&ciphertext);
-    I2npMessage::from_body(I2npBody::Garlic(GarlicBody::new(wire))).expect("garlic message")
+///
+/// Делегирует в [`RouterContext::wrap_router_garlic`], чтобы тесты
+/// гоняли тот же код, что и публикация `LeaseSet`.
+fn wrap_router_garlic(
+    ctx: &mut RouterContext,
+    router_static_public: &[u8; 32],
+    msg: &I2npMessage,
+) -> I2npMessage {
+    ctx.wrap_router_garlic(msg, router_static_public, uu_i2p::timestamp::now_s())
+        .expect("router garlic")
 }
 
 #[test]
@@ -1223,7 +1207,7 @@ fn router_garlic_yields_inner_i2np() {
     )))
     .expect("lookup message");
 
-    let garlic = wrap_router_garlic(&router_pub, &inner);
+    let garlic = wrap_router_garlic(&mut ctx, &router_pub, &inner);
     let messages = ctx
         .handle_router_garlic(garlic.payload())
         .expect("router garlic");
@@ -1247,7 +1231,7 @@ fn router_garlic_for_other_key_yields_nothing() {
     )))
     .expect("lookup message");
 
-    let garlic = wrap_router_garlic(&other_pub, &inner);
+    let garlic = wrap_router_garlic(&mut ctx, &other_pub, &inner);
     let messages = ctx
         .handle_router_garlic(garlic.payload())
         .expect("не ошибка");
@@ -2092,4 +2076,216 @@ fn tunnel_messages_for_unknown_tunnel_are_dropped() {
             .expect("gateway")
             .is_none()
     );
+}
+
+// ---- публикация LeaseSet2 из своего пула ---------------------------------
+
+/// Чужой флудфилл с опубликованным SSU2-адресом и его ключи: garlic,
+/// отправленный ему, тест расшифрует тем же static-ключом.
+fn foreign_floodfill() -> (FullRouterInfo, I2PPrivateKeys) {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let ntcp2 = I2PX25519Keys::generate();
+    let cfg = RouterConfig::builder()
+        .keys(keys.clone())
+        .ntcp2_keys(ntcp2, [0x33; 16])
+        .ssu2_intro_key([0x44; 32])
+        .listen_ssu2_published(
+            "127.0.0.1:9001".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .allow_reserved_advertise(true)
+        .floodfill(true)
+        .build()
+        .expect("config");
+    let ri = cfg.build_router_info(1_700_000_000_000).expect("ri");
+    assert!(ri.body().caps.is_floodfill());
+    (ri, keys)
+}
+
+/// Снимает роутерный garlic `aepk(32) || AEAD` ключом получателя
+/// (`HandleNextMessage`, `ECIESX25519AEADRatchetSession.cpp:1425-1445`).
+fn unwrap_router_garlic_blocks(private: &[u8], wire: &[u8]) -> Vec<uu_i2p::GarlicBlock> {
+    use uu_i2p::crypto::{NoiseSymmetricState, init_noise_n_state};
+
+    let private: [u8; 32] = private.try_into().expect("x25519 private");
+    let keys = I2PX25519Keys::from_private(&private, None);
+    let aepk: [u8; 32] = wire[..32].try_into().expect("aepk");
+    let mut noise = NoiseSymmetricState::new(&[0u8; 32], &[0u8; 32], keys.public_key());
+    init_noise_n_state(&mut noise, keys.public_key());
+    noise.mix_hash(&aepk);
+    let shared = keys.agree(&aepk).expect("x25519 agree");
+    noise.mix_key(&shared);
+
+    let mut plain = vec![0u8; wire.len()];
+    let written = noise
+        .decrypt(&wire[32..], &mut plain)
+        .expect("router garlic decrypt");
+    plain.truncate(written);
+    uu_i2p::parse_blocks(&plain).expect("garlic blocks")
+}
+
+/// `WrapECIESX25519MessageForRouter`: внутри `DateTime`, clove с
+/// исходным I2NP и padding (`ECIESX25519AEADRatchetSession.cpp:1447-1560`).
+#[test]
+fn wrap_router_garlic_has_datetime_clove_and_padding() {
+    const NOW_S: u64 = 1_700_000_000;
+    let mut ctx = minimal_ctx();
+    let recipient = I2PX25519Keys::generate();
+    let inner = I2npMessage::from_body(I2npBody::DatabaseLookup(DatabaseLookup::new_router_info(
+        ident(0x55),
+        ident(0x66),
+        None,
+        Vec::new(),
+    )))
+    .expect("lookup message");
+
+    let garlic = ctx
+        .wrap_router_garlic(&inner, recipient.public_key(), NOW_S)
+        .expect("wrap");
+    assert_eq!(garlic.message_type(), I2npMessageType::Garlic);
+
+    let body = GarlicBody::from_buffer(garlic.payload()).expect("garlic body");
+    let blocks = unwrap_router_garlic_blocks(&recipient.private_key(), &body.payload);
+    assert!(
+        matches!(
+            blocks.first(),
+            Some(uu_i2p::GarlicBlock::DateTime(ts)) if *ts == u32::try_from(NOW_S).unwrap()
+        ),
+        "первым блоком идёт DateTime: {blocks:?}"
+    );
+    let clove = blocks
+        .iter()
+        .find_map(|block| match block {
+            uu_i2p::GarlicBlock::EciesGarlicClove(clove) => Some(clove),
+            _ => None,
+        })
+        .expect("clove");
+    assert_eq!(clove.message_type, I2npMessageType::DatabaseLookup);
+    assert_eq!(clove.message_id, inner.msg_id());
+    assert_eq!(clove.payload, inner.payload());
+    assert!(
+        matches!(blocks.last(), Some(uu_i2p::GarlicBlock::Padding(_))),
+        "padding как в `CreateGarlicPayload`: {blocks:?}"
+    );
+
+    // Одноразовый ключ: второй wrap отличается (новый aepk).
+    let again = ctx
+        .wrap_router_garlic(&inner, recipient.public_key(), NOW_S)
+        .expect("wrap");
+    assert_ne!(garlic.payload(), again.payload());
+}
+
+/// `LeaseSetDestination::Publish`: LS2 из установленных входящих
+/// собирается, заворачивается в роутерный garlic и уходит
+/// `Delivery::Router` в ближайший флудфилл через свой исходящий
+/// туннель; `DeliveryStatus` подтверждает публикацию.
+#[test]
+fn manage_lease_sets_publishes_through_own_outbound() {
+    let now_s = uu_i2p::timestamp::now_s();
+    let (floodfill_ri, floodfill_keys) = foreign_floodfill();
+    let floodfill = *floodfill_ri.ident_hash();
+
+    let mut ctx = published_ssu2_ctx();
+    ctx.netdb_mut().insert(floodfill_ri);
+    let mut hops_state = Vec::new();
+    for _ in 0..4 {
+        let (ri, hop) = foreign_hop();
+        ctx.netdb_mut().insert(ri);
+        hops_state.push(hop);
+    }
+    ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
+
+    // Входящий, затем исходящий (ему нужен reply-туннель) — как в
+    // `manage_tunnels_wraps_and_accepts_tunnel_test`.
+    let inbound = ctx.manage_tunnels(now_s, now_s * 1000);
+    assert_eq!(inbound.builds.len(), 1);
+    establish_in_context(&mut ctx, &mut hops_state, &inbound.builds[0], now_s);
+    let outbound = ctx.manage_tunnels(now_s + 20, (now_s + 20) * 1000);
+    assert_eq!(outbound.builds.len(), 1);
+    establish_in_context(&mut ctx, &mut hops_state, &outbound.builds[0], now_s + 20);
+    let outbound_key = outbound.builds[0].key;
+    let inbound_key = inbound.builds[0].key;
+    let inbound_lease = ctx
+        .tunnel_pool()
+        .expect("pool")
+        .inbound_lease(inbound_key)
+        .expect("inbound lease");
+
+    ctx.enable_local_destination(I2PPrivateKeys::generate_default().expect("dest keys"));
+    let dest_hash = *ctx.local_destination().expect("dest").ident_hash();
+
+    // Публикация: один `TunnelData` через свой исходящий.
+    let publishes = ctx.manage_lease_sets((now_s + 40) * 1000);
+    assert_eq!(publishes.len(), 1, "публикация ушла в туннель");
+    assert_eq!(publishes[0].tunnel, outbound_key);
+
+    // Снимаем слои исходящего туннеля.
+    let hops = ctx
+        .tunnel_pool()
+        .expect("pool")
+        .outbound(outbound_key)
+        .expect("outbound")
+        .config()
+        .hops()
+        .to_vec();
+    let mut wire =
+        TunnelDataBody::from_buffer(publishes[0].message.payload()).expect("tunnel data");
+    for hop in &hops {
+        wire = TunnelEncryption::new(&hop.layer_key, &hop.iv_key)
+            .encrypt_tunnel_data(&wire)
+            .expect("hop layer");
+    }
+    let parsed = parse_tunnel_message(&wire).expect("plain tunnel message");
+    assert_eq!(parsed.error, None);
+    let FragmentKind::First {
+        delivery: Delivery::Router { hash },
+        ..
+    } = &parsed.fragments[0].kind
+    else {
+        panic!("ожидалась доставка роутеру: {:?}", parsed.fragments);
+    };
+    assert_eq!(*hash, floodfill, "ближайший флудфилл");
+
+    let garlic = I2npMessage::from_buffer(&parsed.fragments[0].data).expect("garlic");
+    assert_eq!(garlic.message_type(), I2npMessageType::Garlic);
+    let body = GarlicBody::from_buffer(garlic.payload()).expect("garlic body");
+    let blocks = unwrap_router_garlic_blocks(floodfill_keys.crypto_private(), &body.payload);
+    let clove = blocks
+        .iter()
+        .find_map(|block| match block {
+            uu_i2p::GarlicBlock::EciesGarlicClove(clove) => Some(clove),
+            _ => None,
+        })
+        .expect("clove");
+    assert_eq!(clove.message_type, I2npMessageType::DatabaseStore);
+
+    let store = DatabaseStore::from_buffer(&clove.payload).expect("DatabaseStore");
+    assert_eq!(store.key, dest_hash);
+    assert_eq!(store.store_type, StoreType::LeaseSet2);
+    let token = store.reply_token;
+    assert_ne!(token, 0, "публикация ждёт DeliveryStatus");
+    assert_eq!(
+        store.reply_instruction,
+        Some(ReplyInstruction {
+            tunnel_id: inbound_lease.tunnel_id,
+            gateway: inbound_lease.gateway,
+        }),
+        "ответ — на лиз своего входящего"
+    );
+
+    let ls = LeaseSet2::from_buffer(store.payload_raw()).expect("LeaseSet2");
+    assert_eq!(ls.ident_hash(), &dest_hash);
+    assert_eq!(ls.leases().len(), 1);
+    assert_eq!(ls.leases()[0].tunnel_gateway, inbound_lease.gateway);
+    assert_eq!(ls.leases()[0].tunnel_id, inbound_lease.tunnel_id);
+
+    // Пока ждём подтверждение, повторной публикации нет.
+    assert!(ctx.local_destination().expect("dest").is_publish_pending());
+    assert!(ctx.manage_lease_sets((now_s + 41) * 1000).is_empty());
+
+    // `DeliveryStatus` с нашим токеном закрывает публикацию.
+    assert!(ctx.confirm_lease_set_publish(token));
+    assert!(!ctx.local_destination().expect("dest").is_publish_pending());
+    assert!(!ctx.local_destination().expect("dest").needs_publish());
+    assert!(ctx.manage_lease_sets((now_s + 60) * 1000).is_empty());
 }

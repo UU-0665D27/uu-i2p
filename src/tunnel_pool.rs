@@ -427,6 +427,44 @@ pub struct InboundLease {
     pub gateway: IdentHash,
     /// Tunnel ID, на котором IBGW принимает (`first_hop_tunnel_id`).
     pub tunnel_id: u32,
+    /// Время создания туннеля, секунды since epoch
+    /// (`TunnelBase::GetCreationTime`); из него считается `endDate`
+    /// лиза.
+    pub created_at: u64,
+}
+
+impl InboundLease {
+    /// Конструктор.
+    #[must_use]
+    pub const fn new(gateway: IdentHash, tunnel_id: u32, created_at: u64) -> Self {
+        Self {
+            gateway,
+            tunnel_id,
+            created_at,
+        }
+    }
+
+    /// Превращает в `Lease` для `LeaseSet2`.
+    ///
+    /// `endDate = created + TUNNEL_EXPIRATION_TIMEOUT -
+    /// TUNNEL_EXPIRATION_THRESHOLD` (за минуту до истечения,
+    /// `LeaseSet.cpp:932-935`). `None` — туннель уже слишком старый
+    /// для публикации.
+    #[must_use]
+    pub const fn to_lease(&self, now_s: u64) -> Option<crate::lease::Lease> {
+        let end_s = self
+            .created_at
+            .saturating_add(TUNNEL_EXPIRATION_TIMEOUT)
+            .saturating_sub(TUNNEL_EXPIRATION_THRESHOLD);
+        if end_s <= now_s {
+            return None;
+        }
+        Some(crate::lease::Lease::new(
+            self.gateway,
+            self.tunnel_id,
+            end_s * 1000,
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -565,6 +603,7 @@ impl TunnelPool {
             .map(|t| InboundLease {
                 gateway: *t.tunnel.config().next_ident_hash(),
                 tunnel_id: t.tunnel.config().first_hop_tunnel_id(),
+                created_at: t.created_at,
             })
             .collect()
     }
@@ -728,15 +767,20 @@ impl TunnelPool {
             .collect())
     }
 
-    fn inbound_lease(&self, key: TunnelKey) -> Option<InboundLease> {
+    /// Лиз установленного входящего туннеля `key`.
+    #[must_use]
+    pub fn inbound_lease(&self, key: TunnelKey) -> Option<InboundLease> {
         let tunnel = self.inbound.iter().find(|t| t.key == key)?;
         Some(InboundLease {
             gateway: *tunnel.tunnel.config().next_ident_hash(),
             tunnel_id: tunnel.tunnel.config().first_hop_tunnel_id(),
+            created_at: tunnel.created_at,
         })
     }
 
-    fn num_hops(&self, key: TunnelKey) -> u64 {
+    /// Число хопов туннеля `key` (0 — такого туннеля нет).
+    #[must_use]
+    pub fn num_hops(&self, key: TunnelKey) -> u64 {
         match key.direction {
             TunnelDirection::Inbound => self
                 .inbound

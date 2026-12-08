@@ -102,3 +102,38 @@ SSU2: Termination reason=0        # наш NormalClose
 - Порт SSU2 должен совпадать в `ssu2.conf` и в переменных теста.
 - Инстанс держит `share = 0`, `notransit = true`, `[upnp] enabled = false`:
   тестовый роутер ничего не публикует и не пропускает.
+
+## Роутерный garlic (Noise_N) на живом i2pd (2026-12-08)
+
+`tests/live_i2pd_i2np.rs` после `DeliveryStatus` отправляет в i2pd
+`Garlic` с `DateTime` + clove `DatabaseStore` «маркерного» RI и
+`reply_token`. Ответный `DeliveryStatus` подтверждает, что i2pd
+расшифровал наш garlic и обработал clove.
+
+Со стороны i2pd:
+
+```
+Garlic: Block type 0 of size 4
+Garlic: Datetime
+Garlic: Block type 11 of size 446
+Garlic: Type local
+I2NP: Handling message with type 1
+Garlic: Block type 254 of size 15
+Garlic: Padding
+NetDb: Store request: RouterInfo xf-fJONwHQ8-0ejC4qnAYZKnz7YzdlG64AoAHiNGUgc=
+NetDb: RouterInfo added: xf-fJONwHQ8-0ejC4qnAYZKnz7YzdlG64AoAHiNGUgc=
+NTCP2: Sent length 55            # DeliveryStatus
+```
+
+Выводы:
+
+- формат `aepk(32) || AEAD(DateTime || clove || padding)` из
+  `CreateGarlicPayload`/`WrapECIESX25519MessageForRouter` совпадает:
+  i2pd показывает именно те типы блоков (`0` — DateTime, `11` — clove,
+  `254` — Padding);
+- `DatabaseStore` из garlic обрабатывается (`from == nullptr`), а
+  `DatabaseLookup` — нет: i2pd дропает его молча на не-флудфилле
+  (`I2NPProtocol.cpp:492-495`), поэтому для проверки пути публикации
+  `LeaseSet` нужен стенд-флудфилл;
+- `reply_instruction` с `tunnel_id = 0` даёт прямой `DeliveryStatus`
+  (без туннеля), что и удобно для проверки.

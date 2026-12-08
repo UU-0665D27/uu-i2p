@@ -28,6 +28,7 @@ pub mod inbound_tunnel;
 pub mod lease;
 pub mod lease_set;
 pub mod lease_set2;
+pub mod local_destination;
 pub mod lsdb;
 pub mod netdb;
 pub mod netdb_requests;
@@ -110,6 +111,11 @@ pub use lease_set2::{
     KeySection, LEASESET2_FLAG_OFFLINE_KEYS, LEASESET2_FLAG_PUBLISHED_ENCRYPTED,
     LEASESET2_FLAG_UNPUBLISHED_LEASESET, LeaseSet2, NETDB_STORE_TYPE_ENCRYPTED_LEASESET2,
     NETDB_STORE_TYPE_META_LEASESET2, NETDB_STORE_TYPE_STANDARD_LEASESET2, Properties, Property,
+};
+pub use local_destination::{
+    LEASESET_HIGH_LATENCY_PER_HOP_US, LEASESET_PUBLISH_CONFIRMATION_TIMEOUT_MS,
+    LEASESET_PUBLISH_MIN_INTERVAL_MS, LEASESET_PUBLISH_RETRY_INTERVAL_MS, LocalDestination,
+    lease_set_lease_count, lease_set_routing_key,
 };
 pub use lsdb::{
     LEASE_ENDDATE_THRESHOLD_MS, Lsdb, LsdbEntry, LsdbOutcome, MAX_LS_BUFFER_SIZE, MAX_LSDB_BYTES,

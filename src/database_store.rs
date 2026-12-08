@@ -314,6 +314,28 @@ impl DatabaseStore {
         store_type: StoreType,
         ls_bytes: Vec<u8>,
     ) -> Result<Self> {
+        Self::new_lease_set_typed_with_reply(key, store_type, ls_bytes, 0, None)
+    }
+
+    /// [`Self::new_lease_set_typed`] с запросом `DeliveryStatus`.
+    ///
+    /// Так i2pd собирает `DatabaseStore` своего `LeaseSet` в
+    /// `CreateDatabaseStoreMsg (leaseSet, replyToken, replyTunnel)`
+    /// (`I2NPProtocol.cpp:323-350`): `replyTunnel` задаёт
+    /// `reply_instruction` на вход нашего входящего туннеля, чтобы
+    /// подтверждение пришло destination'у, а не напрямую.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`], если `store_type` — не LeaseSet-тип или
+    /// `reply_token != 0` без `reply_instruction`.
+    pub fn new_lease_set_typed_with_reply(
+        key: IdentHash,
+        store_type: StoreType,
+        ls_bytes: Vec<u8>,
+        reply_token: u32,
+        reply_instruction: Option<ReplyInstruction>,
+    ) -> Result<Self> {
         if !matches!(
             store_type,
             StoreType::LeaseSet
@@ -322,14 +344,19 @@ impl DatabaseStore {
                 | StoreType::MetaLeaseSet2
         ) {
             return Err(I2PError::Malformed(
-                "database_store: new_lease_set_typed с не-LeaseSet типом",
+                "database_store: new_lease_set_typed_with_reply с не-LeaseSet типом",
+            ));
+        }
+        if reply_token != 0 && reply_instruction.is_none() {
+            return Err(I2PError::Malformed(
+                "database_store: reply_token set without reply_instruction",
             ));
         }
         Ok(Self {
             key,
             store_type,
-            reply_token: 0,
-            reply_instruction: None,
+            reply_token,
+            reply_instruction,
             payload: ls_bytes,
         })
     }

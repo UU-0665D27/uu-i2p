@@ -1233,6 +1233,25 @@ impl Router {
             }
         }
 
+        // `LeaseSetDestination::Publish`: свой `LeaseSet2` через свой
+        // исходящий туннель ближайшему флудфиллу. Без включённого
+        // destination'а — пусто (роутер сам LS не публикует, как i2pd).
+        for transmit in self.context.manage_lease_sets(now_ms) {
+            let to = transmit.to;
+            match self.send(&to, transmit.message).await {
+                Ok(()) => trace!(
+                    tunnel = ?transmit.tunnel,
+                    "router: TunnelData с LeaseSet2 отправлен"
+                ),
+                Err(error) => warn!(
+                    peer = %to.to_base64(),
+                    tunnel = ?transmit.tunnel,
+                    %error,
+                    "router: LeaseSet2 не отправлен"
+                ),
+            }
+        }
+
         // i2pd `NetDbRequests::HandleExploratoryTimer`
         // (`NetDbRequests.cpp:529`): раз в 27-225 с заводим несколько
         // поисков случайных ключей, чтобы флудфиллы рассказали нам о
@@ -1479,6 +1498,14 @@ impl Router {
     /// clove через `HandleI2NPMessage` и `ProcessDeliveryStatusMessage`
     /// (`RouterContext.cpp:1275`).
     fn confirm_delivery_status(&mut self, from: &IdentHash, msg_id: u32) {
+        if self.context.confirm_lease_set_publish(msg_id) {
+            info!(
+                peer = %from.to_base64(),
+                token = msg_id,
+                "router: публикация LeaseSet подтверждена"
+            );
+            return;
+        }
         if self.publish_reply_token != 0 && msg_id == self.publish_reply_token {
             info!(
                 peer = %from.to_base64(),

@@ -1617,3 +1617,128 @@ grep -n "TestTunnels\|ProcessTunnelTest\|CreateTunnelTestMsg\|AddLatencySample" 
   хопом; путь покрыт unit-тестами.
 - Остальное из итерации 21/20 (`tag_keys` без срока, свой трафик,
   `LeaseSet` пула).
+
+# Итерация 2026-12-08 (23): публикация LeaseSet из пула
+
+## Откуда
+
+Пул умеет строить/проверять туннели, но ими никто не пользуется: у
+роутера нет ни своего destination'а, ни опубликованного `LeaseSet2`,
+поэтому входящие туннели остаются «пустыми». В i2pd это делает
+`LeaseSetDestination` (`Destination.cpp`): собирает `LocalLeaseSet2` из
+`GetNumInboundTunnels() + 2` установленных входящих, заворачивает
+`DatabaseStore(ls, replyToken, replyTunnel)` в роутерный garlic
+(`WrapECIESX25519MessageForRouter`) и шлёт `Delivery::Router` в
+ближайший флудфилл через свой исходящий туннель; подтверждение —
+`DeliveryStatus` с `replyToken`, иначе повтор.
+
+## Что делаем
+
+По i2pd:
+
+- `Destination.cpp:283-294` (`UpdateLeaseSet`): `CreateNewLeaseSet`
+  зовётся при изменении/истечении своих туннелей (`SetLeaseSetUpdated`,
+  `TunnelPool.cpp:163,346`).
+- `Destination.cpp:1633-1668` (`CreateNewLeaseSet`): берём
+  `GetNumInboundTunnels() + 2` лиз (не больше `MAX_NUM_LEASES`),
+  `published timestamp` строго больше предыдущего.
+- `LeaseSet.cpp:877-965` (`LocalLeaseSet2`): `endDate = created +
+  TUNNEL_EXPIRATION_TIMEOUT - TUNNEL_EXPIRATION_THRESHOLD`,
+  `expires = max(endDate) - published`.
+- `Destination.cpp:660-760` (`Publish`): не публиковать, пока висит
+  `replyToken`; не чаще `PUBLISH_MIN_INTERVAL` (20 с); флудфилл —
+  `NetDb::GetClosestFloodfill(lsHash)` с исключениями; таймаут
+  подтверждения `PUBLISH_CONFIRMATION_TIMEOUT` (1400 мс) + latency
+  туннелей (или 250 мс на хоп); нет флудфилла/туннеля —
+  `SchedulePublishRetry` (11.2 с).
+- `Destination.cpp:628-650`, `763-780`: `DeliveryStatus` совпал по
+  токену → токен снят, `m_ExcludedFloodfills.clear()`; таймер истёк →
+  токен снят и `Publish` снова.
+- `I2NPProtocol.cpp:247-321` (`CreateDatabaseStoreMsg(leaseSet,
+  replyToken, replyTunnel)`): `reply instruction` = `tunnelID(4 BE) ||
+  gateway(32)` на лиз нашего входящего.
+- `ECIESX25519AEADRatchetSession.cpp:1447-1560`
+  (`CreateGarlicPayload` + `WrapECIESX25519MessageForRouter`):
+  `DateTime` (type 0, size 4) + clove (type 11) + padding,
+  `aepk(32) || AEAD`, `Noise_N` на router encryption key.
+- `NetDb.cpp:1322` (`GetClosestFloodfill`): ключ маршрутизации —
+  `CreateRoutingKey(lsHash, date)`.
+
+У нас: новый `src/local_destination.rs` (состояние публикации без
+I/O), `DatabaseStore::new_lease_set_typed_with_reply`,
+`InboundLease.created_at`, `RouterContext::{wrap_router_garlic,
+manage_lease_sets, confirm_lease_set_publish}`, вызов из
+`Router::tick`/`confirm_delivery_status`.
+
+## Grep-выражения
+
+```sh
+grep -n "struct LocalDestination\|fn update_lease_set\|fn begin_publish\|fn due\|fn handle_timeout\|fn confirm_publish\|fn schedule_retry\|fn publish_timeout_ms\|fn lease_set_routing_key" -B4 -A40 src/local_destination.rs
+grep -n "fn wrap_router_garlic\|fn manage_lease_sets\|fn publish_lease_set\|fn confirm_lease_set_publish\|fn enable_local_destination" -B6 -A60 src/router_context.rs
+grep -n "new_lease_set_typed_with_reply" -B4 -A40 src/database_store.rs
+grep -n "created_at\|fn inbound_lease\|fn num_hops\|fn established_inbound_leases" -B4 -A20 src/tunnel_pool.rs
+grep -n "manage_lease_sets\|confirm_lease_set_publish\|publish_reply_token" -B6 -A20 src/router.rs
+grep -n "LeaseSetDestination::Publish\|HandlePublishConfirmationTimer\|CreateNewLeaseSet\|LocalLeaseSet2\|CreateDatabaseStoreMsg\|WrapECIESX25519MessageForRouter" -B10 -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/LeaseSet.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/I2NPProtocol.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/ECIESX25519AEADRatchetSession.cpp
+```
+
+## Сделано (2026-12-08)
+
+- `src/local_destination.rs`: `LocalDestination` (ключи, текущий LS2,
+  `published_timestamp`, `reply_token`/дедлайн, `last_submission_ms`,
+  `retry_at_ms`, `excluded`, `needs_publish`), `update_lease_set`,
+  `due`, `begin_publish`, `note_sent`/`abort_publish`,
+  `confirm_publish`, `handle_timeout`, `schedule_retry`,
+  `publish_timeout_ms`, `lease_set_lease_count`,
+  `lease_set_routing_key`; константы `LEASESET_PUBLISH_*` и
+  `LEASESET_HIGH_LATENCY_PER_HOP_US`.
+- `InboundLease.created_at` (+`to_lease(now_s)`, отбрасывает лизы за
+  порогом истечения); `TunnelPool::inbound_lease` и `num_hops` стали
+  публичными.
+- `DatabaseStore::new_lease_set_typed_with_reply` (reply token +
+  instruction); `new_lease_set_typed` теперь делегирует в него.
+- `RouterContext::wrap_router_garlic` (Noise_N + DateTime + clove +
+  padding 900); общий `garlic_padding` для 956/900.
+- `RouterContext::{enable_local_destination, local_destination(_mut),
+  manage_lease_sets, publish_lease_set, confirm_lease_set_publish}`;
+  `Router::tick` отправляет `TunnelTransmit` публикации,
+  `confirm_delivery_status` сначала сверяет токен LS,
+  `Router::tick` — только при включённом destination'е.
+- Тесты `tests/local_destination.rs` (LS2 из лиз, монотонный
+  `published`, отсев старых лиз, жизненный цикл публикации,
+  таймаут/повтор, таймаут по latency/хопам, исключения) и
+  `tests/router_context.rs` (`wrap_router_garlic` → blocks с
+  DateTime/clove/padding; полный путь `manage_lease_sets` →
+  `TunnelData` → слои → `Delivery::Router` → garlic → `DatabaseStore`
+  с reply-token/инструкцией на лиз своего входящего → подтверждение
+  `DeliveryStatus`).
+- Живая проверка на стенде: `tests/live_i2pd_i2np.rs` теперь после
+  `DeliveryStatus` кладёт в роутерный garlic «маркерный»
+  `DatabaseStore` с `reply_token` и ждёт `DeliveryStatus` на него.
+  i2pd расшифровывает наш garlic (`Garlic: Block type 0` →
+  `Datetime`, `Block type 11` → clove, `Block type 254` →
+  `Padding`), кладёт RI (`NetDb: RouterInfo added`) и подтверждает
+  (`NTCP2: Sent length 55`). `DatabaseLookup` для этой проверки не
+  годится: не-флудфилл молча дропает его
+  (`I2NPProtocol.cpp:492-495`), поэтому ответа нет.
+
+## Остаётся
+
+- Полная живая публикация LS: нужен стенд-флудфилл с `transit`
+  (`notransit = false`), иначе наши входящие/исходящие туннели через
+  него не строятся, флудфиллов в netDb нет, а `Publish` уходит в
+  `SchedulePublishRetry`. Пока подтверждён только garlic на живом
+  i2pd.
+- `Publish` в i2pd при отсутствии совместимых туннелей пробует
+  **следующий** флудфилл (`Destination.cpp:695-730`); у нас —
+  `SchedulePublishRetry` после первого же отказа.
+- Нет `PublishVerificationTimer`/`RequestLeaseSet` (проверка, что LS
+  жив у флудфилла) и periodic re-publish — публикуем только при смене
+  набора лиз и на повторе по таймауту.
+- Destination-слой принимает только `LeaseSet`-публикацию: входящие
+  `Data`/garlic для destination'а (кроме `TunnelData` в туннель) — не
+  разбираются.
+- `InboundLease`/`created_at` не подтягивают `TunnelPool::SetLeaseSetUpdated`
+  отдельным событием: пересборка идёт в `manage_lease_sets` по факту
+  изменения набора лиз (эквивалентно, но без `post`).
+- Прежние хвосты: `tag_keys` без срока жизни, `TunnelTest` раз в
+  manage, периодическая проверка публикации LS.

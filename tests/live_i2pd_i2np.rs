@@ -26,12 +26,13 @@ use tokio::{net::TcpStream, time::timeout};
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 use uu_i2p::{
+    RouterContext,
     config::{ListenEndpoint, RouterConfig},
     crypto::I2PX25519Keys,
     database_store::{DatabaseStore, ReplyInstruction},
     delivery_status::{DELIVERY_STATUS_SIZE, DeliveryStatus},
     i2np::I2npMessageType,
-    i2np_message::I2npMessage,
+    i2np_message::{I2npBody, I2npMessage},
     ntcp2::{Ntcp2LocalConfig, Ntcp2Session},
     private_keys::I2PPrivateKeys,
     router_info::FullRouterInfo,
@@ -198,6 +199,82 @@ async fn send_database_store_and_receive_delivery_status() {
         );
         assert_ne!(ds.timestamp_ms, 0, "у DeliveryStatus timestamp_ms = 0");
         info!("OK: i2pd подтвердил наш DatabaseStore через DeliveryStatus");
-        return;
+        break;
+    }
+
+    // --- 7. Роутерный garlic (Noise_N) ----------------------------------
+    //
+    // Ровно так публикуется `LeaseSet` (`WrapECIESX25519MessageForRouter`
+    // → `CreateGarlicPayload`). Кладём в garlic `DatabaseStore` «маркерного»
+    // RI с `reply_token`: i2pd отвечает `DeliveryStatus` до проверок
+    // флудфилла (`NetDb.cpp:864-869`), так что ответ подтверждает, что
+    // garlic расшифрован и clove разобран. `DatabaseLookup` для этого не
+    // годится: не-флудфилл его молча дропает
+    // (`I2NPProtocol.cpp:492-495`).
+    let marker_keys = I2PPrivateKeys::generate_default().expect("marker keys");
+    let marker_cfg = RouterConfig::builder()
+        .keys(marker_keys)
+        .ntcp2_keys(I2PX25519Keys::generate(), [0x24; 16])
+        .ssu2_intro_key([0x25; 32])
+        .listen_ssu2_published(
+            "127.0.0.1:9002".parse().unwrap(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        )
+        .allow_reserved_advertise(true)
+        .build()
+        .expect("marker config");
+    let marker_ri = marker_cfg.build_router_info(now_ms()).expect("marker RI");
+    let marker_hash = *marker_ri.ident_hash();
+    let marker_bytes = marker_ri.to_buffer().expect("marker RI bytes");
+
+    let mut ctx = RouterContext::new(cfg).expect("RouterContext");
+    let remote_enc = remote_ri
+        .encryption_public_key()
+        .expect("i2pd RI has no ECIES-X25519 key");
+    let garlic_token: u32 = 0xFEED_FACE;
+    let marker_store = DatabaseStore::new_router_info(
+        marker_hash,
+        &marker_bytes,
+        garlic_token,
+        Some(ReplyInstruction {
+            tunnel_id: 0,
+            gateway: our_ident_hash,
+        }),
+    )
+    .expect("marker DatabaseStore");
+    let inner = I2npMessage::from_body(I2npBody::DatabaseStore(marker_store))
+        .expect("DatabaseStore message");
+    let garlic = ctx
+        .wrap_router_garlic(&inner, &remote_enc, uu_i2p::timestamp::now_s())
+        .expect("wrap router garlic");
+    info!(
+        "sending router garlic, payload_len={}",
+        garlic.payload().len()
+    );
+    session.send_i2np(&garlic).await.expect("send garlic");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timeout waiting for the garlic reply");
+        let reply = match timeout(remaining, session.recv_i2np()).await {
+            Ok(Ok(m)) => m,
+            Ok(Err(error)) => panic!("recv_i2np failed: {error}"),
+            Err(error) => panic!("timeout waiting for the garlic reply: {error}"),
+        };
+        info!(
+            "received I2NP (garlic reply): type={}, msg_id=0x{:08X}, payload_len={}",
+            reply.message_type(),
+            reply.msg_id(),
+            reply.payload().len(),
+        );
+        if reply.message_type() != I2npMessageType::DeliveryStatus {
+            continue;
+        }
+        let ds = DeliveryStatus::from_buffer(reply.payload()).expect("parse DeliveryStatus");
+        if ds.msg_id == garlic_token {
+            info!("OK: i2pd разобрал роутерный garlic и подтвердил вложенный DatabaseStore");
+            return;
+        }
     }
 }
