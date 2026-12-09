@@ -512,7 +512,7 @@ fn send_queue_packs_single_message() {
     let plan = ssu2_send::send_queue(&mut q, &cfg(&ack, 40), &mut rng, &p).expect("ok");
     assert!(plan.ack_block_sent);
     assert_eq!(plan.dropped, Vec::new());
-    assert!(q.is_empty());
+    assert_eq!(q, VecDeque::new());
     assert_eq!(plan.packets.len(), 1);
     assert_eq!(plan.packets[0].flags, SSU2_FLAG_IMMEDIATE_ACK_REQUESTED);
     assert_eq!(
@@ -530,7 +530,7 @@ fn send_queue_packs_two_messages_into_one_packet() {
     // ACK + 2 x I2NP = 52 <= 60, padding (68) не влезает.
     let plan = ssu2_send::send_queue(&mut q, &cfg(&ack, 60), &mut rng, &p).expect("ok");
     assert!(plan.ack_block_sent);
-    assert!(q.is_empty());
+    assert_eq!(q, VecDeque::new());
     assert_eq!(plan.packets.len(), 1);
     assert_eq!(
         kinds_of(&plan.packets[0]),
@@ -550,7 +550,7 @@ fn send_queue_flushes_when_message_does_not_fit() {
     let mut rng = Rolls::constant(0);
     let plan = ssu2_send::send_queue(&mut q, &cfg(&ack, 40), &mut rng, &p).expect("ok");
     assert!(plan.ack_block_sent);
-    assert!(q.is_empty());
+    assert_eq!(q, VecDeque::new());
     assert_eq!(plan.packets.len(), 2);
     assert_eq!(
         kinds_of(&plan.packets[0]),
@@ -574,7 +574,7 @@ fn send_queue_reduces_ack_block_to_fit() {
     let mut rng = Rolls::constant(0);
     let plan = ssu2_send::send_queue(&mut q, &cfg(&ack, 40), &mut rng, &p).expect("ok");
     assert!(plan.ack_block_sent);
-    assert!(q.is_empty());
+    assert_eq!(q, VecDeque::new());
     assert_eq!(plan.packets.len(), 1);
     assert_eq!(plan.packets[0].flags, 0);
     let b = blocks(&plan.packets[0].payload);
@@ -610,7 +610,7 @@ fn send_queue_delegates_long_message_to_fragmentation() {
     let mut rng = Rolls::constant(0);
     let plan = ssu2_send::send_queue(&mut q, &cfg(&ack, 100), &mut rng, &p).expect("ok");
     assert!(plan.ack_block_sent);
-    assert!(q.is_empty());
+    assert_eq!(q, VecDeque::new());
     assert_eq!(plan.packets.len(), 3, "ACK + первый + продолжение");
     assert_eq!(reassemble(&plan.packets, p.max_num_fragments()), Some(msg));
 }
@@ -626,7 +626,7 @@ fn send_queue_drops_expired_message() {
     let plan = ssu2_send::send_queue(&mut q, &c, &mut rng, &p).expect("ok");
     assert_eq!(plan.dropped.len(), 1);
     assert_eq!(plan.packets, Vec::new());
-    assert!(q.is_empty());
+    assert_eq!(q, VecDeque::new());
 }
 
 #[test]
