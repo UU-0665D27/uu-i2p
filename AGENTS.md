@@ -54,6 +54,9 @@ cargo clippy --all-targets                     # линты в Cargo.toml, см.
   garlic, обработка `DatabaseStore`/`DatabaseLookup`; плоскость данных
   destination'а (`DestinationData`, `send_to_destination`,
   `destination_ecies` — отдельный ECIES-ключ destination'а).
+- `src/stream.rs` — streaming-протокол поверх `Data`: `Stream`
+  (SYN/SYNACK, окно, ACK/NACK, повторы, CLOSE) и `StreamManager`
+  (порты, accept, диспетчеризация по stream id); транспорт — снаружи.
 - `src/ssu2_*.rs` — примитивы SSU2; `src/ssu2_pool.rs` — UDP-транспорт
   (один сокет + одна задача, синхронный `PoolState`).
 - `src/ntcp2.rs` / `src/ntcp2_pool.rs` — рукопожатие/сессия NTCP2 и TCP-пул.

@@ -1903,3 +1903,63 @@ grep -n "StreamingDestination::AcceptStream\|AcceptOnce" -A25 /home/u_uu/Documen
 grep -n "GetClosestFloodfill\|DatabaseLookup.*LeaseSet" src/router_context.rs src/netdb_requests.rs
 grep -n "HandleDatabaseLookup.*LeaseSet\|FindLeaseSet" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp
 ```
+
+## Итерация 26 — streaming-движок
+
+Цель: протокол поверх `Data`-плоскости из итерации 25 — SYN/SYNACK,
+данные, ACK/NACK, повторы, CLOSE. Без congestion control i2pd и без
+привязки к `Router` (это следующие шаги).
+
+Сделано (2026-12-09), `src/stream.rs`:
+
+- `Stream`: состояния `New/Open/Closing/Closed/Reset/Terminated`,
+  `sendStreamID`/`receiveStreamID`, `seqn` (SYN = 0, data с 1),
+  out-of-order буфер до `window*3`, окно неподтверждённых
+  (`INITIAL_WINDOW = 10`), RTO и до `MAX_RESEND_ATTEMPTS` повторов.
+- SYN как в `Stream::SendBuffer` (`Streaming.cpp:1120-1200`): флаги
+  `SYNCHRONIZE|FROM_INCLUDED|MAX_PACKET_SIZE_INCLUDED`, опции
+  identity (без подписи — i2pd тогда сам ставит `m_DontSign`) + MTU;
+  входящий поток строится из SYN и отвечает симметричным SYN, его
+  `sendStreamID` = `receiveStreamID` из SYN (`Streaming.cpp:227`).
+- ACK: plain-пакет с `seqn = 0`, `ackThrough` + NACK'и по дыркам
+  (`SendQuickAck`, `Streaming.cpp:1228-1400`); ACK не порождает ACK.
+- `CLOSE`/`RESET`; локальный `close()` шлёт FIN только после очереди и
+  подтверждения окна; полученный CLOSE подтверждается своим CLOSE.
+- `StreamDatagram` несёт готовый wire-пакет, `remote`, `from_port`
+  (наш порт) и `to_port` (чужой) — ровно то, что нужно
+  `build_destination_garlic`.
+- `StreamManager` — аналог `StreamingDestination`: `listen(port)`,
+  `connect(remote, local, remote)`, `accept()`, диспетчеризация по
+  `sendStreamID` (SYN с нулём создаёт поток), `write/read`,
+  `take_received`, `close/remove`, `poll(now)`.
+
+Тесты `tests/stream.rs`:
+
+- менеджер ↔ менеджер: handshake, данные в обе стороны, ACK, CLOSE;
+- потеря первого Data → повтор через RTO (байты те же);
+- два `RouterContext`-флудфилла: полный путь через ECIES-garlic,
+  `Data`-конверт, порты 777→4242 и обратно, CLOSE.
+
+Осталось:
+
+- `RouterContext`: поле `StreamManager`, `stream_listen/connect/write/
+  read/accept`, `manage_streams(now)` → `build_destination_garlic` +
+  `wrap_destination_transmit` (аналог `Stream::SendPackets`);
+- `Router`: async `tcp_stream`/`tcp_bind_lambda` из `WANTS.txt`,
+  reader/writer-половины, резолвинг b32 (`base32.rs`);
+- live-тест с i2pd: наш SYN/Data против `StreamingDestination`
+  (проверить, что i2pd принимает SYN без подписи и находит LS2 из
+  приложенного `DatabaseStore`-клова);
+- congestion control, RTT/EWMA, delayed ACK, choke-флаги — по мере
+  надобности; сейчас окно фиксированное.
+
+## Grep-выражения следующей итерации
+
+```sh
+grep -n "struct Stream\b\|StreamManager\|pub fn poll" src/stream.rs
+grep -n "stream::\|StreamManager\|stream_listen\|manage_streams" src/router_context.rs src/router.rs
+grep -n "ClientDestination::HandleDataMessage\|StreamingDestination::HandleNextPacket" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "Stream::SendPackets" -A70 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "CreateNewOutgoingStream\|AcceptStream\|AcceptOnce" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "pub fn decode\|from_b32\|b32" src/base32.rs
+```

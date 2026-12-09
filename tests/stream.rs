@@ -1,0 +1,338 @@
+//! Тесты streaming-движка: [`uu_i2p::stream`].
+//!
+//! Здесь проверяется сам протокол (SYN/данные/ACK/повторы/CLOSE), а
+//! транспорт подставляется двумя способами:
+//!
+//! - напрямую [`StreamManager`] ↔ [`StreamManager`] — без garlic, чтобы
+//!   видеть только стриминговые пакеты;
+//! - через два [`RouterContext`] с настоящим ECIES-garlic и `Data`
+//!   (шов из итерации 25), чтобы проверить порты и протокол.
+
+use uu_i2p::{
+    I2PPrivateKeys, I2PX25519Keys, IdentHash, RouterConfig, RouterContext, StreamConfig,
+    StreamDatagram, StreamManager, StreamStatus, router_context::DestinationData,
+    streaming::PROTOCOL_TYPE_STREAMING, tunnel_pool::InboundLease,
+};
+
+/// Конфиг с коротким RTO, чтобы тесты не ждали 9 секунд.
+fn test_config() -> StreamConfig {
+    StreamConfig {
+        rto_ms: 100,
+        max_resends: 3,
+        ..StreamConfig::default()
+    }
+}
+
+/// Доставляет все пакеты `from` в `to`; возвращает `true`, если что-то
+/// было доставлено.
+fn pump_managers(from: &mut StreamManager, to: &mut StreamManager, now_ms: u64) -> bool {
+    let datagrams = from.poll(now_ms);
+    let mut delivered = false;
+    for datagram in datagrams {
+        delivered = true;
+        to.handle_payload(&datagram.packet, datagram.from_port, datagram.to_port)
+            .expect("peer accepts packet");
+    }
+    delivered
+}
+
+#[test]
+fn managers_complete_handshake_data_and_close() {
+    let alice_keys = I2PPrivateKeys::generate_default().expect("alice keys");
+    let bob_keys = I2PPrivateKeys::generate_default().expect("bob keys");
+    let bob_ident = *bob_keys.public().ident_hash();
+
+    let mut alice = StreamManager::new(&alice_keys, test_config());
+    let mut bob = StreamManager::new(&bob_keys, test_config());
+    bob.listen(4242);
+
+    let alice_id = alice.connect(bob_ident, 0, 4242).expect("connect");
+    assert_eq!(
+        alice.stream(alice_id).expect("stream").status(),
+        StreamStatus::New
+    );
+
+    // SYN → входящий поток у Боба, SYNACK → Alice.
+    assert!(pump_managers(&mut alice, &mut bob, 0));
+    let bob_id = bob.accept().expect("incoming stream");
+    assert!(pump_managers(&mut bob, &mut alice, 0));
+
+    let alice_stream = alice.stream(alice_id).expect("alice stream");
+    assert!(alice_stream.is_established());
+    assert_eq!(alice_stream.status(), StreamStatus::Open);
+    let bob_stream = bob.stream(bob_id).expect("bob stream");
+    assert!(bob_stream.is_established());
+    assert!(bob_stream.is_incoming());
+
+    // Данные Alice → Bob.
+    assert_eq!(alice.write(alice_id, b"hello bob").expect("write"), 9);
+    assert!(pump_managers(&mut alice, &mut bob, 10));
+    assert_eq!(bob.take_received(bob_id).expect("bob reads"), b"hello bob");
+
+    // ACK забирает пакет из окна Alice.
+    assert!(pump_managers(&mut bob, &mut alice, 20));
+    assert!(alice.stream(alice_id).expect("stream").is_established());
+
+    // Данные Bob → Alice.
+    assert_eq!(bob.write(bob_id, b"hello alice").expect("write"), 11);
+    assert!(pump_managers(&mut bob, &mut alice, 30));
+    assert_eq!(
+        alice.take_received(alice_id).expect("alice reads"),
+        b"hello alice"
+    );
+
+    // Закрытие Alice: CLOSE уходит после очереди.
+    alice.close(alice_id).expect("close");
+    assert!(pump_managers(&mut alice, &mut bob, 40));
+    let bob_stream = bob.stream(bob_id).expect("bob stream");
+    assert!(bob_stream.is_peer_closed());
+    assert_eq!(bob_stream.status(), StreamStatus::Closed);
+
+    // Bob отвечает CLOSE.
+    assert!(pump_managers(&mut bob, &mut alice, 50));
+    let alice_stream = alice.stream(alice_id).expect("alice stream");
+    assert!(alice_stream.is_peer_closed());
+    assert_eq!(alice_stream.status(), StreamStatus::Closed);
+}
+
+#[test]
+fn lost_data_packet_is_retransmitted_after_rto() {
+    let alice_keys = I2PPrivateKeys::generate_default().expect("alice keys");
+    let bob_keys = I2PPrivateKeys::generate_default().expect("bob keys");
+    let bob_ident = *bob_keys.public().ident_hash();
+
+    let mut alice = StreamManager::new(&alice_keys, test_config());
+    let mut bob = StreamManager::new(&bob_keys, test_config());
+    bob.listen(4242);
+    let alice_id = alice.connect(bob_ident, 0, 4242).expect("connect");
+
+    // Установление.
+    let syn = alice.poll(0);
+    assert_eq!(syn.len(), 1);
+    bob.handle_payload(&syn[0].packet, syn[0].from_port, syn[0].to_port)
+        .expect("SYN");
+    let bob_id = bob.accept().expect("incoming");
+    for datagram in bob.poll(0) {
+        alice
+            .handle_payload(&datagram.packet, datagram.from_port, datagram.to_port)
+            .expect("SYNACK");
+    }
+
+    // Первый Data теряется.
+    for datagram in alice.poll(1) {
+        bob.handle_payload(&datagram.packet, datagram.from_port, datagram.to_port)
+            .expect("ACK");
+    }
+    alice.write(alice_id, b"lost then found").expect("write");
+    let lost = alice.poll(2);
+    assert_eq!(lost.len(), 1, "один Data-пакет");
+    assert_eq!(bob.take_received(bob_id).expect("empty"), []);
+
+    // Через RTO Alice повторяет тот же пакет.
+    let retransmit = alice.poll(103);
+    assert_eq!(retransmit.len(), 1, "повтор Data");
+    assert_eq!(retransmit[0].packet, lost[0].packet, "байты те же");
+    bob.handle_payload(
+        &retransmit[0].packet,
+        retransmit[0].from_port,
+        retransmit[0].to_port,
+    )
+    .expect("retransmitted Data");
+    assert_eq!(
+        bob.take_received(bob_id).expect("bob reads"),
+        b"lost then found"
+    );
+}
+
+/// Собирает `DestinationData` в `to` из одного [`StreamDatagram`] через
+/// garlic и сразу отдаёт их входящему менеджеру.
+fn pump_through_garlic(
+    from_ctx: &mut RouterContext,
+    from_mgr: &mut StreamManager,
+    to_ctx: &mut RouterContext,
+    to_mgr: &mut StreamManager,
+    now_ms: u64,
+) -> bool {
+    let datagrams = from_mgr.poll(now_ms);
+    let mut delivered = false;
+    for datagram in datagrams {
+        delivered = true;
+        send_datagram(from_ctx, to_ctx, to_mgr, &datagram, now_ms);
+    }
+    delivered
+}
+
+fn send_datagram(
+    from_ctx: &mut RouterContext,
+    to_ctx: &mut RouterContext,
+    to_mgr: &mut StreamManager,
+    datagram: &StreamDatagram,
+    now_ms: u64,
+) {
+    let Some(transmit) = from_ctx
+        .build_destination_garlic(
+            &datagram.remote,
+            datagram.from_port,
+            datagram.to_port,
+            PROTOCOL_TYPE_STREAMING,
+            &datagram.packet,
+            now_ms,
+        )
+        .expect("garlic built")
+    else {
+        return;
+    };
+    if let Some(reply) = to_ctx
+        .handle_garlic(transmit.message.payload())
+        .expect("peer handles garlic")
+    {
+        from_ctx
+            .handle_garlic(reply.message.payload())
+            .expect("reply handled");
+    }
+    for data in to_ctx.take_destination_data() {
+        feed_destination_data(to_mgr, &data);
+    }
+}
+
+fn feed_destination_data(manager: &mut StreamManager, data: &DestinationData) {
+    assert_eq!(data.protocol, PROTOCOL_TYPE_STREAMING);
+    manager
+        .handle_payload(&data.payload, data.from_port, data.to_port)
+        .expect("streaming payload");
+}
+
+/// Оба контекста — флудфиллы: входящий `LeaseSet2` собеседника
+/// сохраняется в LSDB, поэтому ответный garlic находит лизу.
+fn floodfill_with_destination() -> (RouterContext, StreamManager) {
+    let mut ctx = minimal_floodfill_ctx();
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    ctx.enable_local_destination(keys.clone())
+        .expect("local destination");
+    let manager = StreamManager::new(&keys, test_config());
+    (ctx, manager)
+}
+
+fn minimal_floodfill_ctx() -> RouterContext {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let ntcp2 = I2PX25519Keys::generate();
+    let cfg = RouterConfig::builder()
+        .keys(keys)
+        .ntcp2_keys(ntcp2, [0u8; 16])
+        .listen_unpublished("127.0.0.1:0".parse().expect("listen"))
+        .floodfill(true)
+        .build()
+        .expect("config");
+    RouterContext::new(cfg).expect("context")
+}
+
+#[test]
+fn stream_roundtrip_over_ecies_garlic() {
+    let (mut alice_ctx, mut alice) = floodfill_with_destination();
+    let (mut bob_ctx, mut bob) = floodfill_with_destination();
+    bob.listen(4242);
+
+    let bob_hash = *bob_ctx.local_destination().expect("bob dest").ident_hash();
+    let alice_hash = *alice_ctx
+        .local_destination()
+        .expect("alice dest")
+        .ident_hash();
+    assert_eq!(*alice.local(), alice_hash);
+    assert_eq!(*bob.local(), bob_hash);
+
+    // Обоим destination'ам — по лизе, чтобы собрался LeaseSet2.
+    let lease_time_s = now_ms_plus(0) / 1000;
+    alice_ctx
+        .local_destination_mut()
+        .expect("alice dest")
+        .update_lease_set(
+            lease_time_s,
+            &[InboundLease::new(
+                IdentHash::from_array([0xA1; 32]),
+                1111,
+                lease_time_s,
+            )],
+        )
+        .expect("alice LS2");
+    bob_ctx
+        .local_destination_mut()
+        .expect("bob dest")
+        .update_lease_set(
+            lease_time_s,
+            &[InboundLease::new(
+                IdentHash::from_array([0xB2; 32]),
+                4242,
+                lease_time_s,
+            )],
+        )
+        .expect("bob LS2");
+
+    // Alice узнаёт LS2 Боба до первого SYN.
+    let bob_ls = bob_ctx
+        .local_destination()
+        .expect("bob dest")
+        .lease_set()
+        .expect("bob LS2")
+        .to_buffer()
+        .expect("bob LS2 bytes");
+    let store = uu_i2p::database_store::DatabaseStore::new_lease_set_typed(
+        bob_hash,
+        uu_i2p::database_store::StoreType::LeaseSet2,
+        bob_ls,
+    )
+    .expect("store");
+    alice_ctx
+        .handle_database_store(&store.to_buffer().expect("store bytes"))
+        .expect("Alice stores Bob LS2");
+
+    let alice_id = alice.connect(bob_hash, 777, 4242).expect("connect");
+    let mut now_ms = now_ms_plus(10);
+    for _ in 0..6 {
+        pump_through_garlic(&mut alice_ctx, &mut alice, &mut bob_ctx, &mut bob, now_ms);
+        pump_through_garlic(&mut bob_ctx, &mut bob, &mut alice_ctx, &mut alice, now_ms);
+        now_ms = now_ms.saturating_add(20);
+    }
+    let bob_id = bob.accept().expect("incoming stream");
+
+    // Alice → Bob.
+    alice.write(alice_id, b"over garlic").expect("write");
+    for _ in 0..6 {
+        pump_through_garlic(&mut alice_ctx, &mut alice, &mut bob_ctx, &mut bob, now_ms);
+        pump_through_garlic(&mut bob_ctx, &mut bob, &mut alice_ctx, &mut alice, now_ms);
+        now_ms = now_ms.saturating_add(20);
+    }
+    assert_eq!(
+        bob.take_received(bob_id).expect("bob reads"),
+        b"over garlic"
+    );
+
+    // Bob → Alice.
+    bob.write(bob_id, b"and back").expect("write");
+    for _ in 0..6 {
+        pump_through_garlic(&mut bob_ctx, &mut bob, &mut alice_ctx, &mut alice, now_ms);
+        pump_through_garlic(&mut alice_ctx, &mut alice, &mut bob_ctx, &mut bob, now_ms);
+        now_ms = now_ms.saturating_add(20);
+    }
+    assert_eq!(
+        alice.take_received(alice_id).expect("alice reads"),
+        b"and back"
+    );
+
+    // Закрытие доезжает в обе стороны.
+    alice.close(alice_id).expect("close");
+    for _ in 0..8 {
+        pump_through_garlic(&mut alice_ctx, &mut alice, &mut bob_ctx, &mut bob, now_ms);
+        pump_through_garlic(&mut bob_ctx, &mut bob, &mut alice_ctx, &mut alice, now_ms);
+        now_ms = now_ms.saturating_add(20);
+    }
+    assert!(bob.stream(bob_id).expect("bob").is_peer_closed());
+    assert!(alice.stream(alice_id).expect("alice").is_peer_closed());
+}
+
+fn now_ms_plus(delta_ms: u64) -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .saturating_add(delta_ms)
+}

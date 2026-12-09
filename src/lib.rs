@@ -63,6 +63,7 @@ pub mod ssu2_send;
 pub mod ssu2_session;
 pub mod ssu2_timers;
 pub mod ssu2_token;
+pub mod stream;
 pub mod streaming;
 pub mod tag;
 pub mod timestamp;
@@ -142,6 +143,10 @@ pub use router_info_address::{
 pub use short_tunnel_build::{SHORT_TUNNEL_BUILD_HEADER_SIZE, ShortTunnelBuildBody};
 pub use signature::{CryptoKeyType, SigningKeyType};
 pub use ssu2_pool::{Ssu2Event, Ssu2Local, Ssu2Pool};
+pub use stream::{
+    DEFAULT_MTU, INITIAL_RTO_MS, INITIAL_WINDOW, MAX_RESEND_ATTEMPTS, Stream, StreamConfig,
+    StreamDatagram, StreamManager, StreamStatus,
+};
 pub use streaming::{
     DataMessage, PROTOCOL_TYPE_DATAGRAM, PROTOCOL_TYPE_DATAGRAM2, PROTOCOL_TYPE_DATAGRAM3,
     PROTOCOL_TYPE_RAW, PROTOCOL_TYPE_STREAMING, StreamingPacket, unwrap_data_message,
