@@ -1,0 +1,21 @@
+[package]
+name = "uu-i2p-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.uu-i2p]
+path = ".."
+
+[[bin]]
+name = "LeaseSet2"
+path = "fuzz_targets/LeaseSet2.rs"
+test = false
+doc = false
+bench = false
