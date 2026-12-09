@@ -1743,7 +1743,7 @@ grep -n "LeaseSetDestination::Publish\|HandlePublishConfirmationTimer\|CreateNew
 - Прежние хвосты: `tag_keys` без срока жизни, `TunnelTest` раз в
   manage, периодическая проверка публикации LS.
 
-# Итерация 2026-12-08 (24, кандидат): сеть i2pd в netns и соединение по требованию
+# Итерация 2026-12-08 (24): сеть i2pd в netns и соединение по требованию
 
 ## Откуда
 
@@ -1761,23 +1761,48 @@ N i2pd в отдельных network namespace, veth+bridge `10.66.0.0/24`,
 В i2pd `Transports::PostMessages` (`Transports.cpp:497-540`) в этом
 случае заводит `Peer` и звонит по RI из netDb.
 
-## Что делать
+## Сделано (2026-12-09)
 
-- `Router::send` (или обёртка над транспортами): если сессии нет,
-  найти RI в netDb и `dial` (шов — `TransportPool`/`RouterPolicy`, как
-  `Transports::PostMessages`); ошибку «нет RI»/«недостижим» оставить
-  прежней.
-- Не звонить себе (`ident == own`), не звонить забаненным и
-  `IsUnreachable` (`Transports.cpp:526-532`).
-- Лаборатория: `./run_netns_lab.sh up --keep --nodes 4 --floodfills 1,2`
-  и `--uu`, смотреть, что предупреждение `no session for peer` исчезает,
-  а транзитные туннели доходят до `TunnelData` на следующем хопе.
+- `Router::send_to_peer` — аналог `Transports::PostMessages`
+  (`Transports.cpp:497-540`): себе не звоним, нет RI в netDb →
+  `request_router` и дроп, недостижимому/старому
+  (`NETDB_MIN_ALLOWED_VERSION`, `is_high_bandwidth`) не звоним,
+  иначе `dial` и `send`.
+- Через `send_to_peer` идут транзит (`TunnelData::Forward`,
+  `TunnelGateway::Forward`, `send_build_next`,
+  `deliver_own_build_reply`), тиковые отправки (`TunnelTest`,
+  публикация LS2, `DatabaseLookup`, публикация RI, flood
+  `DatabaseStore`). Ответы `DeliveryStatus`/`DatabaseLookup` пока
+  остаются на `send_via(kind)`: сессия для них обычно уже есть —
+  расхождение с i2pd помечено в коде (`// TODO(send-to-peer)`).
+- `TransportEvent::RouterInfo`/`PoolEvent::RouterInfo`: `from` —
+  identity **самого RI**, а не сессии. В data-фазе блок может нести RI
+  третьей стороны (RI Charlie в `PeerTest` msg 2/3), и i2pd кладёт его
+  в netDb под его собственным хешем (`SSU2Session.cpp:2009-2039`,
+  `NTCP2.cpp:1331-1352`). До фикса `store_router_info` собирал
+  `DatabaseStore` с ключом сессии и получал
+  `DatabaseStore key != RI ident_hash`.
+- Лаборатория: `./run_netns_lab.sh up --nodes 3 --floodfills 1,2
+  --settle 60 --uu --uu-secs 180 --run 60 ...` — `no session for peer`
+  больше не встречается, `PeerTest` подписывается
+  (`Ssu2Local::with_private_keys`), `DatabaseStore key !=` — 0.
+- Тесты `tests/router.rs`: `peer_ri(version, with_address)` и
+  дозвон/пропуски (нет RI → поиск, недостижим, старая версия, себе).
+  `tests/ssu2_pool.rs`/`tests/ntcp2_pool.rs` — прежние ожидания
+  `from == ident` сохраняются (для своего RI это тот же хеш).
+- Заодно убрана флаки `manage_lease_sets_publishes_through_own_outbound`:
+  флудфилл попадал в выбор хопа, а `TestHop` есть только у фейковых
+  хопов — теперь RI флудфилла кладётся в netDb после установления
+  туннелей.
 
 ## Grep-выражения
 
 ```sh
-grep -n "pub async fn send\|pub async fn dial\|fn tick" -B8 -A40 src/router.rs
+grep -n "fn send_to_peer" -B8 -A60 src/router.rs
+grep -n "send_to_peer(" src/router.rs
 grep -n "no session for peer" -B10 -A10 src/ssu2_pool.rs src/ntcp2_pool.rs
+grep -n "Ssu2Event::RouterInfo\|PoolEvent::RouterInfo" -B12 -A8 src/ssu2_pool.rs src/ntcp2_pool.rs
 grep -n "Transports::PostMessages\|Transports::SendMessages" -A60 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp
-grep -n "netdb().find\|find_router_info" -B4 -A12 src/router_context.rs src/netdb.rs
+grep -n "HandleRouterInfo" -A35 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
+grep -n "eNTCP2BlkRouterInfo" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NTCP2.cpp
 ```

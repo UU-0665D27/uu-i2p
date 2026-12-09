@@ -466,7 +466,7 @@ impl LocalRouter {
             .map(|listener| listener.local_addr().expect("ntcp2 local_addr"));
 
         let mut builder = RouterConfig::builder()
-            .keys(router_keys)
+            .keys(router_keys.clone())
             .ntcp2_keys(ntcp2_static, [0x42; 16])
             .listen_ssu2_published(addr, published_ip)
             .ssu2_intro_key(intro)
@@ -484,7 +484,10 @@ impl LocalRouter {
         let own = *ctx.own_ident_hash();
         let own_ri = ctx.own_ri().to_buffer().expect("own RouterInfo");
         let local = Ssu2Local::new(static_keys, intro, own_ri.clone(), DEFAULT_NET_ID, false)
-            .expect("Ssu2Local");
+            .expect("Ssu2Local")
+            // Подпись `PeerTest` (роли Alice/Charlie): без неё i2pd
+            // получает unsigned msg 3 и отвечает `error code 68`.
+            .with_private_keys(router_keys);
         // Один список банов на SSU2 и NTCP2 (i2pd `Transports::m_BanList`).
         let ban = Arc::new(BanList::new());
         let mut pools: Vec<Arc<dyn TransportPool>> = vec![Arc::new(

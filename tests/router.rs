@@ -447,6 +447,29 @@ fn add_foreign_ri(ctx: &mut RouterContext, floodfill: bool) -> IdentHash {
     ident
 }
 
+/// Чужой RI с заданной версией — для проверок `send_to_peer`.
+///
+/// `with_address == false` даёт RI без адресов: по правилам i2pd
+/// (`RouterInfo::is_unreachable`, `RouterInfo.cpp:508`) он недостижим и
+/// дозваниваться до него нельзя.
+fn peer_ri(version: u32, with_address: bool) -> FullRouterInfo {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let mut builder = RouterInfo::builder()
+        .timestamp(real_now_ms())
+        .caps(RouterInfoCaps::parse(b"R"))
+        .version(version)
+        .net_id(2);
+    if with_address {
+        builder = builder.add_address(I2PAddress::ssu2_published(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            1234,
+            I2PTag::from_array([0x11; 32]),
+            I2PTag::from_array([0x22; 32]),
+        ));
+    }
+    FullRouterInfo::from_keys(&keys, builder.build()).expect("ri")
+}
+
 /// Роутер с `FakeClock`, тестовой политикой и записывающим наблюдателем.
 fn new_router(
     ctx: RouterContext,
@@ -1739,8 +1762,10 @@ fn assert_garlic_reply(
 #[tokio::test]
 async fn short_tunnel_build_is_accepted_and_forwarded() {
     let clock = FakeClock::new(NOW_MS);
-    let ctx = context(false);
-    let next = IdentHash::from_array([0x77; 32]);
+    let mut ctx = context(false);
+    // Следующему хопу нужен RI в netDb: `send_to_peer` дозванивается,
+    // как i2pd `Transports::SendMessage`.
+    let next = add_foreign_ri(&mut ctx, false);
     let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
     hop.is_gateway = false; // транзитный хоп: пересылает, не разбирает
     let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
@@ -1764,8 +1789,10 @@ async fn short_tunnel_build_is_accepted_and_forwarded() {
 #[tokio::test]
 async fn short_tunnel_build_endpoint_replies_to_creator() {
     let clock = FakeClock::new(NOW_MS);
-    let ctx = context(false);
-    let creator = IdentHash::from_array([0x02; 32]);
+    let mut ctx = context(false);
+    // Создателю нужен RI в netDb — иначе ответ дропнется (i2pd тоже
+    // сначала ищет RI, а без него сообщение теряет).
+    let creator = add_foreign_ri(&mut ctx, false);
     let hop = our_hop(&ctx, creator, 0x1234, 0x5678, true);
     let (request, keys) = build_request_for_us(&ctx, &hop, 0xBEEF);
     let garlic = keys.garlic.clone().expect("endpoint получает garlic-ключ");
@@ -1816,8 +1843,8 @@ async fn tick_expires_participating_tunnels() {
 #[tokio::test]
 async fn tunnel_data_is_forwarded_through_participating_tunnel() {
     let clock = FakeClock::new(NOW_MS);
-    let ctx = context(false);
-    let next = IdentHash::from_array([0x77; 32]);
+    let mut ctx = context(false);
+    let next = add_foreign_ri(&mut ctx, false);
     let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
     hop.is_gateway = false; // транзитный хоп: пересылает, не разбирает
     let (request, keys) = build_request_for_us(&ctx, &hop, 0xABCD);
@@ -1852,9 +1879,120 @@ async fn tunnel_data_is_forwarded_through_participating_tunnel() {
     let sent = fake.sent();
     assert_eq!(sent.len(), 1, "транзитный хоп пересылает дальше");
     assert_eq!(sent[0].0, next);
+    assert!(
+        fake.connects().contains(&(next, None)),
+        "send_to_peer дозванивается до следующего хопа по RI"
+    );
     assert_eq!(sent[0].1.message_type(), I2npMessageType::TunnelData);
     let forwarded = TunnelDataBody::from_buffer(sent[0].1.payload()).unwrap();
     assert_eq!(forwarded.tunnel_id, hop.next_tunnel_id);
+}
+
+/// Следующего хопа нет в netDb: `send_to_peer` заводит поиск RI и
+/// сообщение не отправляет (i2pd `Transports::PostMessages`).
+#[tokio::test]
+async fn transit_forward_with_unknown_next_hop_requests_router_info() {
+    let clock = FakeClock::new(NOW_MS);
+    let ctx = context(false);
+    let next = IdentHash::from_array([0x77; 32]);
+    let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
+    hop.is_gateway = false;
+    let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), request)
+        .await
+        .expect("build");
+
+    assert!(fake.sent().is_empty(), "без RI сообщение не уходит");
+    assert!(fake.connects().is_empty(), "без RI не звоним");
+    let request = router
+        .context()
+        .netdb_requests()
+        .get(&next)
+        .expect("поиск RI заведён");
+    assert!(request.is_active);
+}
+
+/// Недостижимому следующему хопу не звоним и RI для него не ищем:
+/// запись в netDb уже есть (i2pd `PostMessages`: `IsUnreachable`).
+#[tokio::test]
+async fn transit_forward_skips_unreachable_next_hop() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let ri = peer_ri(970, false);
+    let next = *ri.ident_hash();
+    ctx.netdb_mut().insert(ri);
+    let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
+    hop.is_gateway = false;
+    let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), request)
+        .await
+        .expect("build");
+
+    assert!(fake.sent().is_empty(), "недостижимому не шлём");
+    assert!(fake.connects().is_empty(), "недостижимый — не звоним");
+    assert!(
+        router.context().netdb_requests().get(&next).is_none(),
+        "RI уже есть — поиск не нужен"
+    );
+}
+
+/// Слишком старый и не high-bandwidth роутер: i2pd не звонит и ему
+/// (`Transports.cpp:526-532`).
+#[tokio::test]
+async fn transit_forward_skips_too_old_next_hop() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let ri = peer_ri(950, true);
+    let next = *ri.ident_hash();
+    ctx.netdb_mut().insert(ri);
+    let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
+    hop.is_gateway = false;
+    let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), request)
+        .await
+        .expect("build");
+
+    assert!(fake.sent().is_empty(), "старому роутеру не шлём");
+    assert!(fake.connects().is_empty(), "старая версия — не звоним");
+}
+
+/// Себе не звоним и свой RI не ищем: i2pd отдаёт такое сообщение в
+/// `m_LoopbackHandler` (`Transports.cpp:502-507`). Сам loopback пока не
+/// реализован, но дозвон/поиск обязан быть отсечён.
+#[tokio::test]
+async fn transit_forward_to_self_does_not_dial() {
+    let clock = FakeClock::new(NOW_MS);
+    let ctx = context(false);
+    let our = *ctx.own_ident_hash();
+    let mut hop = our_hop(&ctx, our, 0x1234, 0x5678, false);
+    hop.is_gateway = false;
+    let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    router
+        .handle_message(Transport::Ssu2, &IdentHash::from_array([0x01; 32]), request)
+        .await
+        .expect("build");
+
+    assert!(fake.sent().is_empty(), "себе не шлём");
+    assert!(fake.connects().is_empty(), "себе не звоним");
+    assert!(
+        router.context().netdb_requests().get(&our).is_none(),
+        "свой RI не ищем"
+    );
 }
 
 #[tokio::test]
@@ -2004,12 +2142,13 @@ async fn outbound_endpoint_delivers_router_and_tunnel() {
         .insert(FullRouterInfo::from_buffer(&peer_bytes).expect("peer ri"));
     // Этот RI придёт `Local`-доставкой.
     let (stored_ident, stored_bytes) = foreign_ri(false);
+    // Создателю туннеля отвечаем garlic-ом: его RI нужен для дозвона.
+    let creator = add_foreign_ri(&mut ctx, false);
 
     let (mut router, observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
 
     // Чужой создатель строит 1-хоповый исходящий туннель, endpoint — мы.
-    let creator = IdentHash::from_array([0xCC; 32]);
     let mut rng = StdRng::seed_from_u64(31);
     let config =
         TunnelConfig::outbound(&[our_ident], GATEWAY_TUNNEL_ID, creator, &mut rng).expect("config");

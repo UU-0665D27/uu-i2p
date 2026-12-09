@@ -898,7 +898,28 @@ async fn run_session(
                             }
                         },
                         Ntcp2Block::RouterInfo { ri_bytes, .. } => {
-                            Some(PoolEvent::RouterInfo { from: ident, ri_bytes })
+                            // `from` — identity **самого** RI: i2pd кладёт
+                            // блок в netDb под его собственным хешем и лишь
+                            // затем сверяет с identity сессии
+                            // (`NTCP2.cpp:1331-1352`). Флаг gzip i2pd в
+                            // NTCP2 не обрабатывает — буфер идёт в
+                            // `AddRouterInfo` как есть.
+                            match FullRouterInfo::from_buffer(&ri_bytes) {
+                                Ok(ri) => match ri.verify(&ri_bytes) {
+                                    Ok(()) => Some(PoolEvent::RouterInfo {
+                                        from: *ri.ident_hash(),
+                                        ri_bytes,
+                                    }),
+                                    Err(error) => {
+                                        warn!(peer = %ident.to_base64(), %error, "ntcp2 pool: подпись RouterInfo отвергнута");
+                                        None
+                                    }
+                                },
+                                Err(error) => {
+                                    warn!(peer = %ident.to_base64(), %error, "ntcp2 pool: RouterInfo не разобрался");
+                                    None
+                                }
+                            }
                         }
                         Ntcp2Block::Termination { reason, seqn } => {
                             debug!(

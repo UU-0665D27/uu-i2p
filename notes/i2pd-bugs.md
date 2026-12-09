@@ -1287,6 +1287,43 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   --ignored` на стенде `3.0.0-244-ga75bfb78`; строка UBSan в
   `/tmp/opencode/i2pd-ssu2.log` сразу после `Daemon: Starting Transports`.
 
+## 28. SSU2: introducers мутируются без `m_RouterInfoMutex` → UAF в `RouterInfo` (crash)
+
+- Нашёл **cry4me** (IRC `#dev@irc.ilita.i2p`, 2026-12-08 03:22:50:
+  «uaf is in RouterInfo»); `orignal` смотрит причину.
+- Файл: `libi2pd/RouterContext.cpp:619-647` —
+  `AddSSU2Introducer`/`RemoveSSU2Introducer`/`UpdateSSU2Introducer`/
+  `ClearSSU2Introducers`; сами мутации — в
+  `libi2pd/RouterInfo.cpp:1561-1610` (`LocalRouterInfo::*SSU2Introducer`).
+  Сериализация — `RouterContext::UpdateRouterInfo`
+  (`RouterContext.cpp:262-269`) под `m_RouterInfoMutex` →
+  `LocalRouterInfo::CreateBuffer`/`WriteToStream`
+  (`RouterInfo.cpp:1227-1240`, `1306+`).
+- Что не так: четыре mutator'а меняют `ssu->introducers`
+  (`push_back`/`erase`/изменение `iTag`/`iExp`/`clear`) **без**
+  `m_RouterInfoMutex`. При этом `RouterInfo::GetAddresses`
+  (`RouterInfo.cpp:958-964`) лишь атомарно копирует `shared_ptr` на
+  контейнер `Addresses`, а не сами `Address`; `WriteToStream` идёт по
+  тем же объектам и читает `introducers`, пока другой поток их меняет.
+  `orignal` в чате: «it makes copy under mutex» → «well not mutex but
+  atomic»; `cry4me`: «the atomic only copies the shared_ptr to the
+  address array, not the addresses themselves, while
+  CreateBuffer/WriteToStream iterates it under that mutex».
+- Триггер: обновление introducer'ов (SSU2 NAT/внешний адрес) параллельно
+  с сериализацией своего `RouterInfo` — публикация RI, ответы
+  `DatabaseStore`, рукопожатия SSU2/NTCP2, сохранение netDb.
+- Последствие: use-after-free/порча кучи в `RouterInfo`, падение роутера.
+- Фикс в i2pd: на `3.0.0-245-gc536494c` не исправлено. Варианты: взять
+  `m_RouterInfoMutex` во всех четырёх mutator'ах (и любых других путях,
+  меняющих адреса) либо сделать контейнер адресов
+  immutable/copy-on-write — копировать содержимое под мьютексом, а не
+  только `shared_ptr`.
+- Разбор/репро: лог `#dev` —
+  `/home/u/.config/hexchat/logs/i2p-ilita/#dev.log` (строки около
+  `дек 08 03:22:50`). У нас в uu-i2p своего `LocalRouterInfo` нет:
+  свой RI собирается заново ([`crate::RouterContext::build_own_database_store`]),
+  поэтому гонка не воспроизводится.
+
 ## Шаблон новой записи
 
 ```markdown

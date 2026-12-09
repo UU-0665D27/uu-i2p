@@ -2186,7 +2186,6 @@ fn manage_lease_sets_publishes_through_own_outbound() {
     let floodfill = *floodfill_ri.ident_hash();
 
     let mut ctx = published_ssu2_ctx();
-    ctx.netdb_mut().insert(floodfill_ri);
     let mut hops_state = Vec::new();
     for _ in 0..4 {
         let (ri, hop) = foreign_hop();
@@ -2203,6 +2202,9 @@ fn manage_lease_sets_publishes_through_own_outbound() {
     let outbound = ctx.manage_tunnels(now_s + 20, (now_s + 20) * 1000);
     assert_eq!(outbound.builds.len(), 1);
     establish_in_context(&mut ctx, &mut hops_state, &outbound.builds[0], now_s + 20);
+    // Флудфилл кладём в netDb только после установления туннелей: иначе
+    // выбор хопа может взять его, а `TestHop` у флудфилла нет.
+    ctx.netdb_mut().insert(floodfill_ri);
     let outbound_key = outbound.builds[0].key;
     let inbound_key = inbound.builds[0].key;
     let inbound_lease = ctx

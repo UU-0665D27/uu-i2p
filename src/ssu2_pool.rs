@@ -1896,11 +1896,18 @@ impl PoolState {
                         Ok(ri_bytes) => match FullRouterInfo::from_buffer(&ri_bytes) {
                             Ok(ri) => match ri.verify(&ri_bytes) {
                                 Ok(()) => {
+                                    // `from` — identity **самого** RI, а не
+                                    // сессии: в data-фазе блок несёт RI
+                                    // третьей стороны (например, RI
+                                    // Charlie в `PeerTest` msg 2/3), и
+                                    // i2pd кладёт его в netDb под его
+                                    // собственным хешем (`SSU2Session.cpp:2009-2039`).
+                                    let ri_ident = *ri.ident_hash();
                                     // Кешируем до обработки PeerTest: msg 2/3
                                     // несут RI в том же payload'е.
-                                    self.ri_cache.insert(*ri.ident_hash(), ri_bytes.to_vec());
+                                    self.ri_cache.insert(ri_ident, ri_bytes.to_vec());
                                     self.emit(Ssu2Event::RouterInfo {
-                                        from: ident,
+                                        from: ri_ident,
                                         ri_bytes: ri_bytes.into_owned(),
                                     });
                                 }

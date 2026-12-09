@@ -100,6 +100,7 @@ use crate::{
     garlic_body::GarlicBody,
     i2np::I2npMessageType,
     i2np_message::{I2npBody, I2npMessage},
+    netdb::NETDB_MIN_ALLOWED_VERSION,
     ntcp2::Ntcp2Local,
     ntcp2_pool::{Ntcp2Pool, PoolEvent},
     router_context::{GarlicReply, RouterContext, StoreHandling, TunnelDataHandling},
@@ -1066,6 +1067,10 @@ impl Router {
         to: &IdentHash,
         message: I2npMessage,
     ) -> Result<()> {
+        // TODO(send-to-peer): ответы (`DeliveryStatus`, `DatabaseLookup`,
+        // garlic NSR) в i2pd тоже идут через `Transports::PostMessages`
+        // и при отсутствии сессии звонят по RI; здесь пока `send_to`
+        // без дозвона — сессия обычно уже есть.
         let transport = Arc::clone(
             self.transport(kind)
                 .ok_or(I2PError::Malformed("router: транспорт не подключён"))?,
@@ -1222,7 +1227,7 @@ impl Router {
         }
         for transmit in std::mem::take(&mut managed.transmits) {
             let to = transmit.to;
-            match self.send(&to, transmit.message).await {
+            match self.send_to_peer(&to, transmit.message).await {
                 Ok(()) => trace!(tunnel = ?transmit.tunnel, "router: TunnelTest отправлен"),
                 Err(error) => warn!(
                     peer = %to.to_base64(),
@@ -1238,7 +1243,7 @@ impl Router {
         // destination'а — пусто (роутер сам LS не публикует, как i2pd).
         for transmit in self.context.manage_lease_sets(now_ms) {
             let to = transmit.to;
-            match self.send(&to, transmit.message).await {
+            match self.send_to_peer(&to, transmit.message).await {
                 Ok(()) => trace!(
                     tunnel = ?transmit.tunnel,
                     "router: TunnelData с LeaseSet2 отправлен"
@@ -1263,7 +1268,7 @@ impl Router {
 
         for action in self.context.tick_netdb_requests(now_ms) {
             let to = action.to;
-            if let Err(error) = self.send(&action.to, action.message).await {
+            if let Err(error) = self.send_to_peer(&action.to, action.message).await {
                 warn!(peer = %to.to_base64(), %error, "router: DatabaseLookup не отправлен");
             }
         }
@@ -1368,7 +1373,7 @@ impl Router {
         let message = I2npMessage::from_body(I2npBody::DatabaseStore(store))?;
         let mut sent = 0;
         for target in &targets {
-            match self.send(target, message.clone()).await {
+            match self.send_to_peer(target, message.clone()).await {
                 Ok(()) => {
                     sent += 1;
                     debug!(
@@ -1845,30 +1850,74 @@ impl Router {
         }
     }
 
-    /// Отправляет сообщение пиру, при необходимости сначала дозвонившись.
+    /// Отправляет сообщение роутеру, при необходимости сначала
+    /// дозвонившись.
     ///
-    /// i2pd `Transports::SendMessage` поднимает соединение, а не только
-    /// пишет в уже открытое. Мы дозваниваемся по RI из netDb; если RI
-    /// нет — [`Self::send`] просто попробует транспорты.
+    /// Это аналог i2pd `Transports::PostMessages`
+    /// (`Transports.cpp:499-600`), через который i2pd проводит все
+    /// логические отправки (`SendMessage`): транзит туннелей, build-запросы,
+    /// публикацию RI/`LeaseSet2`, `DatabaseLookup`.
+    ///
+    /// Порядок как в i2pd:
+    ///
+    /// 1. себе не звоним (i2pd отдаёт в `m_LoopbackHandler`);
+    /// 2. если сессии нет — ищем RI в netDb; нет RI — заводим поиск и
+    ///    сообщение дропаем (i2pd кладёт его в `delayedMessages`, но
+    ///    очередь мы пока не держим);
+    /// 3. недостижимым и слишком старым роутерам не звоним;
+    /// 4. дозваниваемся и отправляем — SSU2 сам держит сообщение в
+    ///    очереди до установления сессии (`m_IntermediateQueue`).
     ///
     /// # Errors
     ///
-    /// Ошибки `dial` и отправки.
+    /// Ошибки `dial` и отправки. «Нет RI» и «недостижим» ошибкой не
+    /// считаются: i2pd в этих случаях сообщение просто теряет.
     pub(crate) async fn send_to_peer(
         &mut self,
         ident: &IdentHash,
         message: I2npMessage,
     ) -> Result<()> {
+        if ident == self.context.own_ident_hash() {
+            // TODO(loopback): отдавать в локальный обработчик, как i2pd
+            // `m_LoopbackHandler.PutNextMessage` (`Transports.cpp:502-507`).
+            debug!(peer = %ident.to_base64(), "router: сообщение себе — дропаем");
+            return Ok(());
+        }
         if !self.sessions.contains_key(ident) {
-            let ri_bytes = self
-                .context
-                .netdb()
-                .get(ident)
-                .map(FullRouterInfo::to_buffer)
-                .transpose()?;
-            if let Some(bytes) = ri_bytes {
-                self.dial(&bytes, None, None).await?;
+            let now_ms = self.clock.now_ms();
+            // Борроучекер: `ri` заимствует `self.context`, поэтому всё,
+            // что нужно после, копируем в этом же выражении.
+            let (ri_bytes, reachable, allowed) = match self.context.netdb().get(ident) {
+                None => (None, false, false),
+                Some(ri) => (
+                    Some(ri.to_buffer()?),
+                    self.context.netdb().is_reachable(ri),
+                    // i2pd `PostMessages`: слишком старый и не
+                    // high-bandwidth роутер — не звоним.
+                    ri.body().version.unwrap_or(0) >= NETDB_MIN_ALLOWED_VERSION
+                        || ri.body().caps.is_high_bandwidth(),
+                ),
+            };
+            let Some(ri_bytes) = ri_bytes else {
+                if self.context.request_router(*ident, now_ms) {
+                    debug!(
+                        peer = %ident.to_base64(),
+                        "router: RI нет — запросили у флудфиллов"
+                    );
+                } else {
+                    debug!(peer = %ident.to_base64(), "router: RI нет, поиск уже идёт");
+                }
+                return Ok(());
+            };
+            if !reachable {
+                debug!(peer = %ident.to_base64(), "router: недостижимый роутер — не звоним");
+                return Ok(());
             }
+            if !allowed {
+                debug!(peer = %ident.to_base64(), "router: версия роутера слишком старая — не звоним");
+                return Ok(());
+            }
+            self.dial(&ri_bytes, None, None).await?;
         }
         self.send(ident, message).await
     }
@@ -1904,7 +1953,7 @@ impl Router {
         match next {
             BuildNext::Forward { ident, body } => {
                 let message = build_request_message(send_msg_id, &body)?;
-                self.send(&ident, message).await
+                self.send_to_peer(&ident, message).await
             }
             BuildNext::Reply {
                 ident,
@@ -1924,7 +1973,7 @@ impl Router {
                 let Some(garlic) = garlic else {
                     // У записи не было endpoint-флага: прямого garlic'а
                     // нет, отвечаем как есть.
-                    return self.send(&ident, message).await;
+                    return self.send_to_peer(&ident, message).await;
                 };
                 let wire = self.context.wrap_symmetric_garlic(
                     &garlic.key,
@@ -1938,7 +1987,7 @@ impl Router {
                     data: inner.to_buffer()?,
                 };
                 let out = I2npMessage::new(I2npMessageType::TunnelGateway, gateway.to_buffer()?);
-                self.send(&ident, out).await
+                self.send_to_peer(&ident, out).await
             }
         }
     }
@@ -1964,7 +2013,7 @@ impl Router {
                     "router: build-reply через свой gateway-туннель"
                 );
                 for message in messages {
-                    self.send(&ident, message).await?;
+                    self.send_to_peer(&ident, message).await?;
                 }
             }
             Some(TunnelGatewayAction::NotGateway) => {
@@ -2009,7 +2058,13 @@ impl Router {
             }
             TunnelDataHandling::Pending => {}
             TunnelDataHandling::Forward { ident, message } => {
-                self.send(&ident, message).await?;
+                if let Err(error) = self.send_to_peer(&ident, message).await {
+                    warn!(
+                        peer = %ident.to_base64(),
+                        %error,
+                        "router: транзитное TunnelData не отправлено"
+                    );
+                }
             }
             TunnelDataHandling::Inbound(blocks) => {
                 for block in blocks {
@@ -2040,7 +2095,13 @@ impl Router {
                         Delivery::Router { hash } => {
                             let inner = I2npMessage::from_buffer(&block.message)?;
                             debug!(peer = %hash.to_base64(), "router: доставка роутеру из туннеля");
-                            self.send_to_peer(&hash, inner).await?;
+                            if let Err(error) = self.send_to_peer(&hash, inner).await {
+                                warn!(
+                                    peer = %hash.to_base64(),
+                                    %error,
+                                    "router: доставка роутеру из туннеля не удалась"
+                                );
+                            }
                         }
                         Delivery::Tunnel { tunnel_id, hash } => {
                             let inner = I2npMessage::from_buffer(&block.message)?;
@@ -2050,7 +2111,13 @@ impl Router {
                                 "router: доставка в туннель через gateway"
                             );
                             let message = Self::wrap_tunnel_gateway(tunnel_id, &inner)?;
-                            self.send_to_peer(&hash, message).await?;
+                            if let Err(error) = self.send_to_peer(&hash, message).await {
+                                warn!(
+                                    peer = %hash.to_base64(),
+                                    %error,
+                                    "router: доставка в туннель через gateway не удалась"
+                                );
+                            }
                         }
                     }
                 }
@@ -2098,7 +2165,14 @@ impl Router {
                     "router: TunnelGateway принят"
                 );
                 for message in messages {
-                    self.send(&ident, message).await?;
+                    if let Err(error) = self.send_to_peer(&ident, message).await {
+                        warn!(
+                            peer = %ident.to_base64(),
+                            tunnel_id = body.tunnel_id,
+                            %error,
+                            "router: TunnelGateway не переслан"
+                        );
+                    }
                 }
             }
         }
@@ -2144,7 +2218,7 @@ impl Router {
         if stored
             && store.reply_token != 0
             && self.context.config().is_floodfill()
-            && let Err(error) = self.flood_database_store(kind, &store).await
+            && let Err(error) = self.flood_database_store(&store).await
         {
             warn!(key = %store.key.to_base32(), %error, "router: пересылка DatabaseStore не удалась");
         }
@@ -2232,7 +2306,7 @@ impl Router {
     ///
     /// Ошибки сборки [`I2npMessage`]; ошибки отправки отдельным
     /// адресатам — только `warn!`.
-    async fn flood_database_store(&self, kind: TransportKind, store: &DatabaseStore) -> Result<()> {
+    async fn flood_database_store(&mut self, store: &DatabaseStore) -> Result<()> {
         let targets = self
             .context
             .database_store_flood_targets(&store.key, store.store_type);
@@ -2249,7 +2323,7 @@ impl Router {
                 key = %store.key.to_base32(),
                 "router: пересылка DatabaseStore"
             );
-            if let Err(error) = self.send_via(kind, &target, message.clone()).await {
+            if let Err(error) = self.send_to_peer(&target, message.clone()).await {
                 warn!(peer = %target.to_base64(), %error, "router: пересылка DatabaseStore не удалась");
             }
         }

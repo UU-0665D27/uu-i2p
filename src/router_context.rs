@@ -1454,6 +1454,11 @@ impl RouterContext {
         // `key` в DatabaseStore — это хеш RI, который должен совпадать
         // с identity. Если нет — злоумышленник или битый RI.
         if ds.key != ident {
+            debug!(
+                key = %ds.key.to_base64(),
+                ident = %ident.to_base64(),
+                "handle_database_store: DatabaseStore key != RI ident_hash"
+            );
             return Err(I2PError::Malformed(
                 "router_context: DatabaseStore key != RI ident_hash",
             ));
