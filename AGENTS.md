@@ -163,7 +163,7 @@ RUST_LOG=uu_i2p=debug cargo run --example uu-i2p-router-i2pd -- \
 
 ```sh
 # 4 узла, 1-2 флудфиллы, по завершении стенд гаснет
-./run_netns_lab.sh up --i2pd /home/u_uu/Documents/o/code/c/I2PD/i2pd_asan_ubsan_3.0.0-245-gc536494c
+./run_netns_lab.sh up --i2pd /home/u_uu/Documents/o/code/c/I2PD/i2pd_asan_ubsan_3.0.0-253-gbd9ad9fb
 # оставить живым и цепляться нашим роутером
 ./run_netns_lab.sh up --keep --nodes 6 --floodfills 1,2,5 --delay-ms 20
 ./run_netns_lab.sh status
@@ -198,16 +198,16 @@ RI (i2pd рвёт `SessionConfirmed` при `Host mismatch`).
 		user	0m4,770s
 		sys	0m6,191s
 	3.собираются 4 бинарника: обычная сборка (cpu), fast_debug, asan+ubsan и tsan
-		git describe -> 3.0.0-245-gc536494c
-		ls *3.0.0-245-gc536494c -> { i2pd_asan_ubsan_…, i2pd_cpu_…, i2pd_fast_debug_…, i2pd_tsan_… }
+		git describe -> 3.0.0-253-gbd9ad9fb
+		ls *3.0.0-253-gbd9ad9fb -> { i2pd_asan_ubsan_…, i2pd_cpu_…, i2pd_fast_debug_…, i2pd_tsan_… }
 	4.бинарники лежат в самом /home/u_uu/Documents/o/code/c/I2PD/ — копировать никуда не нужно
 	5.в /home/u_uu/.local/opt/i2pd-uu/run-ssu2.sh заменяешь переменную I2PD на новый путь бинарника
 	6.убиваешь процесс i2pd, скрипт подчистит данные стенда и запустит новую версию
-		pidof i2pd_asan_ubsan_3.0.0-245-gc536494c ->2593865
+		pidof i2pd_asan_ubsan_3.0.0-253-gbd9ad9fb ->2593865
 		kill -9 2593865
-		нужно именно так потому что из-за killall i2pd_asan_ubsan_3.0.0-245-gc536494c i2pd зависает из-за asan и больше не реагирует.
+		нужно именно так потому что из-за killall i2pd_asan_ubsan_3.0.0-253-gbd9ad9fb i2pd зависает из-за asan и больше не реагирует.
 		(фактически последняя полная пересборка ./uu_build.sh шла ~5 мин, а не 4 с:
-		кэш ccache помогает только на повторных; версия в run-ssu2.sh уже 245)
+		кэш ccache помогает только на повторных; версия в run-ssu2.sh уже 253)
 ## разработка i2pd
 	текущее обсуждение разработки/исправления происходят в irc канале #dev на сервере irc.ilita.i2p
 	пользователь предоставил доступ к логам этого канала через /home/u/.config/hexchat/logs/i2p-ilita/#dev.log

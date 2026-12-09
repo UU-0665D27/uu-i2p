@@ -1313,11 +1313,15 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   с сериализацией своего `RouterInfo` — публикация RI, ответы
   `DatabaseStore`, рукопожатия SSU2/NTCP2, сохранение netDb.
 - Последствие: use-after-free/порча кучи в `RouterInfo`, падение роутера.
-- Фикс в i2pd: на `3.0.0-245-gc536494c` не исправлено. Варианты: взять
-  `m_RouterInfoMutex` во всех четырёх mutator'ах (и любых других путях,
-  меняющих адреса) либо сделать контейнер адресов
-  immutable/copy-on-write — копировать содержимое под мьютексом, а не
-  только `shared_ptr`.
+- Фикс в i2pd: исправлено в `3.0.0-253-gbd9ad9fb` (merge PR #2686,
+  `f9bfcaac` «RouterInfo: copy-on-write SSU2 introducers to fix
+  CreateBuffer race»; заодно #2687, `9b119202` — copy-on-write для
+  адресов/NTCP2/SSU2-слотов). Теперь mutator'ы не меняют общий
+  `Addresses`: копируют массив под `NewAddresses`, правят копию и
+  публикуют её через `RouterInfo::SetAddresses` (atomic replace,
+  `RouterInfo.h:361`); читатели продолжают держать свой snapshot.
+  `ClearSSU2Introducers` ушёл в `LocalRouterInfo` и тоже работает
+  copy-on-write (`RouterContext.cpp:638-644`).
 - Разбор/репро: лог `#dev` —
   `/home/u/.config/hexchat/logs/i2p-ilita/#dev.log` (строки около
   `дек 08 03:22:50`). У нас в uu-i2p своего `LocalRouterInfo` нет:
