@@ -58,6 +58,66 @@ cargo clippy --all-targets                     # линты в Cargo.toml, см.
 - `src/netdb.rs` — RouterInfo, `src/lsdb.rs` — LeaseSet'ы флудфилла,
   `src/transport_ban.rs` — общий бан-лист SSU2+NTCP2.
 
+## Целевое API приложения (WANTS.txt)
+
+В корне лежит `WANTS.txt` — эскиз публичного API, который хотим получить
+поверх роутера. Это не «настоящий TCP», а потоковый (`I2P streaming`,
+как `libi2pd/Streaming.cpp`) и датаграммный слой поверх I2P-destination'ов:
+`Router` уже владеет транспортами, netDb, туннелями и публикацией
+`LeaseSet2`, остаётся дать приложению сокет-подобный интерфейс.
+
+```rust
+let router = Router::new(...);
+
+// Исходящее потоковое соединение по b32.
+let session = router.tcp_stream("xxx.b32.i2p").await?;
+println!("my b32: {}", session.b32());
+let mut reader = session.reader();
+let mut writer = session.writer();
+
+// Слушатель внутри приложения: callback на входящее соединение.
+let session = router
+    .tcp_bind_lambda(port, |client| {
+        println!("client b32: {}", client.b32());
+        let client_session = client.session();
+        let _reader = client_session.reader();
+        let _writer = client_session.writer();
+    })
+    .await?;
+println!("my b32: {}", session.b32());
+
+// Вариант bind «снаружи» (host:port) — точная семантика ещё уточняется.
+let session = router.tcp_bind_lambda("host", port).await?;
+```
+
+- `tcp_stream` / `tcp_bind_lambda` — имена по `WANTS.txt`; внутри это
+  I2P streaming, а не `std::net::TcpStream`.
+- `session.b32()` — собственный b32 destination этой сессии (у listener'а
+  он же адрес, на который будут приходить соединения).
+- `client.b32()` — b32 удалённой стороны; `client.session()` — тот же
+  reader/writer, что и у исходящей сессии.
+- `reader()`/`writer()` — раздельные половины; ориентир — tokio
+  `AsyncRead`/`AsyncWrite` (или `OwnedReadHalf`/`OwnedWriteHalf`),
+  с backpressure окна streaming-протокола.
+- UDP-часть — «так же» по эскизу: исходящая отправка на b32 и bind с
+  callback'ом; надо выбрать между repliable datagrams и raw datagrams.
+
+Открытые вопросы (решать до кода, в `notes/todo` отдельной итерацией):
+
+1. async или sync API; совместимость с текущим tokio-роутером.
+2. `tcp_bind_lambda(port, ...)` — `port` это порт streaming-протокола
+   (в I2P destination портов нет, они есть в streaming-слое).
+3. Что означает bind «снаружи»: реальный `TcpListener` для внешних
+   программ или публикация destination'а с известным host:port.
+4. Хранение ключей destination'а: эфемерные на процесс или файл/конфиг
+   с постоянным b32 (как `local_destination.rs`).
+5. UDP: repliable (с identity отправителя) или raw (без ответа).
+6. Разрешение имён: только b32, без addressbook/`hosts.txt`.
+
+Новые модули (`streaming`, `datagram`/`udp`, `destination`-сокет) не
+должны лезть в `ssu2_*`/`ntcp2_*`: транспорт уже за `Router`, а streaming
+общается с ним через `Router`/`RouterContext` и швы.
+
 ## Живой стенд i2pd
 
 Локальный i2pd: `~/.local/opt/i2pd-uu/run-ssu2.sh`, лог
