@@ -100,6 +100,7 @@ use crate::{
     garlic_body::GarlicBody,
     i2np::I2npMessageType,
     i2np_message::{I2npBody, I2npMessage},
+    lease_set_requests::RequestOutcome,
     netdb::NETDB_MIN_ALLOWED_VERSION,
     ntcp2::Ntcp2Local,
     ntcp2_pool::{Ntcp2Pool, PoolEvent},
@@ -1170,6 +1171,18 @@ impl Router {
     #[must_use]
     pub fn all_transports_closed(&self) -> bool {
         !self.transports.is_empty() && self.closed >= self.transports.len()
+    }
+
+    /// Начинает клиентский поиск `LeaseSet2` чужого destination'а.
+    ///
+    /// Тонкая обёртка над [`RouterContext::request_lease_set`]: время
+    /// берётся из [`Router::clock`], отправку `DatabaseLookup` делает
+    /// ближайший [`Router::tick`] (`send_lease_set_lookups`). Сюда будет
+    /// смотреть `tcp_stream(b32)`: перед первым пакетом потокового
+    /// соединения нужен `LeaseSet2` получателя.
+    pub fn request_lease_set(&mut self, dest: IdentHash) -> RequestOutcome {
+        let now_ms = self.clock.now_ms();
+        self.context.request_lease_set(dest, now_ms)
     }
 
     /// Обрабатывает один тик таймеров.

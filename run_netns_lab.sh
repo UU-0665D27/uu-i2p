@@ -56,6 +56,12 @@
 #   --uu-floodfill      наш роутер публикуется флудфиллом (по умолчанию
 #                       обычный узел)
 #   --uu-ntcp2          наш роутер звонит по NTCP2 (по умолчанию SSU2)
+#   --server-tunnel N   на узле N поднять серверный туннель: он держит
+#                       destination и публикует его LeaseSet2 (цель для
+#                       клиентского поиска нашего роутера)
+#   --uu-lease-set N    нашему роутеру искать LeaseSet2 destination'а
+#                       серверного туннеля узла N (нужен --uu и
+#                       --server-tunnel с тем же N)
 #
 # Остановка: `down` (или Ctrl-C, если запущено с `--keep`). `down`
 # убивает процессы по pid-файлам (`i2pd.pid` и `<node>.holder`), поэтому
@@ -95,6 +101,8 @@ UU_BIN=""
 UU_SECS=30
 UU_FLOODFILL=0
 UU_NTCP2=0
+SERVER_TUNNEL=0
+UU_LEASE_SET=0
 
 LAB_BRIDGE=uulab0
 LAB_SUBNET=10.66.0
@@ -131,6 +139,8 @@ while [ $# -gt 0 ]; do
 	--uu-secs) UU_SECS=${2:?--uu-secs требует число}; shift ;;
 	--uu-floodfill) UU_FLOODFILL=1 ;;
 	--uu-ntcp2) UU_NTCP2=1 ;;
+	--server-tunnel) SERVER_TUNNEL=${2:?--server-tunnel требует номер узла}; shift ;;
+	--uu-lease-set) UU_LEASE_SET=${2:?--uu-lease-set требует номер узла}; shift ;;
 	-h | --help)
 		usage
 		exit 0
@@ -142,6 +152,13 @@ done
 
 [ "$NODES" -ge 1 ] 2>/dev/null || die "--nodes: нужно положительное число"
 case "$NODES" in *[!0-9]*) die "--nodes: не число" ;; esac
+for n in "$SERVER_TUNNEL" "$UU_LEASE_SET"; do
+	case "$n" in *[!0-9]*) die "номер узла должен быть числом: $n" ;; esac
+	[ "$n" -le "$NODES" ] || die "узел $n вне диапазона 1..$NODES"
+done
+if [ "$UU_LEASE_SET" -gt 0 ] && [ "$WITH_UU" != 1 ]; then
+	die "--uu-lease-set требует --uu"
+fi
 
 is_floodfill() {
 	local n=$1
@@ -287,6 +304,19 @@ enabled = false
 [addressbook]
 enabled = false
 EOF
+	if [ "$SERVER_TUNNEL" -eq "$n" ]; then
+		# Серверный туннель: i2pd сам создаст `srv.dat`, поднимет
+		# входящие туннели и опубликует LeaseSet2 этого destination'а.
+		# Слушать на 127.0.0.1:2222 в узле некому — нам важен только
+		# LeaseSet2, а не трафик внутрь сервиса.
+		cat >"$dir/tunnels.conf" <<EOF
+[srv]
+type = server
+host = 127.0.0.1
+port = 2222
+keys = srv.dat
+EOF
+	fi
 	: >"$dir/dummy.su3"
 }
 
@@ -401,6 +431,31 @@ known_routers() {
 		sed -E 's/.*NetDb: ([0-9]+) routers loaded.*/\1/' || echo 0
 }
 
+# b32-адрес destination'а серверного туннеля узла (из его лога).
+server_b32() {
+	local log
+	log=$(node_dir "$1")/log
+	[ -s "$log" ] || return 0
+	grep -ahoE '[a-z2-7]{52}\.b32\.i2p' "$log" | head -1 || true
+}
+
+# Ждёт, пока LeaseSet2 этого destination'а появится в netDb всех
+# флудфиллов стенда: i2pd публикует его сам после поднятия серверного
+# туннеля, а без этого наш запрос уйдёт раньше и получит
+# DatabaseSearchReply вместо LeaseSet2.
+wait_lease_set_published() {
+	local key=$1 timeout=$2 deadline n
+	deadline=$((SECONDS + timeout))
+	for n in ${FLOODFILLS//,/ }; do
+		until grep -aq "LeaseSet2 updated: $key" "$(node_dir "$n")/log"; do
+			[ "$SECONDS" -lt "$deadline" ] ||
+				die "n$n: LeaseSet2 $key не опубликован за $timeout s"
+			sleep 2
+		done
+		log "n$n: LeaseSet2 $key в netDb"
+	done
+}
+
 summary() {
 	local n ri ip role ff
 	log "сводка (после ${SETTLE}s):"
@@ -443,6 +498,14 @@ start_uu() {
 	[ "$UU_NTCP2" = 1 ] && transport=(--ntcp2)
 	local floodflag=0
 	[ "$UU_FLOODFILL" = 1 ] && floodflag=1
+	local lease=()
+	if [ "$UU_LEASE_SET" -gt 0 ]; then
+		local target
+		target=$(server_b32 "$UU_LEASE_SET")
+		[ -n "$target" ] || die "--uu-lease-set $UU_LEASE_SET: b32 серверного туннеля не найден (нужен --server-tunnel $UU_LEASE_SET)"
+		lease=(--lease-set "$target")
+		log "uu: ищем LeaseSet2 $target (server-туннель n$UU_LEASE_SET)"
+	fi
 	nsenter -t "$holder" -n -- env \
 		UU_I2P_LAB_IP="$uip" \
 		UU_I2P_FLOODFILL="$floodflag" \
@@ -450,7 +513,7 @@ start_uu() {
 		"$UU_BIN" \
 		"$(node_dir "$ff")/router.info" \
 		"$(node_ip "$ff"):12345" \
-		--secs "$UU_SECS" "${transport[@]}" \
+		--secs "$UU_SECS" "${transport[@]}" "${lease[@]}" \
 		</dev/null >>"$WORKDIR/uu.log" 2>&1 &
 	echo $! >"$WORKDIR/uu.pid"
 	log "uu: наш роутер на $uip, сосед n$ff"
@@ -570,6 +633,14 @@ for n in $(seq 1 "$NODES"); do
 	start_node "$n"
 done
 wait_router_infos
+
+if [ "$SERVER_TUNNEL" -gt 0 ]; then
+	target=$(server_b32 "$SERVER_TUNNEL")
+	log "server-туннель n$SERVER_TUNNEL: $target"
+	if [ "$UU_LEASE_SET" -gt 0 ]; then
+		wait_lease_set_published "${target%%.*}" "$BOOT_TIMEOUT"
+	fi
+fi
 
 if [ "$WITH_UU" = 1 ]; then
 	sleep 2

@@ -81,6 +81,23 @@
 //!     /tmp/uu-i2p-netns-lab/n1/router.info 10.66.0.11:12345 --secs 60
 //! ```
 //!
+//! ## `--lease-set`: клиентский поиск `LeaseSet2`
+//!
+//! С флагом `--lease-set <b32>` (`UU_I2P_LEASE_SET`) пример включает свой
+//! destination и пул туннелей, публикует свой `LeaseSet2` и ищет чужой
+//! через destination-слой ([`Router::request_lease_set`],
+//! `src/lease_set_requests.rs`). Сначала ждём `IsReady` (свой LS и
+//! исходящий туннель), причём кусками [`Router::run_until`]: туннельные
+//! ответы разбирает только цикл роутера.
+//!
+//! Признак успеха: `LeaseSet2 получен: N байт ... в клиентском кэше 1`.
+//! Цель удобно брать у серверного туннеля i2pd в лаборатории:
+//!
+//! ```text
+//! ./run_netns_lab.sh up --keep --nodes 3 --floodfills 1,2 \
+//!     --server-tunnel 3 --uu --uu-lease-set 3
+//! ```
+//!
 //! ## Что смотреть
 //!
 //! Прогон и разбор логов — в `notes/router-live-i2pd.md`.
@@ -120,8 +137,9 @@ use tracing_subscriber::{EnvFilter, fmt};
 use uu_i2p::{
     BanList, DatabaseLookup, I2PTag, I2PX25519Keys, I2npBody, I2npMessage, I2npMessageType,
     IdentHash, Ntcp2Local, Ntcp2Transport, Router, RouterConfig, RouterContext, RouterObserver,
-    Ssu2Local, Ssu2Pool, TransportEvent, TransportPool,
+    Ssu2Local, Ssu2Pool, TransportEvent, TransportPool, TunnelPoolConfig,
     config::{DEFAULT_NET_ID, Transport},
+    lease_set_requests::RequestOutcome,
     private_keys::I2PPrivateKeys,
     router_info::FullRouterInfo,
 };
@@ -147,6 +165,16 @@ const INBOUND_SETTLE_SECS: u64 = 5;
 /// входящую сессию.
 const POKE_ATTEMPTS: usize = 3;
 const POKE_PERIOD: Duration = Duration::from_secs(15);
+
+/// Сколько ждём готовности своего destination'а (`IsReady` в i2pd):
+/// опубликованного `LeaseSet2` и установленного исходящего туннеля.
+const LEASE_SET_READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Сколько ждём ответ на `DatabaseLookup` за чужим `LeaseSet2`.
+const LEASE_SET_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Период опроса состояния между кусками [`Router::run_until`].
+const LEASE_SET_POLL: Duration = Duration::from_secs(2);
 
 fn init_tracing() {
     let _ = fmt()
@@ -280,6 +308,8 @@ struct Args {
     /// После размена закрыть свою сессию и ждать, чтобы i2pd позвонил сам
     /// (проверка входящего пути — мы в роли ответчика).
     accept: bool,
+    /// Чужой destination, чей `LeaseSet2` ищем через destination-слой.
+    lease_set: Option<IdentHash>,
 }
 
 fn parse_args() -> Args {
@@ -289,6 +319,7 @@ fn parse_args() -> Args {
     let mut ntcp2_addr = None;
     let mut accept = None;
     let mut ntcp2 = None;
+    let mut lease_set = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -297,6 +328,7 @@ fn parse_args() -> Args {
             "--ntcp2-addr" => ntcp2_addr = args.next().and_then(|s| s.parse().ok()),
             "--ntcp2" => ntcp2 = Some(true),
             "--accept" => accept = Some(true),
+            "--lease-set" => lease_set = args.next().and_then(|s| parse_b32(&s)),
             _ => positional.push(arg),
         }
     }
@@ -308,10 +340,10 @@ fn parse_args() -> Args {
     let Some(ri_path) = ri_path else {
         eprintln!(
             "usage: uu-i2p-router-i2pd <router.info> [host:port] [--secs N] [--proxy host:port] \
-             [--ntcp2] [--ntcp2-addr host:port] [--accept]\n\
+             [--ntcp2] [--ntcp2-addr host:port] [--accept] [--lease-set b32]\n\
              \n\
              env: UU_I2P_LIVE_RI, UU_I2P_LIVE_SSU2, UU_I2P_LIVE_NTCP2, UU_I2P_LIVE_PROXY, \
-             UU_I2P_SECS, UU_I2P_NTCP2, UU_I2P_ACCEPT"
+             UU_I2P_SECS, UU_I2P_NTCP2, UU_I2P_ACCEPT, UU_I2P_LEASE_SET"
         );
         std::process::exit(1);
     };
@@ -354,7 +386,23 @@ fn parse_args() -> Args {
         accept: accept
             .or_else(|| std::env::var("UU_I2P_ACCEPT").ok().map(|v| v != "0"))
             .unwrap_or(false),
+        lease_set: lease_set.or_else(|| {
+            std::env::var("UU_I2P_LEASE_SET")
+                .ok()
+                .and_then(|s| parse_b32(&s))
+        }),
     }
+}
+
+/// `b32.i2p`-адрес (или голый base32) → `IdentHash` destination'а.
+fn parse_b32(address: &str) -> Option<IdentHash> {
+    let trimmed = address.trim();
+    let address = trimmed
+        .strip_suffix(".b32.i2p")
+        .or_else(|| trimmed.strip_suffix(".i2p"))
+        .unwrap_or(trimmed);
+    let hash = uu_i2p::base32::decode_to::<32>(address).ok()?;
+    Some(IdentHash::from_array(hash))
 }
 
 // --- триггер через прокси --------------------------------------------------
@@ -533,6 +581,8 @@ struct RunOptions {
     /// Каким транспортом звонить i2pd.
     kind: Transport,
     accept: bool,
+    /// Чужой destination, чей `LeaseSet2` ищем.
+    lease_set: Option<IdentHash>,
 }
 
 impl RunOptions {
@@ -551,7 +601,73 @@ impl RunOptions {
                 Transport::Ssu2
             },
             accept: args.accept,
+            lease_set: args.lease_set,
         }
+    }
+}
+
+/// Готов ли destination к клиентскому поиску `LeaseSet2`.
+///
+/// i2pd `LeaseSetDestination::IsReady` (`Destination.h:157`):
+/// свой `LeaseSet2` собран, есть установленный исходящий туннель.
+fn destination_ready(router: &Router) -> bool {
+    router
+        .context()
+        .local_destination()
+        .is_some_and(|local| local.lease_set().is_some())
+        && router
+            .context()
+            .tunnel_pool()
+            .is_some_and(|pool| pool.established_outbound_count() > 0)
+}
+
+/// Ищет чужой `LeaseSet2` через destination-слой и печатает результат.
+///
+/// Ждать приходится кусками по [`LEASE_SET_POLL`]: ответ на
+/// `DatabaseLookup` приходит по сети событиями транспорта, а их
+/// разбирает только цикл роутера ([`Router::run_until`]).
+async fn search_lease_set(router: &mut Router, target: IdentHash) -> uu_i2p::Result<()> {
+    println!("Ищем LeaseSet2: {}", target.to_base32());
+    let started = tokio::time::Instant::now();
+    while !destination_ready(router) {
+        if started.elapsed() >= LEASE_SET_READY_TIMEOUT {
+            println!(
+                "Destination не готов за {LEASE_SET_READY_TIMEOUT:?}: туннели/свой LeaseSet2 не встали"
+            );
+            return Ok(());
+        }
+        router.run_until(tokio::time::sleep(LEASE_SET_POLL)).await?;
+    }
+    println!("Destination готов: свой LeaseSet2 и исходящий туннель есть");
+
+    match router.request_lease_set(target) {
+        RequestOutcome::Added => println!("Запрос LeaseSet2 зарегистрирован"),
+        other => {
+            println!("Запрос LeaseSet2 не начат: {other:?}");
+            return Ok(());
+        }
+    }
+
+    let started = tokio::time::Instant::now();
+    loop {
+        let now_ms = uu_i2p::timestamp::now_ms();
+        if let Some(entry) = router.context().remote_lease_sets().get(&target, now_ms) {
+            println!(
+                "LeaseSet2 получен: {} байт, истекает через {} с; в клиентском кэше {}",
+                entry.bytes().len(),
+                entry.expires_ms().saturating_sub(now_ms) / 1000,
+                router.context().remote_lease_sets_len(),
+            );
+            return Ok(());
+        }
+        if started.elapsed() >= LEASE_SET_SEARCH_TIMEOUT {
+            println!(
+                "LeaseSet2 не получен за {LEASE_SET_SEARCH_TIMEOUT:?}; в клиентском кэше {}",
+                router.context().remote_lease_sets_len()
+            );
+            return Ok(());
+        }
+        router.run_until(tokio::time::sleep(LEASE_SET_POLL)).await?;
     }
 }
 
@@ -568,6 +684,27 @@ async fn run_router(
     options: RunOptions,
     script: impl Future<Output = ()> + Send,
 ) -> uu_i2p::Result<Router> {
+    if options.lease_set.is_some() {
+        // Клиентский поиск `LeaseSet2` идёт от своего destination'а
+        // (`Destination.h:157` `IsReady`): нужен свой `LeaseSet2` и
+        // установленный исходящий туннель.
+        router
+            .context_mut()
+            .enable_local_destination(I2PPrivateKeys::generate_default()?)?;
+        // Один хоп: в лаборатории крутятся единицы i2pd, и в netDb
+        // сначала только сосед-флудфилл.
+        router
+            .context_mut()
+            .enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
+        // Туннели строятся по хопам из netDb, а `dial` RI туда не
+        // кладёт — добавляем собеседника руками.
+        router
+            .context_mut()
+            .netdb_mut()
+            .insert(FullRouterInfo::from_buffer(ri_bytes)?);
+        println!("Свой destination включён: ищем чужой LeaseSet2");
+    }
+
     for pool in pools {
         router.attach(pool)?;
     }
@@ -597,6 +734,10 @@ async fn run_router(
         )
         .await?;
     println!("Запрошен RouterInfo i2pd (DatabaseLookup)");
+
+    if let Some(target) = options.lease_set {
+        search_lease_set(&mut router, target).await?;
+    }
 
     if options.accept {
         // Проверка входящего пути: рвём свою сессию и ждём, чтобы i2pd

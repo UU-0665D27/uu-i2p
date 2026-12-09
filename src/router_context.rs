@@ -2498,7 +2498,10 @@ impl RouterContext {
             debug!(dest = %dest.to_base32(), "request_lease_set: destination не готов");
             return RequestOutcome::NotReady;
         }
-        if self.netdb.closest_floodfills(&dest, 1).is_empty() {
+        // i2pd `NetDb::GetClosestFloodfill` ищет по суточному routing key
+        // (`NetDb.cpp:1322`, `:1338`), а не по сырому адресу.
+        let routing_key = lease_set_routing_key(&dest, now_ms / 1000);
+        if self.netdb.closest_floodfills(&routing_key, 1).is_empty() {
             warn!(
                 dest = %dest.to_base32(),
                 "request_lease_set: флудфиллов в netDb нет"
@@ -2595,9 +2598,14 @@ impl RouterContext {
             .lease_set_requests
             .get(dest)
             .map_or_default(|request| request.excluded.clone());
+        // `NetDb::GetClosestFloodfill(dest, excluded)` внутри переводит
+        // адрес в суточный routing key (`NetDb.cpp:1322`, `:1338`);
+        // публикация своего LS делает то же (`Destination.cpp:683`), так
+        // что запрос идёт к тому же флудфиллу, у которого LS лежит.
+        let routing_key = lease_set_routing_key(dest, now_ms / 1000);
         let Some(ri) = self
             .netdb
-            .closest_floodfills_excluding(dest, 1, &excluded)
+            .closest_floodfills_excluding(&routing_key, 1, &excluded)
             .into_iter()
             .next()
         else {

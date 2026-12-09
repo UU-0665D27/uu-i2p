@@ -2477,6 +2477,111 @@ fn request_lease_set_sends_ecies_lookup_and_completes_on_tag_reply() {
     assert_eq!(ctx.pending_garlic_keys(), 0, "тег одноразовый");
 }
 
+/// Флудфилл для LS-запроса выбирается по суточному routing key, как
+/// `NetDb::GetClosestFloodfill` (`NetDb.cpp:1322,1338`); выбор по сырому
+/// хешу destination'а попадал бы в другой флудфилл.
+#[allow(clippy::too_many_lines)] // полный путь «выбор флудфилла → туннель»
+#[test]
+fn lease_set_lookup_picks_floodfill_by_routing_key() {
+    use uu_i2p::{lease_set_requests::RequestOutcome, lease_set_routing_key};
+
+    let start_s = uu_i2p::timestamp::now_s();
+    let now_ms = start_s * 1000;
+    let (dest, _store) = signed_lease_set2_store(600);
+    let routing_key = lease_set_routing_key(&dest, start_s);
+
+    // Два флудфилла с разным порядком близости к сырому хешу и к
+    // routing key — иначе тест не отличит одно от другого.
+    let (first_ri, second_ri, expected, by_raw_hash) = loop {
+        let (first_ri, _first_keys) = foreign_floodfill();
+        let (second_ri, _second_keys) = foreign_floodfill();
+        let first = *first_ri.ident_hash();
+        let second = *second_ri.ident_hash();
+        let by_raw = closer(first, second, &dest);
+        let by_key = closer(first, second, &routing_key);
+        if by_raw != by_key {
+            break (first_ri, second_ri, by_key, by_raw);
+        }
+    };
+
+    let mut ctx = published_ssu2_ctx();
+    let mut hops_state = Vec::new();
+    for _ in 0..4 {
+        let (ri, hop) = foreign_hop();
+        ctx.netdb_mut().insert(ri);
+        hops_state.push(hop);
+    }
+    ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
+    let inbound = ctx.manage_tunnels(start_s, now_ms);
+    establish_in_context(&mut ctx, &mut hops_state, &inbound.builds[0], start_s);
+    let outbound = ctx.manage_tunnels(start_s + 20, (start_s + 20) * 1000);
+    establish_in_context(&mut ctx, &mut hops_state, &outbound.builds[0], start_s + 20);
+    ctx.netdb_mut().insert(first_ri);
+    ctx.netdb_mut().insert(second_ri);
+
+    let outbound_key = outbound.builds[0].key;
+    let inbound_key = inbound.builds[0].key;
+    let inbound_lease = ctx
+        .tunnel_pool()
+        .expect("pool")
+        .inbound_lease(inbound_key)
+        .expect("inbound lease");
+    ctx.enable_local_destination(I2PPrivateKeys::generate_default().expect("dest keys"))
+        .expect("enable destination");
+    ctx.local_destination_mut()
+        .expect("dest")
+        .update_lease_set(
+            start_s,
+            &[uu_i2p::tunnel_pool::InboundLease::new(
+                inbound_lease.gateway,
+                inbound_lease.tunnel_id,
+                start_s,
+            )],
+        )
+        .expect("свой LS2");
+
+    assert_eq!(ctx.request_lease_set(dest, now_ms), RequestOutcome::Added);
+    let sent = ctx.tick_lease_set_requests(now_ms).expect("tick");
+    assert_eq!(sent.len(), 1, "DatabaseLookup ушёл в туннель");
+    assert_eq!(sent[0].tunnel, outbound_key);
+
+    // Снимаем слои исходящего туннеля и смотрим, кому адресован пакет.
+    let hops = ctx
+        .tunnel_pool()
+        .expect("pool")
+        .outbound(outbound_key)
+        .expect("outbound")
+        .config()
+        .hops()
+        .to_vec();
+    let mut wire = TunnelDataBody::from_buffer(sent[0].message.payload()).expect("tunnel data");
+    for hop in &hops {
+        wire = TunnelEncryption::new(&hop.layer_key, &hop.iv_key)
+            .encrypt_tunnel_data(&wire)
+            .expect("hop layer");
+    }
+    let parsed = parse_tunnel_message(&wire).expect("plain tunnel message");
+    let FragmentKind::First {
+        delivery: Delivery::Router { hash },
+        ..
+    } = &parsed.fragments[0].kind
+    else {
+        panic!("ожидалась доставка роутеру: {:?}", parsed.fragments);
+    };
+    assert_eq!(*hash, expected, "флудфилл выбран по суточному routing key");
+    assert_ne!(*hash, by_raw_hash, "по сырому хешу был бы другой флудфилл");
+}
+
+/// Кто из двух ближе к `target` по XOR-метрике (`IdentHash` — старшие
+/// байты весят больше).
+fn closer(a: IdentHash, b: IdentHash, target: &IdentHash) -> IdentHash {
+    if xor_distance(&a, target) < xor_distance(&b, target) {
+        a
+    } else {
+        b
+    }
+}
+
 /// Клиентский кэш живёт отдельно от netDb флудфилла: не-флудфилл тоже
 /// принимает чужой `LeaseSet2` (i2pd `m_RemoteLeaseSets`).
 #[test]

@@ -2249,8 +2249,34 @@ netDb-пути LS не сохраняет.
 разработчик i2pd собирается его вырезать; клиентский путь — только
 `LeaseSet2` (тип 3). Клиентский кэш тип 1 отбрасывает.
 
-Осталось: живой прогон (п. 5) и async-API `Router`
-(`tcp_stream`/`tcp_bind_inapp`/`tcp_bind_os`).
+### Пункт 5: живой прогон в netns-лаборатории
+
+Интернет-стенд не нужен: сеть из трёх i2pd (`run_netns_lab.sh`), на
+узле 3 — серверный туннель i2pd, который публикует `LeaseSet2` своего
+destination'а. Наш роутер (`--uu --uu-lease-set 3`) включает свой
+destination и пул туннелей, публикует свой `LeaseSet2` (подтверждение
+пришло), затем ищет чужой:
+
+```
+LeaseSet2 получен: 619 байт, истекает через 565 с; в клиентском кэше 1
+```
+
+То есть полный путь «`DatabaseLookup` с ECIES-ответом через свой
+исходящий туннель → флудфилл i2pd → `TunnelGateway` в наш входящий →
+тег-garlic → `DatabaseStore` → `remote_lease_sets`» проверен на живой
+сети, а не на подделках.
+
+29.4 **Выбор флудфилла для LS-запроса.** Живой прогон вскрыл
+расхождение: `send_lease_set_lookup` (и проверка в
+`request_lease_set`) искали флудфилла по сырому адресу destination'а,
+а i2pd `NetDb::GetClosestFloodfill` внутри переводит его в суточный
+routing key (`CreateRoutingKey`, `NetDb.cpp:1338`). Публикация своего
+LS routing key уже считала. Исправлено — иначе запрос уходит не к
+тому флудфиллу, у которого лежит LS. Греп:
+`closest_floodfills_excluding(dest` быть не должно.
+
+Осталось: async-API `Router` (`tcp_stream`/`tcp_bind_inapp`/
+`tcp_bind_os`).
 
 ## Грепы следующей итерации
 
@@ -2262,4 +2288,7 @@ grep -n "CreateLeaseSetDatabaseLookupMsg" -A40 /home/u_uu/Documents/o/code/c/I2P
 grep -n "Not Floodfill, LeaseSet" -B10 -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
 grep -n "HandleDatabaseSearchReplyMsg\|RequestRouter" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.cpp
 grep -n "LeaseSetIgnored\|store_lease_set" src/router_context.rs src/router.rs
+grep -n "pub fn request_lease_set" src/router.rs src/router_context.rs
+grep -rn "tcp_stream\|tcp_bind_inapp\|tcp_bind_os" src examples tests WANTS.txt
+grep -n "StreamManager\|enable_streaming\|stream_accept\|stream_listen" src/router_context.rs src/stream.rs
 ```
