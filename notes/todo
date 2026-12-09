@@ -2031,3 +2031,184 @@ grep -n "pub fn decode\|from_b32\|to_base32" src/base32.rs
 grep -n "StreamingDestination::Start\|SetAcceptor\|AcceptOnce" -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
 grep -n "CreateNewOutgoingStream\|Stream::SendPackets" -A70 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
 ```
+
+# Итерация 2026-12-09 (28): план — постквантовые варианты (SSU2 v3/4, NTCP2 v3/4/5, ML-KEM у destination'ов)
+
+## Почему
+
+Мы умеем только `v2`. i2pd с `OPENSSL_PQ` (наша эталонная сборка
+3.0.0-253) по умолчанию объявляет `ssu2.version = 4` и
+`ntcp2.version = 4`, а `v2` держит для совместимости
+(`Config.cpp:346-366`). В живом netDb (стенд
+`~/.local/opt/i2pd-reseed`) у большинства адресов в RI уже стоит
+`pq=4`. Без PQ наш роутер — гость второго сорта: соединяется только с
+теми, кто согласен на v2, и не может открыть garlic к destination'ам,
+которые перешли на ML-KEM-ключ.
+
+## Форматы (эталон i2pd)
+
+**RI.** PQ — не отдельный ключ, а опция адреса `pq=N`; `s=` остаётся
+32-байтным X25519. Парсинг: `RouterInfo.cpp:318-330` (SSU2 — 3..4,
+NTCP2 — 3..5); запись — `RouterInfo.cpp:1517` (только при
+`address.v >= 3`), `v=2` пишется всегда (`RouterInfo.cpp:1524-1530`).
+
+**Криптотип = версия + 2** (`SSU2Session.cpp:756`): 5 = ML-KEM-512,
+6 = ML-KEM-768 (7 = ML-KEM-1024 только у destination'ов,
+`Identity.h:76-80`). Длины ключа/шифртекста — `PostQuantum.h:35-46`:
+512 — 800/768, 768 — 1184/1088, 1024 — 1568/1568.
+
+**SSU2 v3/4** (`SSU2Session.cpp`):
+- SessionRequest: после эфемерного `X` идёт AEAD-кадр с публичным
+  ключом ML-KEM (`:752-758`, шифрование `:802-812`), noise
+  инициализируется `InitNoiseXKStateMLKEM1` (`:789`);
+- SessionCreated: AEAD-кадр с KEM-шифртекстом (`:991-1005`), после
+  расшифровки — `Decaps` + `MixKey` (`:1088-1103`);
+- те же кадры нужны в `SessionConfirmed` и token-ответах
+  (`:851,898,915,1478,1527`, `SSU2OutOfSession.cpp:267`).
+
+**NTCP2 v3/4/5** (`NTCP2.cpp`): версия -> ML-KEM 512/768/1024
+(`:55-63`), `InitNoiseXKStateMLKEM` (`:81`), кадр pubkey в
+SessionRequest и ciphertext в SessionCreated, увеличенные лимиты
+рукопожатия (`NTCP2.h:35-36`, `NTCP2.cpp:197,274`). Без `OPENSSL_PQ`
+i2pd отвечает `Unsupported` — это то, что мы сейчас и делаем
+(`src/ntcp2_pool.rs`).
+
+**Destination'ы.** Crypto key type 5/6/7 в LeaseSet2
+(`Identity.h:76-80`), i2pd предпочитает ML-KEM-768
+(`Destination.cpp:1095-1099`). Ратчет: `InitNoiseIKStateMLKEM` +
+кадр encaps-ключа в New Session, кадр ciphertext в New Session Reply
+(`ECIESX25519AEADRatchetSession.cpp:588-620,836-855,1112-1130`). При
+LS2 с crypto type >= 5 наш `src/ecies_ratchet.rs` не откроет сессию
+вовсе.
+
+Своя noise-инициализация: `PostQuantum.cpp:335-410` (константы
+`h`/`ck` — SHA256 от строки протокола `..._25519+MLKEM512/768_...`,
+плюс MixHash публичного ключа). Порядок MixHash/MixKey — строго как
+там.
+
+## Порядок работ
+
+1. `src/mlkem.rs`: обёртка над RustCrypto `ml-kem` (FIPS 203),
+   512/768/1024; `generate/encaps/decaps` + длины как в
+   `PostQuantum.h`. OpenSSL не тянем — у нас чистый Rust.
+2. `src/crypto.rs`: `init_noise_xk_state_mlkem` /
+   `..._mlkem1` (константы и порядок — по `PostQuantum.cpp`),
+   `init_noise_ik_state_mlkem` для ратчета.
+3. `src/ssu2_*.rs`: версия из `pq`-опции адреса собеседника, свой
+   `pq` в RI (`src/router_info_address.rs`/`src/netdb.rs`), кадры
+   KEM в Request/Created/Confirmed.
+4. `src/ntcp2.rs`: v3/4/5 + лимиты handshake-сообщений.
+5. `RouterConfig`: `ssu2_version`/`ntcp2_version` (по умолчанию 2),
+   `pq=N` публикуем только если PQ реально умеем.
+6. `src/ecies_ratchet.rs`: KEM-кадры для crypto type 5/6/7, чтобы
+   ходить к destination'ам на ML-KEM.
+7. Тесты: векторы из i2pd, затем живое рукопожатие с
+   `~/.local/opt/i2pd-reseed` при `ssu2.version = 3/4` и
+   `ntcp2.version = 3/4/5`.
+
+## Грепы следующей итерации
+
+```sh
+grep -rn "pq\|CRYPTO_KEY_TYPE" src/router_info_address.rs src/netdb.rs src/identity.rs | head -40
+grep -rn "version" src/ssu2_handshake.rs src/ssu2_crypto.rs src/ntcp2.rs | head -40
+grep -n "InitNoiseXKStateMLKEM" -A50 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/PostQuantum.cpp
+grep -n "MLKEM" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp | head -30
+grep -n "MLKEM" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NTCP2.cpp | head -30
+grep -n "MLKEM" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/ECIESX25519AEADRatchetSession.cpp | head -30
+grep -rn "version = 4\|ssu2.version\|ntcp2.version" ~/.local/opt/i2pd-reseed/i2pd.conf
+```
+
+# Итерация 2026-12-09 (29): поиск `LeaseSet2` (клиентская ветка)
+
+## План (держать в файле — контекст сессии стирается)
+
+Цель: наш роутер умеет найти `LeaseSet2` чужого destination'а по его
+хешу, сохранить и затем отправить ему `Data`. Без этого reg.i2p
+недостижим: `build_destination_garlic` возвращает `Ok(None)`, пока LS
+нет в LSDB.
+
+**Правило итерации: поведение не менять, делать как в i2pd.** Первая
+попытка шла коротким путём (LS-запрос через `NetDbRequests`, `Normal` в
+проводе, прямой ответ, хранение LS не-флудфиллом, bootstrap-фолбэк на
+не-флудфиллы) — это расхождения, они откачены 2026-12-09. Ниже —
+зафиксированные расхождения и честный план.
+
+Опорные точки i2pd:
+
+- `NetDbRequests::RequestedDestination` — **только** `RouterInfo` и
+  exploratory: `CreateRequestMessage` вызывает
+  `CreateRouterInfoDatabaseLookupMsg` /
+  `CreateExploratoryDatabaseLookupMsg` (`NetDbRequests.cpp:36-74`).
+  `LeaseSet`-запросов в `NetDbRequests` нет.
+- Клиентский поиск LS — `LeaseSetDestination::RequestDestination`
+  (`Destination.cpp:786-860`): `DatabaseLookup` с флагами
+  `DELIVERY | LEASESET | ECIES` и ответом через **свой входящий
+  туннель** (`CreateLeaseSetDatabaseLookupMsg`,
+  `I2NPProtocol.cpp:181-215`); состояние — `m_LeaseSetRequests`.
+- Ответ приходит destination-доставкой (туннель/garlic) в
+  `LeaseSetDestination::HandleDatabaseStoreMessage`
+  (`Destination.cpp:400-540`): проверка подписи и типа, обновление,
+  запись в `m_RemoteLeaseSets`.
+- `NetDb::HandleDatabaseStoreMsg` (`NetDb.cpp:869-875`): не-флудфилл
+  `LeaseSet` **игнорирует** (`LeaseSetIgnored`).
+- `NetDbRequests::HandleDatabaseSearchReplyMsg` → `RequestRouter`
+  (`NetDbRequests.cpp:381-460`): на каждый хеш из ответа — поиск его
+  `RouterInfo`, если его нет или он старше часа. Это поведение
+  реализовано и оставлено.
+
+## Расхождения, которые нельзя допускать (откачены)
+
+29.1 **Bootstrap-фолбэк на не-флудфиллы.** В `tick_netdb_requests`
+была ветка «флудфиллов ещё не знаем — спрашиваем любого известного
+роутера (`closest_routers`)». i2pd так не делает: он стартует с
+reseed'а, где флудфиллы уже есть, и `SendNextRequest` берёт только
+`GetClosestFloodfill`. Ветка удалена; если флудфиллов нет — это
+задача reseed/bootstrap (импорт RI, reseed-клиент), а **не** смена
+семантики поиска. Греп: `closest_routers` в `tick_netdb_requests`
+быть не должно.
+
+29.2 **LS-запрос как `Normal` через `NetDbRequests`.** В провод уходил
+`Normal`, чтобы не-флудфилл ответил `DatabaseSearchReply`, а ответ
+просили напрямую (`reply_tunnel_id = None`). Это не i2pd: явный LS
+ищется `LeaseSet`-запросом с `DELIVERY|ECIES` через свой туннель, а
+состояние живёт в destination-слое. `new_normal`, LS в
+`NetDbRequests` и тесты откачены.
+
+29.3 **Хранение LS не-флудфиллом в netDb/LSDB.** `store_lease_set`
+принимал LS у любого роутера и убирал `LeaseSetIgnored`. i2pd
+netDb-путь у не-флудфилла LS дропает; клиентский кэш — отдельный
+`m_RemoteLeaseSets` в destination-слое (`Destination.cpp:400-540`).
+Восстановлено: флудфилл-only + `LeaseSetIgnored`; прямой ответ
+netDb-пути LS не сохраняет.
+
+## Честный план
+
+1. Reseed/bootstrap: получить RI флудфиллов (свой reseed-клиент или
+   импорт из локального i2pd) — без этого LS-поиск не стартует.
+2. Destination-слой: `m_LeaseSetRequests`-аналог в `RouterContext`
+   (ключ — `IdentHash` destination'а), `request_lease_set`,
+   `DatabaseLookup::new_lease_set` с `reply_tunnel_id` своего
+   входящего туннеля и `ECIES`-флагом.
+3. Приём ответа через туннель/garlic: `handle_destination_database_store`
+   (аналог `LeaseSetDestination::HandleDatabaseStoreMessage`) —
+   проверка LS2, запись в клиентский кэш, завершение запроса.
+   `build_destination_garlic` читает кэш.
+4. `DatabaseSearchReply` уже заводит поиски RI (оставлено).
+5. Живой прогон: наш роутер цепляется к `~/.local/opt/i2pd-reseed`
+   (SSU2 `127.0.0.1:23457`/NTCP2 `:23456`, `reservedrange=false`),
+   просит LS2 reg.i2p
+   (`shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa`).
+6. `rustfmt --edition 2024`, `cargo test --all-targets`,
+   `cargo clippy --all-targets`, коммит.
+
+## Грепы следующей итерации
+
+```sh
+grep -n "closest_routers" src/router_context.rs
+grep -n "request_peers_from_search_reply" -A30 src/router_context.rs
+grep -n "RequestDestination\|m_LeaseSetRequests\|m_RemoteLeaseSets" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp
+grep -n "CreateLeaseSetDatabaseLookupMsg" -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/I2NPProtocol.cpp
+grep -n "Not Floodfill, LeaseSet" -B10 -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "HandleDatabaseSearchReplyMsg\|RequestRouter" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.cpp
+grep -n "LeaseSetIgnored\|store_lease_set" src/router_context.rs src/router.rs
+```

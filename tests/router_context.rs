@@ -841,6 +841,25 @@ fn request_router_registers_lookup() {
 }
 
 #[test]
+fn search_reply_requests_router_info_for_unknown_peers() {
+    // i2pd `NetDbRequests::HandleDatabaseSearchReplyMsg` →
+    // `RequestRouter` (`NetDbRequests.cpp:437-451`): на каждый хеш из
+    // ответа заводим поиск его RouterInfo.
+    let mut ctx = minimal_ctx();
+    let reply =
+        DatabaseSearchReply::with_from(ident(0xAA), vec![ident(0x11), ident(0x22)], ident(0xBB));
+    ctx.process_database_search_reply(&reply.to_buffer().unwrap())
+        .unwrap();
+
+    for peer in [ident(0x11), ident(0x22)] {
+        assert!(
+            ctx.netdb_requests().is_active(&peer),
+            "RouterInfo пира из DatabaseSearchReply должен запрашиваться"
+        );
+    }
+}
+
+#[test]
 fn tick_empty_no_floodfills_yields_nothing() {
     let mut ctx = minimal_ctx();
     let _ = ctx.request_router(ident(0xAA), 1_000);

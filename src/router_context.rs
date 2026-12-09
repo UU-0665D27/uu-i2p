@@ -2186,6 +2186,12 @@ impl RouterContext {
             return Ok(StoreHandling::NotStorable(ds.store_type));
         }
         if !self.config.is_floodfill() {
+            // i2pd `NetDb::HandleDatabaseStoreMsg` (`NetDb.cpp:869-875`):
+            // «Not Floodfill, LeaseSet store request ignored». Чужие LS
+            // у клиента живут не в netDb, а в
+            // `LeaseSetDestination::m_RemoteLeaseSets`
+            // (`Destination.cpp:400-540`) — этот слой у нас ещё не
+            // реализован, см. `notes/todo`.
             debug!(
                 key = %key.to_base32(),
                 store_type = ?ds.store_type,
@@ -2229,8 +2235,10 @@ impl RouterContext {
     ///
     /// Пир, которому мы слали `DatabaseLookup`, вернул список
     /// известных ему роутеров. Записываем их в `excluded`, чтобы
-    /// в следующей попытке спросить других. Никаких действий
-    /// наружу не возвращаем.
+    /// в следующей попытке спросить других, и заводим поиск
+    /// `RouterInfo` для каждого неизвестного/устаревшего — иначе
+    /// спросить новых флудфиллов будет не по чему
+    /// (`NetDbRequests::RequestRouter`, `NetDbRequests.cpp:437-451`).
     ///
     /// # Errors
     ///
@@ -2238,7 +2246,35 @@ impl RouterContext {
     pub fn process_database_search_reply(&mut self, payload: &[u8]) -> Result<()> {
         let reply = self.handle_database_search_reply(payload)?;
         self.netdb_requests.handle_search_reply(&reply);
+        self.request_peers_from_search_reply(&reply);
         Ok(())
+    }
+
+    /// Заводит поиски `RouterInfo` по хешам из `DatabaseSearchReply`.
+    ///
+    /// Берём только те, которых нет в netDb или чей RI старше часа
+    /// (`NetDbRequests::RequestRouter`, `NetDbRequests.cpp:437-451`).
+    fn request_peers_from_search_reply(&mut self, reply: &DatabaseSearchReply) {
+        let our_hash = *self.own_ident_hash();
+        let now = now_ms();
+        for hash in &reply.peer_hashes {
+            if *hash == our_hash {
+                continue;
+            }
+            let fresh = self
+                .netdb
+                .get(hash)
+                .is_some_and(|ri| now < ri.body().timestamp.saturating_add(3_600_000));
+            if fresh {
+                continue;
+            }
+            if self.request_router(*hash, now) {
+                debug!(
+                    peer = %hash.to_base64(),
+                    "process_database_search_reply: спрашиваем RouterInfo"
+                );
+            }
+        }
     }
 
     /// Пометить поиск RI завершённым — вызывается из
@@ -2268,7 +2304,11 @@ impl RouterContext {
         let netdb = &self.netdb;
         self.netdb_requests
             .tick(&our_hash, now_ms, |target, excluded, our| {
-                // Сначала floodfill'ы (в i2pd всегда так).
+                // Как i2pd `NetDbRequests::SendNextRequest`: выбираем
+                // только floodfill'ы (`netdb.GetClosestFloodfill`).
+                // Не-флудфиллов не спрашиваем; если их ещё нет — это
+                // задача reseed/bootstrap, а не смена семантики поиска
+                // (см. `notes/todo`, расхождение 29.1).
                 let candidates = netdb.closest_floodfills(target, 8);
                 for ri in candidates {
                     let h = ri.ident_hash();
