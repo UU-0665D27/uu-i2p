@@ -26,6 +26,24 @@ cargo clippy --all-targets                     # линты в Cargo.toml, см.
 - `tests/timestamp.rs::adjust_time_offset_is_cumulative` изредка падает при
   параллельном прогоне (общий глобальный офсет) — перезапускать файл отдельно.
 
+## Тестирование через фаззинг
+
+Цели лежат в `fuzz/fuzz_targets/` (сейчас `LeaseSet2`), запуск — ровно так:
+
+```sh
+cargo fuzz r LeaseSet2 -- -use_value_profile=1 -shrink=1 -max_len=150000 \
+    -verbosity=0 -max_total_time=90 -print_final_stats=1
+```
+
+- Падения складываются в `fuzz/artifacts/LeaseSet2/` (каталог в
+  `.gitignore`); после прогона он должен быть пуст. Найденный вход —
+  воспроизводить `cargo fuzz run LeaseSet2 fuzz/artifacts/LeaseSet2/<файл>`,
+  чинить код, затем повторять прогон.
+- `fuzz/corpus/` тоже в `.gitignore`; накопленный корпус между прогонами
+  не чистить.
+- `stat::new_units_added` в `-print_final_stats=1` показывает, что новые
+  пути достигаются; `peak_rss_mb` — верхняя граница памяти.
+
 ## Конвенции
 
 - Док-комментарии, module-docs, обычные комментарии и тела коммитов — по-русски;
