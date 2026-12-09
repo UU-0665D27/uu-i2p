@@ -213,6 +213,71 @@ fn floodfill_with_destination() -> (RouterContext, StreamManager) {
     (ctx, manager)
 }
 
+/// Флудфилл с destination'ом и включённым streaming-движком.
+fn floodfill_with_streaming() -> (RouterContext, IdentHash) {
+    let mut ctx = minimal_floodfill_ctx();
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    ctx.enable_local_destination(keys)
+        .expect("local destination");
+    ctx.enable_streaming(test_config()).expect("streaming");
+    let hash = *ctx.local_destination().expect("dest").ident_hash();
+    (ctx, hash)
+}
+
+/// Выдаёт destination'у одну лизу и публикует `LeaseSet2`.
+fn install_lease(ctx: &mut RouterContext, tag: u8, port: u16) {
+    let lease_time_s = now_ms_plus(0) / 1000;
+    ctx.local_destination_mut()
+        .expect("dest")
+        .update_lease_set(
+            lease_time_s,
+            &[InboundLease::new(
+                IdentHash::from_array([tag; 32]),
+                u32::from(port),
+                lease_time_s,
+            )],
+        )
+        .expect("LS2");
+}
+
+/// Кладёт `LeaseSet2` из `owner` в LSDB `learner` (как пришедший
+/// `DatabaseStore`).
+fn learn_lease_set(learner: &mut RouterContext, owner: &RouterContext, hash: IdentHash) {
+    let bytes = owner
+        .local_destination()
+        .expect("owner dest")
+        .lease_set()
+        .expect("owner LS2")
+        .to_buffer()
+        .expect("LS2 bytes");
+    let store = uu_i2p::database_store::DatabaseStore::new_lease_set_typed(
+        hash,
+        uu_i2p::database_store::StoreType::LeaseSet2,
+        bytes,
+    )
+    .expect("store");
+    learner
+        .handle_database_store(&store.to_buffer().expect("store bytes"))
+        .expect("learner stores LS2");
+}
+
+/// Гоняет streaming-пакеты `from` → `to` через настоящий garlic.
+fn pump_context_streams(from: &mut RouterContext, to: &mut RouterContext, now_ms: u64) -> bool {
+    let transmits = from.manage_streams(now_ms).expect("streams polled");
+    let mut delivered = false;
+    for transmit in transmits {
+        delivered = true;
+        if let Some(reply) = to
+            .handle_garlic(transmit.message.payload())
+            .expect("peer handles garlic")
+        {
+            from.handle_garlic(reply.message.payload())
+                .expect("reply handled");
+        }
+    }
+    delivered
+}
+
 fn minimal_floodfill_ctx() -> RouterContext {
     let keys = I2PPrivateKeys::generate_default().expect("keys");
     let ntcp2 = I2PX25519Keys::generate();
@@ -327,6 +392,94 @@ fn stream_roundtrip_over_ecies_garlic() {
     }
     assert!(bob.stream(bob_id).expect("bob").is_peer_closed());
     assert!(alice.stream(alice_id).expect("alice").is_peer_closed());
+}
+
+#[test]
+fn context_streams_handshake_data_and_protocol_dispatch() {
+    let (mut alice_ctx, alice_hash) = floodfill_with_streaming();
+    let (mut bob_ctx, bob_hash) = floodfill_with_streaming();
+    bob_ctx.stream_listen(4242).expect("listen");
+
+    install_lease(&mut alice_ctx, 0xA1, 1111);
+    install_lease(&mut bob_ctx, 0xB2, 4242);
+    learn_lease_set(&mut alice_ctx, &bob_ctx, bob_hash);
+
+    let alice_id = alice_ctx
+        .stream_connect(&bob_hash, 777, 4242)
+        .expect("connect");
+    let mut now_ms = now_ms_plus(10);
+    for _ in 0..8 {
+        pump_context_streams(&mut alice_ctx, &mut bob_ctx, now_ms);
+        pump_context_streams(&mut bob_ctx, &mut alice_ctx, now_ms);
+        now_ms = now_ms.saturating_add(20);
+    }
+    let bob_id = bob_ctx.stream_accept().expect("incoming stream");
+    assert_eq!(alice_ctx.stream_status(alice_id), Some(StreamStatus::Open));
+    assert_eq!(bob_ctx.stream_status(bob_id), Some(StreamStatus::Open));
+
+    // Alice → Bob.
+    alice_ctx
+        .stream_write(alice_id, b"context to context")
+        .expect("write");
+    for _ in 0..8 {
+        pump_context_streams(&mut alice_ctx, &mut bob_ctx, now_ms);
+        pump_context_streams(&mut bob_ctx, &mut alice_ctx, now_ms);
+        now_ms = now_ms.saturating_add(20);
+    }
+    assert_eq!(
+        bob_ctx.stream_take_received(bob_id).expect("bob reads"),
+        b"context to context"
+    );
+
+    // Bob → Alice.
+    bob_ctx
+        .stream_write(bob_id, b"and back again")
+        .expect("write");
+    for _ in 0..8 {
+        pump_context_streams(&mut bob_ctx, &mut alice_ctx, now_ms);
+        pump_context_streams(&mut alice_ctx, &mut bob_ctx, now_ms);
+        now_ms = now_ms.saturating_add(20);
+    }
+    assert_eq!(
+        alice_ctx
+            .stream_take_received(alice_id)
+            .expect("alice reads"),
+        b"and back again"
+    );
+
+    // Не-streaming протокол при включённом streaming по-прежнему идёт
+    // в `destination_data` (`Destination.cpp:1319-1325`).
+    let datagram = bob_ctx
+        .build_destination_garlic(
+            &alice_hash,
+            5,
+            6,
+            uu_i2p::streaming::PROTOCOL_TYPE_DATAGRAM,
+            b"raw datagram",
+            now_ms,
+        )
+        .expect("garlic")
+        .expect("alice LS known");
+    alice_ctx
+        .handle_garlic(datagram.message.payload())
+        .expect("alice handles garlic");
+    let data = alice_ctx.take_destination_data();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0].protocol, uu_i2p::streaming::PROTOCOL_TYPE_DATAGRAM);
+    assert_eq!(data[0].payload, b"raw datagram");
+
+    // CLOSE доезжает в обе стороны.
+    alice_ctx.stream_close(alice_id).expect("close");
+    for _ in 0..8 {
+        pump_context_streams(&mut alice_ctx, &mut bob_ctx, now_ms);
+        pump_context_streams(&mut bob_ctx, &mut alice_ctx, now_ms);
+        now_ms = now_ms.saturating_add(20);
+    }
+    assert_eq!(bob_ctx.stream_status(bob_id), Some(StreamStatus::Closed));
+    assert_eq!(
+        alice_ctx.stream_status(alice_id),
+        Some(StreamStatus::Closed)
+    );
 }
 
 fn now_ms_plus(delta_ms: u64) -> u64 {

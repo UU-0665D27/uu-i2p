@@ -66,6 +66,7 @@ use crate::{
     router_info::FullRouterInfo,
     short_tunnel_build::ShortTunnelBuildBody,
     signature::CryptoKeyType,
+    stream::{Stream, StreamConfig, StreamManager, StreamStatus},
     streaming,
     timestamp::{date_string, now_s},
     tunnel_build_crypto::GarlicReplyKeys,
@@ -266,7 +267,18 @@ pub struct RouterContext {
     destination_ecies: Option<EciesGarlicDestination>,
     /// Принятые `Data` для нашего destination'а, ещё не забранные
     /// приложением ([`Self::take_destination_data`]).
+    ///
+    /// Сюда попадает всё, кроме streaming-трафика, когда включён
+    /// [`Self::enable_streaming`]: streaming-пакеты уходят в
+    /// `stream_manager`, как в `ClientDestination::HandleDataMessage`
+    /// (`Destination.cpp:1279-1313`).
     destination_data: VecDeque<DestinationData>,
+    /// I2P streaming поверх `Data` (`StreamingDestination` в i2pd).
+    ///
+    /// Включается [`Self::enable_streaming`] поверх
+    /// [`Self::enable_local_destination`]. Пока `None`, `Data` с
+    /// протоколом streaming остаётся в [`Self::destination_data`].
+    stream_manager: Option<StreamManager>,
     /// Одноразовые ECIES-ключи ответов на наш build-запрос
     /// (i2pd `m_ECIESx25519Tags` / `SubmitECIESx25519Key`).
     ///
@@ -888,6 +900,20 @@ impl RouterContext {
                     payload_len = data.payload.len(),
                     "process_local_clove: Data received"
                 );
+                if data.protocol == streaming::PROTOCOL_TYPE_STREAMING
+                    && let Some(manager) = self.stream_manager.as_mut()
+                {
+                    if let Err(error) =
+                        manager.handle_payload(&data.payload, data.from_port, data.to_port)
+                    {
+                        warn!(
+                            msg_id = clove.message_id,
+                            %error,
+                            "process_local_clove: streaming-пакет отброшен"
+                        );
+                    }
+                    return Ok(());
+                }
                 self.destination_data.push_back(DestinationData {
                     from_static,
                     message_id: clove.message_id,
@@ -969,6 +995,7 @@ impl RouterContext {
             ecies,
             destination_ecies: None,
             destination_data: VecDeque::new(),
+            stream_manager: None,
             tag_keys: HashMap::new(),
             pending_delivery_status: Vec::new(),
         })
@@ -1252,6 +1279,27 @@ impl RouterContext {
         Ok(())
     }
 
+    /// Включает I2P streaming поверх своего destination'а.
+    ///
+    /// Аналог `StreamingDestination` у `ClientDestination` в i2pd
+    /// (`Destination.cpp:1279-1313`): `Data` с протоколом
+    /// [`streaming::PROTOCOL_TYPE_STREAMING`] больше не попадает в
+    /// [`Self::take_destination_data`], а разбирается движком
+    /// [`crate::stream`].
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Malformed`], если не включён свой destination.
+    pub fn enable_streaming(&mut self, config: StreamConfig) -> Result<()> {
+        let Some(destination) = self.local_destination.as_ref() else {
+            return Err(I2PError::Malformed(
+                "router_context: streaming требует enable_local_destination",
+            ));
+        };
+        self.stream_manager = Some(StreamManager::new(destination.keys(), config));
+        Ok(())
+    }
+
     /// ECIES-окружение своего destination'а (для тестов и диагностики).
     #[must_use]
     pub const fn destination_ecies(&self) -> Option<&EciesGarlicDestination> {
@@ -1260,10 +1308,126 @@ impl RouterContext {
 
     /// Забирает принятые `Data` для нашего destination'а.
     ///
-    /// Очередь опустошается; приложение разбирает протокол само
-    /// (streaming-движок — следующий шаг, см. `WANTS.txt`).
+    /// Очередь опустошается. С включённым
+    /// [`Self::enable_streaming`] сюда попадает всё, кроме streaming-
+    /// протокола: его разбирает [`crate::stream`] и отдаёт через
+    /// [`Self::stream_take_received`].
     pub fn take_destination_data(&mut self) -> Vec<DestinationData> {
         self.destination_data.drain(..).collect()
+    }
+
+    /// Streaming-менеджер, если включён [`Self::enable_streaming`].
+    #[must_use]
+    pub const fn stream_manager(&self) -> Option<&StreamManager> {
+        self.stream_manager.as_ref()
+    }
+
+    /// Streaming-менеджер (изменяемо), если включён.
+    #[must_use]
+    pub const fn stream_manager_mut(&mut self) -> Option<&mut StreamManager> {
+        self.stream_manager.as_mut()
+    }
+
+    /// Включает приём входящих потоков на `port`
+    /// (`StreamingDestination::m_LocalPort`).
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Malformed`], если streaming не включён.
+    pub fn stream_listen(&mut self, port: u16) -> Result<()> {
+        self.require_streams_mut()?.listen(port);
+        Ok(())
+    }
+
+    /// Открывает исходящий поток к `remote`.
+    ///
+    /// `local_port` — наш порт в `Data.fromPort`, `remote_port` — порт
+    /// приложения на той стороне. Возвращает наш `receiveStreamID`.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Malformed`], если streaming не включён; ошибки
+    /// [`StreamManager::connect`].
+    pub fn stream_connect(
+        &mut self,
+        remote: &IdentHash,
+        local_port: u16,
+        remote_port: u16,
+    ) -> Result<u32> {
+        self.require_streams_mut()?
+            .connect(*remote, local_port, remote_port)
+    }
+
+    /// `receiveStreamID` следующего принятого потока.
+    #[must_use]
+    pub fn stream_accept(&mut self) -> Option<u32> {
+        self.stream_manager.as_mut()?.accept()
+    }
+
+    /// Ставит данные в очередь потока.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Malformed`], если streaming не включён или потока
+    /// нет.
+    pub fn stream_write(&mut self, id: u32, data: &[u8]) -> Result<usize> {
+        self.require_streams_mut()?.write(id, data)
+    }
+
+    /// Читает принятое из потока.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Malformed`], если streaming не включён или потока
+    /// нет.
+    pub fn stream_read(&mut self, id: u32, out: &mut [u8]) -> Result<usize> {
+        self.require_streams_mut()?.read(id, out)
+    }
+
+    /// Забирает всё принятое из потока.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Malformed`], если streaming не включён или потока
+    /// нет.
+    pub fn stream_take_received(&mut self, id: u32) -> Result<Vec<u8>> {
+        self.require_streams_mut()?.take_received(id)
+    }
+
+    /// Локально закрывает поток (FIN после очереди).
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Malformed`], если streaming не включён или потока
+    /// нет.
+    pub fn stream_close(&mut self, id: u32) -> Result<()> {
+        self.require_streams_mut()?.close(id)
+    }
+
+    /// Состояние потока.
+    #[must_use]
+    pub fn stream_status(&self, id: u32) -> Option<StreamStatus> {
+        self.stream_manager.as_ref()?.stream(id).map(Stream::status)
+    }
+
+    /// Сколько байт принято и не прочитано.
+    #[must_use]
+    pub fn stream_available(&self, id: u32) -> Option<usize> {
+        self.stream_manager
+            .as_ref()?
+            .stream(id)
+            .map(Stream::available)
+    }
+
+    /// Удаляет поток (после `Closed`/`Reset`).
+    pub fn stream_remove(&mut self, id: u32) -> Option<Stream> {
+        self.stream_manager.as_mut()?.remove(id)
+    }
+
+    fn require_streams_mut(&mut self) -> Result<&mut StreamManager> {
+        self.stream_manager
+            .as_mut()
+            .ok_or(I2PError::Malformed("router_context: streaming не включён"))
     }
 
     /// Свой destination, если включён.
@@ -1343,6 +1507,51 @@ impl RouterContext {
     }
 
     // --- Data destination'а ----------------------------------------------
+
+    /// Прокручивает streaming-движок: таймеры, окно, ACK/повторы.
+    ///
+    /// Забирает [`crate::stream::StreamDatagram`] из
+    /// [`StreamManager::poll`] и заворачивает каждый в garlic на
+    /// получателя ([`Self::build_destination_garlic`]) — как
+    /// `Stream::SendPackets` + `WrapSingleMessage` в i2pd
+    /// (`Streaming.cpp:1564-1680`).
+    ///
+    /// Возвращает [`DestinationTransmit`]: вызывающий (роутер) сам
+    /// решает, каким исходящим туннелем отправить
+    /// ([`Self::wrap_destination_transmit`]). В тестах garlic можно
+    /// отдать собеседнику напрямую через
+    /// [`Self::handle_garlic`].
+    ///
+    /// Пакеты для получателей без `LeaseSet2` в LSDB теряются —
+    /// поиск неизвестного LS ещё не реализован (см. `notes/todo`).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки [`Self::build_destination_garlic`].
+    pub fn manage_streams(&mut self, now_ms: u64) -> Result<Vec<DestinationTransmit>> {
+        let Some(mut manager) = self.stream_manager.take() else {
+            return Ok(Vec::new());
+        };
+        let datagrams = manager.poll(now_ms);
+        self.stream_manager = Some(manager);
+
+        let mut out = Vec::with_capacity(datagrams.len());
+        for datagram in datagrams {
+            let Some(transmit) = self.build_destination_garlic(
+                &datagram.remote,
+                datagram.from_port,
+                datagram.to_port,
+                streaming::PROTOCOL_TYPE_STREAMING,
+                &datagram.packet,
+                now_ms,
+            )?
+            else {
+                continue;
+            };
+            out.push(transmit);
+        }
+        Ok(out)
+    }
 
     /// Собирает garlic с I2NP `Data` для чужого destination'а.
     ///

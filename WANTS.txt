@@ -7,7 +7,7 @@ let reader=session.reader();
 let writer=session.writer();
 
 //tcp bind внутри приложения
-let session= router.tcp_bind_lambda(port:u16,(client){
+let session= router.tcp_bind_inapp(port:u16,(client){
 	println!("client b32:{}",client.b32());
 	let client_session=client.session(); 
 	let client_reader=client_session.reader();
@@ -16,9 +16,28 @@ let session= router.tcp_bind_lambda(port:u16,(client){
 println!("my b32:{}",session.b32());
 
 //tcp bind снаружи
-let session= router.tcp_bind_lambda("host",port:u16);
+let session= router.tcp_bind_os("127.0.0.1",4444);
 println!("my b32:{}",session.b32());
 
-
-
 для UDP также
+
+
+схематично трафик:
+		{[ncat 127.0.0.1 3333]->[i2pd]}->(I2P)->{[uu-i2p(слушатель)]}			| any app to i2p->X_bind_inapp
+		{[ncat 127.0.0.1 3333]->[i2pd]}->(I2P)->{[uu-i2p]->[ncat -lvkp 4444]}	| any app to i2p->X_bind_os
+
+	any app to i2p->X_bind_inapp:
+		i2pd биндит ос порт
+		ncat щлет данные в этот порт
+		i2pd через сеть отправляет данные
+		uu-i2p получает эти даннные и в раст коде мы их читаем
+	any app to i2p->X_bind_os:
+		i2pd биндит ос порт
+		ncat щлет данные в этот порт
+		i2pd через сеть отправляет данные
+		uu-i2p открывает соединение до слушающего ncat
+		uu-i2p отправляет данные к слушающему ncat
+
+	где:
+		[приложение]
+		{ос}

@@ -1259,6 +1259,12 @@ impl Router {
             }
         }
 
+        // i2pd `StreamingDestination`: таймеры потоков (ACK, повторы),
+        // затем `Stream::SendPackets` — каждый пакет в garlic на
+        // получателя и в свой исходящий туннель
+        // (`Streaming.cpp:1564-1680`).
+        self.send_stream_packets(now_ms).await;
+
         // i2pd `NetDbRequests::HandleExploratoryTimer`
         // (`NetDbRequests.cpp:529`): раз в 27-225 с заводим несколько
         // поисков случайных ключей, чтобы флудфиллы рассказали нам о
@@ -1283,6 +1289,45 @@ impl Router {
             transport.maintenance().await;
         }
         Ok(())
+    }
+
+    /// Собирает и отправляет накопленные streaming-пакеты.
+    ///
+    /// `RouterContext::manage_streams` уже завернул их в garlic на
+    /// получателя; здесь каждый [`DestinationTransmit`] кладётся в свой
+    /// исходящий туннель и уходит первому хопу.
+    async fn send_stream_packets(&mut self, now_ms: u64) {
+        let transmits = match self.context.manage_streams(now_ms) {
+            Ok(transmits) => transmits,
+            Err(error) => {
+                warn!(%error, "router: streaming-пакеты не собраны");
+                return;
+            }
+        };
+        for transmit in transmits {
+            let wrapped = match self.context.wrap_destination_transmit(&transmit) {
+                Ok(wrapped) => wrapped,
+                Err(error) => {
+                    warn!(%error, "router: streaming-пакет не обёрнут в туннель");
+                    continue;
+                }
+            };
+            for tunnel_transmit in wrapped {
+                let to = tunnel_transmit.to;
+                match self.send_to_peer(&to, tunnel_transmit.message).await {
+                    Ok(()) => trace!(
+                        tunnel = ?tunnel_transmit.tunnel,
+                        "router: streaming-пакет отправлен"
+                    ),
+                    Err(error) => warn!(
+                        peer = %to.to_base64(),
+                        tunnel = ?tunnel_transmit.tunnel,
+                        %error,
+                        "router: streaming-пакет не отправлен"
+                    ),
+                }
+            }
+        }
     }
 
     /// Публикует свой `RouterInfo`, если пришло время.

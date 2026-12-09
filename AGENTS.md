@@ -82,7 +82,7 @@ let mut writer = session.writer();
 
 // Слушатель внутри приложения: callback на входящее соединение.
 let session = router
-    .tcp_bind_lambda(port, |client| {
+    .tcp_bind_inapp(port, |client| {
         println!("client b32: {}", client.b32());
         let client_session = client.session();
         let _reader = client_session.reader();
@@ -91,12 +91,15 @@ let session = router
     .await?;
 println!("my b32: {}", session.b32());
 
-// Вариант bind «снаружи» (host:port) — точная семантика ещё уточняется.
-let session = router.tcp_bind_lambda("host", port).await?;
+// Слушатель «снаружи»: принятый I2P-поток форвардится в OS-сокет.
+let session = router.tcp_bind_os("127.0.0.1", 4444).await?;
+println!("my b32: {}", session.b32());
+
+// Для UDP — те же три формы (X_stream / X_bind_inapp / X_bind_os).
 ```
 
-- `tcp_stream` / `tcp_bind_lambda` — имена по `WANTS.txt`; внутри это
-  I2P streaming, а не `std::net::TcpStream`.
+- `tcp_stream` / `tcp_bind_inapp` / `tcp_bind_os` — имена по
+  `WANTS.txt`; внутри это I2P streaming, а не `std::net::TcpStream`.
 - `session.b32()` — собственный b32 destination этой сессии (у listener'а
   он же адрес, на который будут приходить соединения).
 - `client.b32()` — b32 удалённой стороны; `client.session()` — тот же
@@ -104,21 +107,30 @@ let session = router.tcp_bind_lambda("host", port).await?;
 - `reader()`/`writer()` — раздельные половины; ориентир — tokio
   `AsyncRead`/`AsyncWrite` (или `OwnedReadHalf`/`OwnedWriteHalf`),
   с backpressure окна streaming-протокола.
+- Три схемы трафика:
+  - `tcp_bind_inapp`: `i2pd` биндит OS-порт, внешнее приложение
+    (`ncat 127.0.0.1:3333`) шлёт данные, i2pd несёт их через I2P, наш
+    роутер принимает поток и отдаёт в Rust-callback;
+  - `tcp_bind_os`: то же, но наш роутер сам открывает TCP-соединение к
+    OS-слушателю (`ncat -lvkp 4444`) и перекладывает байты
+    I2P-поток ↔ сокет;
+  - `tcp_stream`: мы инициируем поток к чужому b32.
 - UDP-часть — «так же» по эскизу: исходящая отправка на b32 и bind с
-  callback'ом; надо выбрать между repliable datagrams и raw datagrams.
+  callback'ом/OS-сокетом; надо выбрать между repliable datagrams и raw
+  datagrams.
 
 Открытые вопросы (решать до кода, в `notes/todo` отдельной итерацией):
 
 1. async: API async на tokio, как и весь роутер (решено); sync-обёрток
    не делаем.
-2. `tcp_bind_lambda(port, ...)` — `port` это порт streaming-протокола
-   (в I2P destination портов нет, они есть в streaming-слое).
-3. Что означает bind «снаружи»: реальный `TcpListener` для внешних
-   программ или публикация destination'а с известным host:port.
-4. Хранение ключей destination'а: эфемерные на процесс или файл/конфиг
+2. `tcp_bind_inapp(port, ...)` — `port` это порт streaming-протокола
+   (в I2P destination портов нет, они есть в streaming-слое);
+   `tcp_bind_os(host, port)` — адрес OS-слушателя, а streaming-порт
+   берётся из `port` (уточнить при реализации).
+3. Хранение ключей destination'а: эфемерные на процесс или файл/конфиг
    с постоянным b32 (как `local_destination.rs`).
-5. UDP: repliable (с identity отправителя) или raw (без ответа).
-6. Разрешение имён: только b32, без addressbook/`hosts.txt`.
+4. UDP: repliable (с identity отправителя) или raw (без ответа).
+5. Разрешение имён: только b32, без addressbook/`hosts.txt`.
 
 Новые модули (`streaming`, `datagram`/`udp`, `destination`-сокет) не
 должны лезть в `ssu2_*`/`ntcp2_*`: транспорт уже за `Router`, а streaming
