@@ -1853,3 +1853,53 @@ grep -n "CreateGarlicClove" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Garl
 grep -n "StreamingDestination::CreateDataMessage" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
 grep -n "enum StoreType" -A15 src/database_store.rs
 ```
+
+## Статус
+
+Сделано (2026-12-09). Что появилось:
+
+- `streaming::wrap_data_message_protocol` + константы
+  `PROTOCOL_TYPE_{STREAMING,DATAGRAM,RAW,DATAGRAM2,DATAGRAM3}`;
+  `wrap_data_message` остался обёрткой над streaming.
+- `EciesGarlicClove::wrap_destination` — delivery `Destination(dest)`.
+- `RouterContext::destination_ecies` — **отдельное** ECIES-окружение на
+  ключ destination'а (`enable_local_destination` теперь `Result<()>`),
+  а не на router identity. `handle_garlic` пробует его первым, затем
+  router identity; для NSR destination'а прикладывается свой LS2
+  (`own_lease_set_clove`).
+- `DestinationData` + `take_destination_data`; `process_clove` с
+  `from_static` и фильтром `Destination(наш IdentHash)`; ветка `Data`
+  в `process_local_clove`.
+- `DestinationTransmit`, `build_destination_garlic`,
+  `send_to_destination`, `wrap_destination_transmit`; LS2 получателя
+  берётся из LSDB, ключ — `EciesX25519Aead`, лизa — случайная живая.
+- `Router::send_data_message` / `Router::take_destination_data`.
+- `tests/router_context.rs`: NS+Data+LS2 roundtrip, повторная отправка
+  в established-сессию (без NSR), чужой `Destination` не попадает в
+  очередь.
+
+Осталось (следующие итерации):
+
+- streaming-движок (`Stream`/`StreamingDestination`, SYN/ACK/окно) и
+  `Router::tcp_stream`/`tcp_bind_lambda` из `WANTS.txt`;
+- datagram/raw — API и выбор repliable vs raw;
+- поиск `LeaseSet2` неизвестного destination'а (`DatabaseLookup`,
+  `Destination.cpp:786-830`) — сейчас `build_destination_garlic`
+  возвращает `Ok(None)`;
+- `DeliveryStatus`-подтверждение приложенного LS2
+  (`TODO(destination-lease-attach)`): сейчас LS2 прикладывается только
+  к новой сессии/NSR и не переотправляется;
+- ключи destination'а: сейчас эфемерные на процесс, файл с постоянным
+  b32 — отдельный шаг (`local_destination.rs` — ориентир).
+
+## Grep-выражения следующей итерации
+
+```sh
+grep -n "build_destination_garlic\|send_to_destination\|take_destination_data" src/router_context.rs src/router.rs
+grep -n "destination_ecies\|own_lease_set_clove" src/router_context.rs
+grep -n "struct Stream\b\|class Stream" -A80 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.h
+grep -n "Stream::Stream\|Stream::SendPackets\|Stream::HandleNextPacket" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "StreamingDestination::AcceptStream\|AcceptOnce" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "GetClosestFloodfill\|DatabaseLookup.*LeaseSet" src/router_context.rs src/netdb_requests.rs
+grep -n "HandleDatabaseLookup.*LeaseSet\|FindLeaseSet" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp
+```

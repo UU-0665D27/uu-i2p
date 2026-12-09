@@ -51,7 +51,9 @@ cargo clippy --all-targets                     # линты в Cargo.toml, см.
 - `src/router.rs` — `Router`, склейка с транспортами, швы `TransportPool`,
   `RouterPolicy`, `Clock`, `RouterObserver`.
 - `src/router_context.rs` — синхронное состояние: ключи, netDb, LSDB,
-  garlic, обработка `DatabaseStore`/`DatabaseLookup`.
+  garlic, обработка `DatabaseStore`/`DatabaseLookup`; плоскость данных
+  destination'а (`DestinationData`, `send_to_destination`,
+  `destination_ecies` — отдельный ECIES-ключ destination'а).
 - `src/ssu2_*.rs` — примитивы SSU2; `src/ssu2_pool.rs` — UDP-транспорт
   (один сокет + одна задача, синхронный `PoolState`).
 - `src/ntcp2.rs` / `src/ntcp2_pool.rs` — рукопожатие/сессия NTCP2 и TCP-пул.

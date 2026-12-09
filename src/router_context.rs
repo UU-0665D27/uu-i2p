@@ -55,6 +55,7 @@ use crate::{
     i2np::{I2npHeader, I2npMessageType},
     i2np_message::{I2npBody, I2npMessage},
     ident_metrics::create_routing_key,
+    lease_set2::LeaseSet2,
     local_destination::{LocalDestination, lease_set_lease_count, lease_set_routing_key},
     lsdb::{Lsdb, LsdbOutcome},
     netdb::{
@@ -64,6 +65,8 @@ use crate::{
     private_keys::I2PPrivateKeys,
     router_info::FullRouterInfo,
     short_tunnel_build::ShortTunnelBuildBody,
+    signature::CryptoKeyType,
+    streaming,
     timestamp::{date_string, now_s},
     tunnel_build_crypto::GarlicReplyKeys,
     tunnel_fragments::{Delivery, TunnelMessageBlock},
@@ -77,7 +80,7 @@ use crate::{
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tracing::{debug, info, trace, warn};
@@ -169,6 +172,60 @@ pub struct GarlicReply {
     /// что-то послать инициативно.
     pub message: I2npMessage,
 }
+
+/// Какое ECIES-окружение разбирает входящий garlic.
+///
+/// У i2pd получателей два: сам роутер (router identity) и
+/// destination'ы приложения. I2NP-тип у обоих — `Garlic`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GarlicEngine {
+    /// Ключ router identity (`EciesGarlicDestination` контекста).
+    Router,
+    /// Ключ своего destination'а, отдельный от router identity.
+    Destination,
+}
+
+/// Одно принятое I2NP `Data` для нашего destination'а.
+///
+/// Появляется, когда garlic-clove с delivery `Destination(наш)` или
+/// `Local` несёт I2NP `Data`. Полезная нагрузка — уже разжатый
+/// пакет протокола (`streaming`/datagram): порты и байт протокола
+/// лежали в gzip-заголовке (`ClientDestination::HandleDataMessage`,
+/// `Destination.cpp:1279-1313`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationData {
+    /// X25519-статический ключ отправителя — `remote_static` его
+    /// ECIES-сессии. Из него i2pd берёт `IdentityEx` garlic-сессии;
+    /// для b32 нужен ещё signing-ключ, которого у нас пока нет.
+    pub from_static: [u8; 32],
+    /// `msgID` внутреннего I2NP `Data`.
+    pub message_id: u32,
+    /// Порт отправителя (из gzip-заголовка).
+    pub from_port: u16,
+    /// Порт получателя.
+    pub to_port: u16,
+    /// Байт протокола: [`streaming::PROTOCOL_TYPE_STREAMING`] и т.п.
+    pub protocol: u8,
+    /// Разжатая полезная нагрузка.
+    pub payload: Vec<u8>,
+}
+
+/// Готовый к отправке garlic на destination.
+///
+/// Собирается [`RouterContext::build_destination_garlic`]. Внешний
+/// `TunnelData` (через свой исходящий туннель) делает
+/// [`RouterContext::send_to_destination`]; `build_*` нужен отдельно,
+/// чтобы тесты и будущий streaming-движок могли проверить garlic без
+/// пула туннелей.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationTransmit {
+    /// Lease gateway из `LeaseSet2` получателя.
+    pub gateway: IdentHash,
+    /// `TunnelID` на gateway.
+    pub tunnel_id: u32,
+    /// I2NP `Garlic` (с `GarlicBody`-обёрткой) — вложить в туннель.
+    pub message: I2npMessage,
+}
 /// Состояние роутера.
 ///
 /// Инварианты:
@@ -198,6 +255,18 @@ pub struct RouterContext {
     /// входящего туннеля: фрагментация, IV, padding).
     rng: StdRng,
     ecies: EciesGarlicDestination,
+    /// ECIES-сессии **своего destination'а** — отдельно от
+    /// router identity.
+    ///
+    /// В i2pd каждый `ClientDestination` наследует `GarlicDestination`
+    /// со своим набором сессий; garlic на destination шифруется его
+    /// собственным encryption-ключом, а не router identity. Поэтому
+    /// здесь второе окружение, создаётся
+    /// [`Self::enable_local_destination`].
+    destination_ecies: Option<EciesGarlicDestination>,
+    /// Принятые `Data` для нашего destination'а, ещё не забранные
+    /// приложением ([`Self::take_destination_data`]).
+    destination_data: VecDeque<DestinationData>,
     /// Одноразовые ECIES-ключи ответов на наш build-запрос
     /// (i2pd `m_ECIESx25519Tags` / `SubmitECIESx25519Key`).
     ///
@@ -378,16 +447,16 @@ impl RouterContext {
     ///
     /// 1. Разбирает [`GarlicBody`] — читает 4-байтовый префикс
     ///    длины и берёт payload.
-    /// 2. Отдаёт payload в [`EciesGarlicDestination::handle_message`]:
-    ///    тот находит сессию по session-tag (или создаёт новую,
-    ///    если это NS от Alice) и расшифровывает garlic-blocks.
+    /// 2. Пробует ECIES-окружение своего destination'а (если он
+    ///    включён), затем router identity: в i2pd это два разных
+    ///    получателя garlic, у нас оба приходят одним I2NP-типом.
     /// 3. Для каждого полученного [`GarlicClove`] вызывает
     ///    [`Self::process_clove`] — тот в зависимости от `delivery`
-    ///    либо обрабатывает I2NP у себя (Local), либо игнорирует
-    ///    (Destination/Tunnel/Router — пока не реализованы).
+    ///    либо обрабатывает I2NP у себя (Local/Destination), либо
+    ///    игнорирует (Tunnel/Router — пока не реализованы).
     /// 4. Если сессия требует ответа (`handle_message` вернул
-    ///    `needs_reply = true`, это означает, что Bob только что
-    ///    обработал NS от Alice), собирает NSR через
+    ///    `needs_reply = true`, это означает, что получатель только
+    ///    что обработал NS), собирает NSR через
     ///    [`EciesGarlicDestination::send_blocks`] с пустым списком
     ///    cloves и возвращает [`GarlicReply`] с готовым wire.
     ///
@@ -424,8 +493,46 @@ impl RouterContext {
             "handle_garlic: parsed GarlicBody"
         );
 
-        // 2. Расшифровка и разбор cloves на уровне destination.
-        let result = self.ecies.handle_message(&body.payload)?;
+        // 2. Сначала destination'овое окружение (garlic на ключ
+        //    destination'а), затем router identity. В i2pd это разные
+        //    получатели; у нас оба приходят одним I2NP-типом.
+        if self.destination_ecies.is_some() {
+            match self.handle_garlic_with(GarlicEngine::Destination, &body.payload) {
+                Ok(reply) => return Ok(reply),
+                Err(error) => {
+                    trace!(
+                        error = %error,
+                        "handle_garlic: не наша destination-сессия, пробуем router identity"
+                    );
+                }
+            }
+        }
+
+        self.handle_garlic_with(GarlicEngine::Router, &body.payload)
+    }
+
+    /// Обрабатывает garlic в конкретном ECIES-окружении.
+    ///
+    /// Вынесено из [`Self::handle_garlic`], чтобы одно и то же
+    /// разбиралось и для router identity, и для своего destination'а.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::handle_garlic`].
+    fn handle_garlic_with(
+        &mut self,
+        engine: GarlicEngine,
+        payload: &[u8],
+    ) -> Result<Option<GarlicReply>> {
+        // 2. Расшифровка и разбор cloves на уровне сессии.
+        let result = match engine {
+            GarlicEngine::Router => self.ecies.handle_message(payload)?,
+            GarlicEngine::Destination => self
+                .destination_ecies
+                .as_mut()
+                .ok_or(I2PError::Malformed("handle_garlic: destination не включён"))?
+                .handle_message(payload)?,
+        };
         debug!(
             remote_static = %hex8(&result.remote_static),
             num_blocks = result.blocks.len(),
@@ -436,7 +543,7 @@ impl RouterContext {
 
         // 3. Обработка каждого clove.
         for clove in result.blocks {
-            if let Err(e) = self.process_clove(&clove) {
+            if let Err(e) = self.process_clove(&clove, result.remote_static) {
                 warn!(
                     error = %e,
                     "handle_garlic: process_clove failed; continuing"
@@ -448,7 +555,15 @@ impl RouterContext {
         //     В i2pd на них завязана доставка `LeaseSet`
         //     (`GarlicRoutingSession::MessageConfirmed`); у нас пока
         //     только видимость — сам `LeaseSet` в garlic не уходит.
-        let confirmed = self.ecies.take_confirmed_msg_ids(&result.remote_static);
+        let confirmed = match engine {
+            GarlicEngine::Router => self.ecies.take_confirmed_msg_ids(&result.remote_static),
+            GarlicEngine::Destination => self
+                .destination_ecies
+                .as_mut()
+                .map_or_else(Vec::new, |ecies| {
+                    ecies.take_confirmed_msg_ids(&result.remote_static)
+                }),
+        };
         if !confirmed.is_empty() {
             debug!(
                 remote_static = %hex8(&result.remote_static),
@@ -457,13 +572,27 @@ impl RouterContext {
             );
         }
 
-        // 4. Если Bob получил NS и должен ответить NSR — собираем
-        //    пустой ответ, оборачиваем его в GarlicBody + I2npMessage
-        //    и возвращаем наружу. Caller отправит как обычное I2NP.
+        // 4. Если получатель получил NS и должен ответить NSR — собираем
+        //    ответ, оборачиваем его в GarlicBody + I2npMessage и
+        //    возвращаем наружу. Caller отправит как обычное I2NP.
         if result.needs_reply {
-            let ecies_wire = self
-                .ecies
-                .send_blocks(result.remote_static, now_ms(), &[])?;
+            // В NSR найдётся место и нашему `LeaseSet2`: иначе инициатор
+            // не сможет ответить, не зная наших лиз. i2pd кладёт его в
+            // `CreatePayload` при `eLeaseSetUpdated`
+            // (`ECIESX25519AEADRatchetSession.cpp:1172-1186`).
+            let mut cloves = Vec::new();
+            if engine == GarlicEngine::Destination
+                && let Some(clove) = self.own_lease_set_clove()?
+            {
+                cloves.push(clove);
+            }
+            let ecies = match engine {
+                GarlicEngine::Router => &mut self.ecies,
+                GarlicEngine::Destination => self.destination_ecies.as_mut().ok_or(
+                    I2PError::Malformed("handle_garlic: destination исчез во время ответа"),
+                )?,
+            };
+            let ecies_wire = ecies.send_blocks(result.remote_static, now_ms(), &cloves)?;
             let i2np_payload = GarlicBody::new(ecies_wire).to_buffer()?;
             let message = I2npMessage::new(I2npMessageType::Garlic, i2np_payload);
             info!(
@@ -475,6 +604,34 @@ impl RouterContext {
         } else {
             Ok(None)
         }
+    }
+
+    /// Clove `Local` с нашим `LeaseSet2` для нового garlic'а.
+    ///
+    /// `Ok(None)` — destination не включён или его `LeaseSet2` ещё не
+    /// собран (нет входящих туннелей).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки [`LeaseSet2::to_buffer`],
+    /// [`DatabaseStore::new_lease_set_typed`] и
+    /// [`I2npMessage::from_body`].
+    fn own_lease_set_clove(&self) -> Result<Option<EciesGarlicClove>> {
+        let Some(lease_set) = self
+            .local_destination
+            .as_ref()
+            .and_then(LocalDestination::lease_set)
+        else {
+            return Ok(None);
+        };
+        let bytes = lease_set.to_buffer()?;
+        let store = DatabaseStore::new_lease_set_typed(
+            *lease_set.ident_hash(),
+            StoreType::LeaseSet2,
+            bytes,
+        )?;
+        let store_msg = I2npMessage::from_body(I2npBody::DatabaseStore(store))?;
+        Ok(Some(EciesGarlicClove::wrap_local(&store_msg)))
     }
 
     /// Разбирает **роутерный** garlic: одноразовый `Noise_N`
@@ -608,17 +765,17 @@ impl RouterContext {
     ///
     /// Соответствует части `GarlicDestination::HandleECIESx25519GarlicClove`
     /// в i2pd — switch по `deliveryType`. Обрабатываются только
-    /// cloves, адресованные **нам** (`Local`). Остальные типы
-    /// возвращаются как `Ok(())` с debug-логом: они либо требуют
-    /// туннельного слоя (`Tunnel`), либо это не наша цель
-    /// (`Destination`/`Router`).
+    /// cloves, адресованные **нам**: `Local` или `Destination(наш
+    /// IdentHash)`. Остальные типы возвращаются как `Ok(())` с
+    /// debug-логом: они либо требуют туннельного слоя (`Tunnel`),
+    /// либо это не наша цель (`Router`, чужой `Destination`).
     ///
     /// # Errors
     ///
-    /// См. [`Self::process_local_clove`]. Ошибки от `Destination`/
-    /// `Tunnel`/`Router` веток не возвращаются — они не реализованы,
-    /// но и не считаются ошибкой.
-    fn process_clove(&mut self, clove: &EciesGarlicClove) -> Result<()> {
+    /// См. [`Self::process_local_clove`]. Ошибки от `Tunnel`/`Router`
+    /// веток не возвращаются — они не реализованы, но и не
+    /// считаются ошибкой.
+    fn process_clove(&mut self, clove: &EciesGarlicClove, from_static: [u8; 32]) -> Result<()> {
         trace!(
             msg_type = %clove.message_type,
             msg_id = clove.message_id,
@@ -626,13 +783,21 @@ impl RouterContext {
         );
 
         match &clove.delivery {
-            EciesDelivery::Local => self.process_local_clove(clove),
+            EciesDelivery::Local => self.process_local_clove(clove, from_static),
             EciesDelivery::Destination(ident) => {
-                debug!(
-                    dest = %ident.to_base64(),
-                    "process_clove: destination delivery is not for router; skipped"
-                );
-                Ok(())
+                let ours = self
+                    .local_destination
+                    .as_ref()
+                    .is_some_and(|dest| dest.ident_hash() == ident);
+                if ours {
+                    self.process_local_clove(clove, from_static)
+                } else {
+                    debug!(
+                        dest = %ident.to_base64(),
+                        "process_clove: destination delivery is not ours; skipped"
+                    );
+                    Ok(())
+                }
             }
             EciesDelivery::Tunnel { gateway, tunnel_id } => {
                 debug!(
@@ -652,7 +817,7 @@ impl RouterContext {
         }
     }
 
-    /// Обрабатывает clove с delivery `Local`.
+    /// Обрабатывает clove с delivery `Local` или `Destination(наш)`.
     ///
     /// Разбирает тип I2NP внутри clove'а и вызывает соответствующую
     /// логику [`RouterContext`]:
@@ -664,6 +829,8 @@ impl RouterContext {
     /// - `DeliveryStatus` → `msg_id` откладывается в
     ///   `pending_delivery_status` до конца обработки garlic'а:
     ///   сверку с токеном публикации делает [`Router`];
+    /// - `Data` → [`streaming::unwrap_data_message`] и очередь
+    ///   [`Self::take_destination_data`] (трафик приложения);
     /// - `Garlic` → рекурсивный [`Self::handle_garlic`] (вложенный
     ///   garlic, бывает при forwarding через роутеры);
     /// - всё остальное → `debug!` и возврат `Ok(())`.
@@ -674,7 +841,11 @@ impl RouterContext {
     ///
     /// См. [`Self::handle_database_store`],
     /// [`Self::process_database_search_reply`], [`Self::handle_garlic`].
-    fn process_local_clove(&mut self, clove: &EciesGarlicClove) -> Result<()> {
+    fn process_local_clove(
+        &mut self,
+        clove: &EciesGarlicClove,
+        from_static: [u8; 32],
+    ) -> Result<()> {
         let payload: &[u8] = &clove.payload;
         match clove.message_type {
             I2npMessageType::DatabaseStore => {
@@ -706,6 +877,25 @@ impl RouterContext {
                 // в `Router`, поэтому статус откладываем до возврата из
                 // `handle_garlic`.
                 self.pending_delivery_status.push(ds.msg_id);
+            }
+            I2npMessageType::Data => {
+                let data = streaming::unwrap_data_message(payload)?;
+                debug!(
+                    msg_id = clove.message_id,
+                    from_port = data.from_port,
+                    to_port = data.to_port,
+                    protocol = data.protocol,
+                    payload_len = data.payload.len(),
+                    "process_local_clove: Data received"
+                );
+                self.destination_data.push_back(DestinationData {
+                    from_static,
+                    message_id: clove.message_id,
+                    from_port: data.from_port,
+                    to_port: data.to_port,
+                    protocol: data.protocol,
+                    payload: data.payload,
+                });
             }
             I2npMessageType::Garlic => {
                 // Вложенный garlic — рекурсивная обработка.
@@ -777,6 +967,8 @@ impl RouterContext {
             local_destination: None,
             rng: StdRng::from_rng(&mut rand::rng()),
             ecies,
+            destination_ecies: None,
+            destination_data: VecDeque::new(),
             tag_keys: HashMap::new(),
             pending_delivery_status: Vec::new(),
         })
@@ -791,13 +983,25 @@ impl RouterContext {
     ///
     /// # Errors
     ///
+    /// См. [`Self::x25519_static_from`].
+    fn ecies_static(config: &RouterConfig) -> Result<I2PX25519Keys> {
+        Self::x25519_static_from(config.keys())
+    }
+
+    /// X25519-пара из encryption-ключа произвольного identity.
+    ///
+    /// Так же собираются ключи destination'а для его собственного
+    /// garlic-окружения.
+    ///
+    /// # Errors
+    ///
     /// - [`Error::InvalidLength`], если приватный или публичный
     ///   crypto-ключ короче 32 байт (для `EdDSA` + ECIES-X25519 не
     ///   должно случаться, но проверяем);
     /// - [`Error::Unsupported`], если `crypto_key_type()` не ECIES-X25519.
-    fn ecies_static(config: &RouterConfig) -> Result<I2PX25519Keys> {
-        let crypto_priv = config.keys().crypto_private();
-        let crypto_pub = config.keys().public().encryption_public_key()?;
+    fn x25519_static_from(keys: &I2PPrivateKeys) -> Result<I2PX25519Keys> {
+        let crypto_priv = keys.crypto_private();
+        let crypto_pub = keys.public().encryption_public_key()?;
         if crypto_priv.len() < 32 || crypto_pub.len() < 32 {
             return Err(I2PError::InvalidLength {
                 expected: 32,
@@ -1032,8 +1236,34 @@ impl RouterContext {
     /// i2pd, сам `LeaseSet` не публикует. После включения
     /// [`Self::manage_lease_sets`] на каждом тике собирает LS2 из
     /// установленных входящих туннелей и публикует его.
-    pub fn enable_local_destination(&mut self, keys: I2PPrivateKeys) {
+    ///
+    /// Заодно создаётся отдельное ECIES-окружение на encryption-ключ
+    /// destination'а: garlic на destination шифруется им, а не router
+    /// identity (см. [`Self::destination_ecies`]).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки [`Self::x25519_static_from`] — ключи destination'а
+    /// должны быть ECIES-X25519.
+    pub fn enable_local_destination(&mut self, keys: I2PPrivateKeys) -> Result<()> {
+        let static_keys = Self::x25519_static_from(&keys)?;
+        self.destination_ecies = Some(EciesGarlicDestination::new(static_keys));
         self.local_destination = Some(LocalDestination::new(keys));
+        Ok(())
+    }
+
+    /// ECIES-окружение своего destination'а (для тестов и диагностики).
+    #[must_use]
+    pub const fn destination_ecies(&self) -> Option<&EciesGarlicDestination> {
+        self.destination_ecies.as_ref()
+    }
+
+    /// Забирает принятые `Data` для нашего destination'а.
+    ///
+    /// Очередь опустошается; приложение разбирает протокол само
+    /// (streaming-движок — следующий шаг, см. `WANTS.txt`).
+    pub fn take_destination_data(&mut self) -> Vec<DestinationData> {
+        self.destination_data.drain(..).collect()
     }
 
     /// Свой destination, если включён.
@@ -1110,6 +1340,197 @@ impl RouterContext {
         self.local_destination
             .as_mut()
             .is_some_and(|dest| dest.confirm_publish(msg_id))
+    }
+
+    // --- Data destination'а ----------------------------------------------
+
+    /// Собирает garlic с I2NP `Data` для чужого destination'а.
+    ///
+    /// Повторяет путь i2pd `Stream::SendPackets` +
+    /// `GarlicRoutingSession::WrapSingleMessage`:
+    ///
+    /// 1. `LeaseSet2` получателя берётся из [`crate::lsdb::Lsdb`]
+    ///    (поиск неизвестного LS пока не делаем — отдельный шаг);
+    /// 2. из `LeaseSet2` — его encryption-ключ (ECIES-X25519) и живая
+    ///    лизa (gateway + `TunnelID`);
+    /// 3. payload приложения заворачивается в I2NP `Data`
+    ///    ([`streaming::wrap_data_message_protocol`]);
+    /// 4. clove с delivery `Destination(получатель)`
+    ///    ([`EciesGarlicClove::wrap_destination`]);
+    /// 5. если ECIES-сессии ещё нет, первым clove'ом прикладывается
+    ///    свой `DatabaseStore` с `LeaseSet2` — иначе получатель не
+    ///    сможет ответить (`CreateLeaseSetClove`,
+    ///    `ECIESX25519AEADRatchetSession.cpp:1346-1370`).
+    ///
+    /// `Ok(None)` — отправить некуда: нет destination'а/`LeaseSet2`
+    /// получателя, нет живой лизы или нет исходящего garlic-окружения.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки разбора `LeaseSet2`, [`streaming::wrap_data_message_protocol`],
+    /// [`EciesGarlicDestination::send_blocks`] и
+    /// [`GarlicBody::to_buffer`].
+    pub fn build_destination_garlic(
+        &mut self,
+        dest: &IdentHash,
+        from_port: u16,
+        to_port: u16,
+        protocol: u8,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<Option<DestinationTransmit>> {
+        let Some(entry) = self.lsdb.get(dest, now_ms) else {
+            debug!(
+                dest = %dest.to_base64(),
+                "build_destination_garlic: LeaseSet получателя неизвестен"
+            );
+            return Ok(None);
+        };
+        if entry.store_type() != StoreType::LeaseSet2 {
+            debug!(
+                dest = %dest.to_base64(),
+                store_type = ?entry.store_type(),
+                "build_destination_garlic: нужен LeaseSet2"
+            );
+            return Ok(None);
+        }
+        // Подпись уже проверена при вставке в LSDB.
+        let lease_set = LeaseSet2::from_buffer(entry.bytes())?;
+
+        let Some(section) = lease_set.encryption_key() else {
+            debug!(
+                dest = %dest.to_base64(),
+                "build_destination_garlic: в LeaseSet2 нет encryption-ключа"
+            );
+            return Ok(None);
+        };
+        if section.key_type != CryptoKeyType::EciesX25519Aead || section.key.len() < 32 {
+            debug!(
+                dest = %dest.to_base64(),
+                key_type = ?section.key_type,
+                "build_destination_garlic: нужен ECIES-X25519 ключ"
+            );
+            return Ok(None);
+        }
+        let mut remote_static = [0u8; 32];
+        remote_static.copy_from_slice(&section.key[..32]);
+
+        let live: Vec<_> = lease_set
+            .leases()
+            .iter()
+            .filter(|lease| lease.is_valid() && !lease.is_expired(now_ms))
+            .collect();
+        if live.is_empty() {
+            debug!(
+                dest = %dest.to_base64(),
+                "build_destination_garlic: нет живой лизы"
+            );
+            return Ok(None);
+        }
+        let lease = live[self.rng.random_range(0..live.len())];
+
+        if self.destination_ecies.is_none() {
+            debug!("build_destination_garlic: destination не включён");
+            return Ok(None);
+        }
+        let new_session = self
+            .destination_ecies
+            .as_ref()
+            .is_some_and(|ecies| !ecies.has_session(&remote_static));
+
+        let data = streaming::wrap_data_message_protocol(payload, from_port, to_port, protocol)?;
+        let data_msg = I2npMessage::new(I2npMessageType::Data, data);
+        let mut cloves = Vec::with_capacity(2);
+
+        // Новую сессию сразу снабжаем своим LeaseSet2. i2pd делает это
+        // по флагу `eLeaseSetUpdated` и ждёт подтверждения; у нас пока
+        // без `DeliveryStatus` — TODO(destination-lease-attach).
+        if new_session && let Some(clove) = self.own_lease_set_clove()? {
+            cloves.push(clove);
+        }
+
+        cloves.push(EciesGarlicClove::wrap_destination(&data_msg, *dest));
+
+        let Some(ecies) = self.destination_ecies.as_mut() else {
+            debug!("build_destination_garlic: destination не включён");
+            return Ok(None);
+        };
+        let wire = ecies.send_blocks(remote_static, now_ms, &cloves)?;
+        let message = I2npMessage::new(I2npMessageType::Garlic, GarlicBody::new(wire).to_buffer()?);
+        debug!(
+            dest = %dest.to_base64(),
+            gateway = %lease.tunnel_gateway.to_base64(),
+            tunnel_id = lease.tunnel_id,
+            from_port,
+            to_port,
+            protocol,
+            payload_len = payload.len(),
+            "build_destination_garlic: garlic собран"
+        );
+        Ok(Some(DestinationTransmit {
+            gateway: lease.tunnel_gateway,
+            tunnel_id: lease.tunnel_id,
+            message,
+        }))
+    }
+
+    /// Отправляет `Data` destination'у через свой исходящий туннель.
+    ///
+    /// [`Self::build_destination_garlic`] + `Delivery::Tunnel` лиза
+    /// получателя + [`TunnelPool::wrap_outbound_block`] — как i2pd
+    /// `Stream::SendPackets` (`Streaming.cpp:1652-1672`).
+    ///
+    /// Пустой результат — нет garlic'а или нет установленного
+    /// исходящего туннеля.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::build_destination_garlic`],
+    /// [`I2npMessage::to_buffer`] и ошибки `wrap_outbound_block`.
+    pub fn send_to_destination(
+        &mut self,
+        dest: &IdentHash,
+        from_port: u16,
+        to_port: u16,
+        protocol: u8,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<TunnelTransmit>> {
+        let Some(transmit) =
+            self.build_destination_garlic(dest, from_port, to_port, protocol, payload, now_ms)?
+        else {
+            return Ok(Vec::new());
+        };
+        self.wrap_destination_transmit(&transmit)
+    }
+
+    /// Заворачивает готовый [`DestinationTransmit`] в свой исходящий
+    /// туннель (i2pd `OutboundTunnel::SendTunnelDataMsg`).
+    ///
+    /// # Errors
+    ///
+    /// [`I2npMessage::to_buffer`] и ошибки
+    /// [`TunnelPool::wrap_outbound_block`].
+    pub fn wrap_destination_transmit(
+        &mut self,
+        transmit: &DestinationTransmit,
+    ) -> Result<Vec<TunnelTransmit>> {
+        let Some(pool) = self.tunnel_pool.as_mut() else {
+            debug!("wrap_destination_transmit: пула туннелей нет");
+            return Ok(Vec::new());
+        };
+        let Some(outbound) = pool.next_outbound(None) else {
+            debug!("wrap_destination_transmit: нет установленного исходящего");
+            return Ok(Vec::new());
+        };
+        let block = TunnelMessageBlock {
+            delivery: Delivery::Tunnel {
+                tunnel_id: transmit.tunnel_id,
+                hash: transmit.gateway,
+            },
+            message: transmit.message.to_buffer()?,
+        };
+        pool.wrap_outbound_block(outbound, &block)
     }
 
     /// Одна попытка публикации `LeaseSet2`.

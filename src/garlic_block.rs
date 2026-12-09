@@ -313,6 +313,25 @@ impl EciesGarlicClove {
         }
     }
 
+    /// Оборачивает [`I2npMessage`] в clove с delivery
+    /// `Destination(destination)`.
+    ///
+    /// Так i2pd создаёт clove для исходящего destination-сообщения:
+    /// `ECIESX25519AEADRatchetSession::CreateGarlicClove` пишет
+    /// `eGarlicDeliveryTypeDestination << 5` и хеш **получателя**
+    /// (`ECIESX25519AEADRatchetSession.cpp:1319-1345`). Получатель
+    /// берёт clove только если это его собственный `IdentHash`.
+    #[must_use]
+    pub fn wrap_destination(msg: &I2npMessage, destination: IdentHash) -> Self {
+        Self {
+            delivery: EciesDelivery::Destination(destination),
+            message_type: msg.message_type(),
+            message_id: msg.msg_id(),
+            expiration_secs: u32::try_from(msg.expiration_ms() / 1000).unwrap_or(u32::MAX),
+            payload: msg.payload().to_vec(),
+        }
+    }
+
     /// Восстанавливает [`I2npMessage`] из clove'а.
     ///
     /// `msg_id` и `expiration_ms` берутся из clove'а, `payload` —

@@ -2213,7 +2213,8 @@ fn manage_lease_sets_publishes_through_own_outbound() {
         .inbound_lease(inbound_key)
         .expect("inbound lease");
 
-    ctx.enable_local_destination(I2PPrivateKeys::generate_default().expect("dest keys"));
+    ctx.enable_local_destination(I2PPrivateKeys::generate_default().expect("dest keys"))
+        .expect("enable destination");
     let dest_hash = *ctx.local_destination().expect("dest").ident_hash();
 
     // Публикация: один `TunnelData` через свой исходящий.
@@ -2290,4 +2291,222 @@ fn manage_lease_sets_publishes_through_own_outbound() {
     assert!(!ctx.local_destination().expect("dest").is_publish_pending());
     assert!(!ctx.local_destination().expect("dest").needs_publish());
     assert!(ctx.manage_lease_sets((now_s + 60) * 1000).is_empty());
+}
+
+// --- Data destination'а (итерация 25) ---------------------------------
+
+/// Полный обмен `Data` между двумя destination'ами: Alice узнаёт
+/// `LeaseSet2` Боба, собирает garlic (NS + Data + свой LS2), Боб
+/// отвечает NSR, а принятый `Data` появляется в
+/// `take_destination_data()`.
+///
+/// Повторяет путь i2pd `ClientDestination::HandleDataMessage`
+/// (`Destination.cpp:1279-1313`) и `Stream::SendPackets`
+/// (`Streaming.cpp:1652-1672`) без туннельного слоя: `build_*` отдаёт
+/// готовый I2NP `Garlic`, его и скармливаем второму контексту.
+#[test]
+fn destination_data_roundtrip_between_two_contexts() {
+    use uu_i2p::streaming::PROTOCOL_TYPE_STREAMING;
+    use uu_i2p::tunnel_pool::InboundLease;
+
+    let mut alice = minimal_floodfill_ctx();
+    let mut bob = minimal_floodfill_ctx();
+    alice
+        .enable_local_destination(I2PPrivateKeys::generate_default().expect("alice keys"))
+        .expect("alice destination");
+    bob.enable_local_destination(I2PPrivateKeys::generate_default().expect("bob keys"))
+        .expect("bob destination");
+
+    let now_ms = now_ms_plus(0);
+    let now_secs = now_ms / 1000;
+    let alice_hash = *alice.local_destination().expect("alice dest").ident_hash();
+    let bob_hash = *bob.local_destination().expect("bob dest").ident_hash();
+
+    // Обоим destination'ам даём по одной лизе своего входящего туннеля,
+    // чтобы LS2 собрался.
+    let alice_gw = IdentHash::from_array([0xA1; 32]);
+    let bob_gw = IdentHash::from_array([0xB2; 32]);
+    assert!(
+        alice
+            .local_destination_mut()
+            .expect("alice dest")
+            .update_lease_set(now_secs, &[InboundLease::new(alice_gw, 1111, now_secs)])
+            .expect("alice LS2")
+    );
+    assert!(
+        bob.local_destination_mut()
+            .expect("bob dest")
+            .update_lease_set(now_secs, &[InboundLease::new(bob_gw, 4242, now_secs)])
+            .expect("bob LS2")
+    );
+
+    // Alice узнаёт LS2 Боба как флудфилл.
+    let bob_ls = bob
+        .local_destination()
+        .expect("bob dest")
+        .lease_set()
+        .expect("bob LS2")
+        .to_buffer()
+        .expect("bob LS2 bytes");
+    let store = DatabaseStore::new_lease_set_typed(bob_hash, StoreType::LeaseSet2, bob_ls)
+        .expect("DatabaseStore");
+    assert_eq!(
+        alice
+            .handle_database_store(&store.to_buffer().expect("store bytes"))
+            .expect("Alice stores Bob LS2"),
+        StoreHandling::LeaseSetInserted(bob_hash)
+    );
+    assert!(alice.lsdb().contains(&bob_hash, now_ms));
+
+    // Первый garlic — NS Alice, внутри Data и (из-за новой сессии)
+    // LS2 самой Alice.
+    let transmit = alice
+        .build_destination_garlic(
+            &bob_hash,
+            777,
+            4242,
+            PROTOCOL_TYPE_STREAMING,
+            b"hello i2p",
+            now_ms,
+        )
+        .expect("Alice builds garlic")
+        .expect("garlic is ready");
+    assert_eq!(transmit.gateway, bob_gw);
+    assert_eq!(transmit.tunnel_id, 4242);
+
+    let reply = bob
+        .handle_garlic(transmit.message.payload())
+        .expect("Bob handles NS")
+        .expect("Bob answers NSR");
+    assert!(
+        alice
+            .handle_garlic(reply.message.payload())
+            .expect("Alice handles NSR")
+            .is_none(),
+        "NSR не требует ответа"
+    );
+
+    // Data дошёл до очереди приложения Боба.
+    let data = bob.take_destination_data();
+    assert_eq!(data.len(), 1, "ровно один Data");
+    assert_eq!(data[0].from_port, 777);
+    assert_eq!(data[0].to_port, 4242);
+    assert_eq!(data[0].protocol, PROTOCOL_TYPE_STREAMING);
+    assert_eq!(data[0].payload, b"hello i2p");
+    // `from_static` — encryption-ключ Alice, по нему сессия и находится.
+    assert_eq!(
+        data[0].from_static,
+        *alice
+            .destination_ecies()
+            .expect("alice ecies")
+            .local_static_public()
+    );
+    assert!(bob.take_destination_data().is_empty(), "очередь опустошена");
+
+    // LS2 Alice приехал в новую сессию: Боб-флудфилл его сохранил.
+    assert!(
+        bob.lsdb().contains(&alice_hash, now_ms),
+        "Боб сохранил LS2 Alice из NS"
+    );
+}
+
+/// Повторная отправка в уже установленную сессию не прикладывает LS2
+/// и доходит до Боба без NSR.
+#[test]
+fn destination_data_reuses_established_session() {
+    use uu_i2p::streaming::PROTOCOL_TYPE_STREAMING;
+    use uu_i2p::tunnel_pool::InboundLease;
+
+    let mut alice = minimal_floodfill_ctx();
+    let mut bob = minimal_floodfill_ctx();
+    alice
+        .enable_local_destination(I2PPrivateKeys::generate_default().expect("alice keys"))
+        .expect("alice destination");
+    bob.enable_local_destination(I2PPrivateKeys::generate_default().expect("bob keys"))
+        .expect("bob destination");
+
+    let now_ms = now_ms_plus(0);
+    let now_secs = now_ms / 1000;
+    let bob_hash = *bob.local_destination().expect("bob dest").ident_hash();
+    bob.local_destination_mut()
+        .expect("bob dest")
+        .update_lease_set(
+            now_secs,
+            &[InboundLease::new(
+                IdentHash::from_array([0xB2; 32]),
+                4242,
+                now_secs,
+            )],
+        )
+        .expect("bob LS2");
+    let bob_ls = bob
+        .local_destination()
+        .expect("bob dest")
+        .lease_set()
+        .expect("bob LS2")
+        .to_buffer()
+        .expect("bob LS2 bytes");
+    let store =
+        DatabaseStore::new_lease_set_typed(bob_hash, StoreType::LeaseSet2, bob_ls).expect("store");
+    alice
+        .handle_database_store(&store.to_buffer().expect("bytes"))
+        .expect("Alice stores Bob LS2");
+
+    // 1. NS + Data.
+    let first = alice
+        .build_destination_garlic(&bob_hash, 1, 2, PROTOCOL_TYPE_STREAMING, b"one", now_ms)
+        .expect("garlic")
+        .expect("ready");
+    let reply = bob
+        .handle_garlic(first.message.payload())
+        .expect("Bob handles NS")
+        .expect("NSR");
+    alice
+        .handle_garlic(reply.message.payload())
+        .expect("Alice handles NSR");
+    assert_eq!(bob.take_destination_data().len(), 1);
+
+    // 2. Existing-session message.
+    let second = alice
+        .build_destination_garlic(&bob_hash, 1, 2, PROTOCOL_TYPE_STREAMING, b"two", now_ms + 1)
+        .expect("garlic")
+        .expect("ready");
+    assert!(
+        bob.handle_garlic(second.message.payload())
+            .expect("Bob handles existing session")
+            .is_none(),
+        "established-сессия не требует NSR"
+    );
+    let data = bob.take_destination_data();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0].payload, b"two");
+}
+
+/// `Data` чужому destination'у (delivery `Destination(не наш)`) не
+/// попадает в очередь.
+#[test]
+fn destination_data_for_foreign_destination_is_ignored() {
+    use uu_i2p::streaming::wrap_data_message;
+    let mut bob = minimal_ctx();
+    bob.enable_local_destination(I2PPrivateKeys::generate_default().expect("bob keys"))
+        .expect("bob destination");
+
+    // Собираем garlic на ключ Боба вручную, но delivery-хеш — чужой:
+    // так выглядел бы трафик для другого destination'а этого роутера.
+    let bob_static = *bob
+        .destination_ecies()
+        .expect("bob ecies")
+        .local_static_public();
+    let mut alice = EciesGarlicDestination::new(I2PX25519Keys::generate());
+    let wire = wrap_data_message(b"for someone else", 1, 2).expect("wrap Data");
+    let msg = I2npMessage::new(I2npMessageType::Data, wire);
+    let foreign = IdentHash::from_array([0x77; 32]);
+    let clove = uu_i2p::garlic_block::EciesGarlicClove::wrap_destination(&msg, foreign);
+    let garlic = alice.send_blocks(bob_static, 0, &[clove]).expect("garlic");
+    let envelope = GarlicBody::new(garlic).to_buffer().expect("GarlicBody");
+    bob.handle_garlic(&envelope).expect("Bob handles NS");
+    assert!(
+        bob.take_destination_data().is_empty(),
+        "чужой Destination не должен попадать в очередь"
+    );
 }

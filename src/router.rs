@@ -103,7 +103,9 @@ use crate::{
     netdb::NETDB_MIN_ALLOWED_VERSION,
     ntcp2::Ntcp2Local,
     ntcp2_pool::{Ntcp2Pool, PoolEvent},
-    router_context::{GarlicReply, RouterContext, StoreHandling, TunnelDataHandling},
+    router_context::{
+        DestinationData, GarlicReply, RouterContext, StoreHandling, TunnelDataHandling,
+    },
     router_info::FullRouterInfo,
     router_info_address::I2PAddress,
     short_tunnel_build::ShortTunnelBuildBody,
@@ -1920,6 +1922,49 @@ impl Router {
             self.dial(&ri_bytes, None, None).await?;
         }
         self.send(ident, message).await
+    }
+
+    /// Отправляет I2NP `Data` чужому destination'у.
+    ///
+    /// Поверх [`RouterContext::send_to_destination`]: garlic собирается
+    /// на encryption-ключ получателя, заворачивается в свой исходящий
+    /// туннель, а полученные `TunnelData` уходят через
+    /// [`Self::send_to_peer`] — как любой транзит.
+    ///
+    /// `protocol` — байт протокола I2CP: [`crate::streaming::PROTOCOL_TYPE_STREAMING`]
+    /// или datagram/raw-константы. Возвращает число отправленных
+    /// `TunnelData` (`0` — некуда: нет LS, лизы или туннеля).
+    ///
+    /// # Errors
+    ///
+    /// См. [`RouterContext::send_to_destination`] и отправку.
+    pub async fn send_data_message(
+        &mut self,
+        dest: &IdentHash,
+        from_port: u16,
+        to_port: u16,
+        protocol: u8,
+        payload: &[u8],
+    ) -> Result<usize> {
+        let now_ms = self.clock.now_ms();
+        let transmits = self
+            .context
+            .send_to_destination(dest, from_port, to_port, protocol, payload, now_ms)?;
+        let mut sent = 0usize;
+        for transmit in transmits {
+            self.send_to_peer(&transmit.to, transmit.message).await?;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    /// Забирает принятые `Data` для нашего destination'а.
+    ///
+    /// Очередь копится в [`RouterContext`] при разборе garlic-clove'ов;
+    /// приложение разбирает протокол само (streaming-движок — следующий
+    /// шаг, см. `WANTS.txt`).
+    pub fn take_destination_data(&mut self) -> Vec<DestinationData> {
+        self.context.take_destination_data()
     }
 
     /// Отправляет build-запрос первому хопу.

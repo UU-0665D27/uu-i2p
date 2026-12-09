@@ -73,6 +73,14 @@ pub const FLAG_OFFLINE_SIGNATURE: u16 = 0x0800;
 
 /// `PROTOCOL_TYPE_STREAMING` из `I2CP` — байт протокола в `Data`.
 pub const PROTOCOL_TYPE_STREAMING: u8 = 6;
+/// `PROTOCOL_TYPE_DATAGRAM` (repliable datagrams) — `Destination.h:41`.
+pub const PROTOCOL_TYPE_DATAGRAM: u8 = 17;
+/// `PROTOCOL_TYPE_RAW` (raw datagrams) — `Destination.h:42`.
+pub const PROTOCOL_TYPE_RAW: u8 = 18;
+/// `PROTOCOL_TYPE_DATAGRAM2` — `Destination.h:43`.
+pub const PROTOCOL_TYPE_DATAGRAM2: u8 = 19;
+/// `PROTOCOL_TYPE_DATAGRAM3` — `Destination.h:44`.
+pub const PROTOCOL_TYPE_DATAGRAM3: u8 = 20;
 
 /// Минимальный размер пакета: поля до `nackCount` включительно.
 const MIN_PACKET_LEN: usize = 17;
@@ -255,13 +263,33 @@ impl StreamingPacket {
 /// Ошибки [`crate::gzip::compress`] и [`I2PError::Malformed`], если
 /// контейнер меньше 10 байт (не должно случаться).
 pub fn wrap_data_message(packet: &[u8], from_port: u16, to_port: u16) -> Result<Vec<u8>> {
+    wrap_data_message_protocol(packet, from_port, to_port, PROTOCOL_TYPE_STREAMING)
+}
+
+/// То же, что [`wrap_data_message`], но с явным байтом протокола.
+///
+/// i2pd пишет в gzip-заголовок `protocol`, переданный приложением:
+/// `6` — streaming, `17`/`18`/`19`/`20` — datagram/raw
+/// (`Destination.h:40-44`). Формат контейнера от протокола не
+/// зависит, поэтому общая обёртка просто параметризована.
+///
+/// # Errors
+///
+/// Ошибки [`crate::gzip::compress`] и [`I2PError::Malformed`], если
+/// контейнер меньше 10 байт (не должно случаться).
+pub fn wrap_data_message_protocol(
+    packet: &[u8],
+    from_port: u16,
+    to_port: u16,
+    protocol: u8,
+) -> Result<Vec<u8>> {
     let mut container = gzip::compress(packet)?;
     if container.len() < DATA_HEADER_LEN {
         return Err(I2PError::Malformed("streaming: gzip container too short"));
     }
     write_u16_be(&mut container[4..6], from_port);
     write_u16_be(&mut container[6..8], to_port);
-    container[9] = PROTOCOL_TYPE_STREAMING;
+    container[9] = protocol;
 
     let len = u32::try_from(container.len())
         .map_err(|_| I2PError::Malformed("streaming: container too long"))?;
@@ -278,7 +306,7 @@ pub struct DataMessage {
     pub from_port: u16,
     /// Порт получателя.
     pub to_port: u16,
-    /// Байт протокола (`6` — streaming).
+    /// Байт протокола (`6` — streaming, `17`/`18`/… — datagram/raw).
     pub protocol: u8,
     /// Разжатая полезная нагрузка (streaming-пакет).
     pub payload: Vec<u8>,
