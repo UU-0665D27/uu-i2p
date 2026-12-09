@@ -1806,3 +1806,50 @@ grep -n "Transports::PostMessages\|Transports::SendMessages" -A60 /home/u_uu/Doc
 grep -n "HandleRouterInfo" -A35 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
 grep -n "eNTCP2BlkRouterInfo" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NTCP2.cpp
 ```
+
+# Итерация 2026-12-09 (25): Data destination'а — приём и отправка
+
+## Откуда
+
+Цель из `WANTS.txt`/AGENTS: `Router::tcp_stream`/`tcp_bind_lambda` и UDP.
+Первый шаг — плоскость данных destination'а: I2NP `Data` внутри
+ECIES-garlic, порты и протокол из gzip-заголовка
+(`ClientDestination::HandleDataMessage`, `Destination.cpp:1279-1313`).
+Streaming-движок и API сессий — следующие итерации, но без этой
+плоскости им некуда отправлять.
+
+## Что делать
+
+- `EciesGarlicClove::wrap_destination(msg, dest)` — клов с delivery
+  `Destination(dest)` (i2pd `CreateGarlicClove(..., true)`,
+  `Garlic.cpp:295-305`).
+- `streaming::wrap_data_message_protocol`: обобщить gzip-обёртку на
+  произвольный protocol (`6` streaming, `17/18/19/20` datagram/raw).
+- `RouterContext::send_to_destination(dest, from_port, to_port,
+  protocol, payload, now_ms) -> Option<DestinationTransmit>`:
+  LeaseSet2 из LSDB → identity-ключ → `EciesGarlicClove` `Data` →
+  при новой ECIES-сессии приложить свой `DatabaseStore` LS2 →
+  `EciesGarlicDestination::send_blocks` → `GarlicBody`; выбрать живую
+  лизу и вернуть `TunnelGateway` для `Router::send_to_peer`.
+- Приём: в `process_clove` delivery `Destination(наш)`/`Local` →
+  `process_local_clove` → `Data` → `unwrap_data_message` →
+  очередь `DestinationData { from_static, msg_id, ports, protocol,
+  payload }`; `take_destination_data()`.
+- `Router::send_data_message`/`take_destination_data` — тонкая
+  обёртка, отправка через `send_to_peer`.
+- Тест в `tests/router_context.rs`: два контекста, LS2 B в LSDB A,
+  A→B garlic, B видит `DestinationData` с payload и адресом A.
+- Ограничение: LS неизвестного destination'а пока не ищем
+  (`DatabaseLookup` за LeaseSet) — отдельная итерация.
+
+## Grep-выражения
+
+```sh
+grep -n "wrap_data_message\|unwrap_data_message\|PROTOCOL_TYPE" src/streaming.rs
+grep -n "EciesDelivery::Destination\|process_local_clove\|process_clove" src/router_context.rs
+grep -n "send_blocks\|HandleResult\|has_session" src/ecies_destination.rs
+grep -n "ClientDestination::HandleDataMessage" -A35 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp
+grep -n "CreateGarlicClove" -A25 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Garlic.cpp
+grep -n "StreamingDestination::CreateDataMessage" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "enum StoreType" -A15 src/database_store.rs
+```

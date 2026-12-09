@@ -104,7 +104,8 @@ let session = router.tcp_bind_lambda("host", port).await?;
 
 Открытые вопросы (решать до кода, в `notes/todo` отдельной итерацией):
 
-1. async или sync API; совместимость с текущим tokio-роутером.
+1. async: API async на tokio, как и весь роутер (решено); sync-обёрток
+   не делаем.
 2. `tcp_bind_lambda(port, ...)` — `port` это порт streaming-протокола
    (в I2P destination портов нет, они есть в streaming-слое).
 3. Что означает bind «снаружи»: реальный `TcpListener` для внешних
