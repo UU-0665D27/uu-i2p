@@ -2312,6 +2312,224 @@ fn manage_lease_sets_publishes_through_own_outbound() {
     assert!(ctx.manage_lease_sets((now_s + 60) * 1000).is_empty());
 }
 
+// --- Клиентский поиск LeaseSet2 (итерация 29) --------------------------
+
+/// Клиентский поиск `LeaseSet2` (`LeaseSetDestination`): `DatabaseLookup`
+/// с ECIES-ответом уходит через свой исходящий туннель, а тег-garlic
+/// с `DatabaseStore` кладёт LS в клиентский кэш и завершает запрос.
+#[allow(clippy::too_many_lines)] // весь путь запроса и ответа в одном месте
+#[test]
+fn request_lease_set_sends_ecies_lookup_and_completes_on_tag_reply() {
+    use uu_i2p::{
+        EciesGarlicClove, database_lookup::LookupType, i2np_message::I2npBody,
+        lease_set_requests::RequestOutcome, tunnel_pool::InboundLease,
+    };
+
+    let start_s = uu_i2p::timestamp::now_s();
+    let now_ms = start_s * 1000;
+    let (floodfill_ri, floodfill_keys) = foreign_floodfill();
+    let floodfill = *floodfill_ri.ident_hash();
+
+    let mut ctx = published_ssu2_ctx();
+    let mut hops_state = Vec::new();
+    for _ in 0..4 {
+        let (ri, hop) = foreign_hop();
+        ctx.netdb_mut().insert(ri);
+        hops_state.push(hop);
+    }
+    ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
+    let inbound = ctx.manage_tunnels(start_s, now_ms);
+    establish_in_context(&mut ctx, &mut hops_state, &inbound.builds[0], start_s);
+    let outbound = ctx.manage_tunnels(start_s + 20, (start_s + 20) * 1000);
+    establish_in_context(&mut ctx, &mut hops_state, &outbound.builds[0], start_s + 20);
+    ctx.netdb_mut().insert(floodfill_ri);
+    let outbound_key = outbound.builds[0].key;
+    let inbound_key = inbound.builds[0].key;
+    let inbound_lease = ctx
+        .tunnel_pool()
+        .expect("pool")
+        .inbound_lease(inbound_key)
+        .expect("inbound lease");
+
+    ctx.enable_local_destination(I2PPrivateKeys::generate_default().expect("dest keys"))
+        .expect("enable destination");
+    ctx.local_destination_mut()
+        .expect("dest")
+        .update_lease_set(
+            start_s,
+            &[InboundLease::new(
+                inbound_lease.gateway,
+                inbound_lease.tunnel_id,
+                start_s,
+            )],
+        )
+        .expect("свой LS2");
+
+    let (bob_hash, bob_store) = signed_lease_set2_store(600);
+    assert_eq!(
+        ctx.request_lease_set(bob_hash, now_ms),
+        RequestOutcome::Added
+    );
+    assert!(ctx.lease_set_request_pending(&bob_hash));
+
+    let sent = ctx.tick_lease_set_requests(now_ms).expect("tick");
+    assert_eq!(sent.len(), 1, "DatabaseLookup ушёл в туннель");
+    assert_eq!(sent[0].tunnel, outbound_key);
+    assert_eq!(
+        ctx.pending_garlic_keys(),
+        1,
+        "ключ ответа зарегистрирован до отправки"
+    );
+
+    // Снимаем слои исходящего туннеля.
+    let hops = ctx
+        .tunnel_pool()
+        .expect("pool")
+        .outbound(outbound_key)
+        .expect("outbound")
+        .config()
+        .hops()
+        .to_vec();
+    let mut wire = TunnelDataBody::from_buffer(sent[0].message.payload()).expect("tunnel data");
+    for hop in &hops {
+        wire = TunnelEncryption::new(&hop.layer_key, &hop.iv_key)
+            .encrypt_tunnel_data(&wire)
+            .expect("hop layer");
+    }
+    let parsed = parse_tunnel_message(&wire).expect("plain tunnel message");
+    let FragmentKind::First {
+        delivery: Delivery::Router { hash },
+        ..
+    } = &parsed.fragments[0].kind
+    else {
+        panic!("ожидалась доставка роутеру: {:?}", parsed.fragments);
+    };
+    assert_eq!(*hash, floodfill, "ближайший флудфилл");
+
+    // Роутерный garlic до флудфилла — внутри `DatabaseLookup`.
+    let garlic = I2npMessage::from_buffer(&parsed.fragments[0].data).expect("garlic");
+    assert_eq!(garlic.message_type(), I2npMessageType::Garlic);
+    let body = GarlicBody::from_buffer(garlic.payload()).expect("garlic body");
+    let blocks = unwrap_router_garlic_blocks(floodfill_keys.crypto_private(), &body.payload);
+    let clove = blocks
+        .iter()
+        .find_map(|block| match block {
+            uu_i2p::GarlicBlock::EciesGarlicClove(clove) => Some(clove),
+            _ => None,
+        })
+        .expect("clove");
+    assert_eq!(clove.message_type, I2npMessageType::DatabaseLookup);
+
+    let lookup = DatabaseLookup::from_buffer(&clove.payload).expect("DatabaseLookup");
+    assert_eq!(lookup.key, bob_hash);
+    assert_eq!(lookup.lookup_type, LookupType::LeaseSet);
+    assert_eq!(
+        lookup.from, inbound_lease.gateway,
+        "from — gateway своего входящего (i2pd `replyTunnel->GetNextIdentHash`)"
+    );
+    assert_eq!(
+        lookup.reply_tunnel_id,
+        Some(inbound_lease.tunnel_id),
+        "ответ — в свой входящий туннель"
+    );
+    assert!(
+        lookup.excluded.contains(&floodfill),
+        "флудфилл исключён в самом запросе"
+    );
+    let encrypted = lookup.encrypted_reply.as_ref().expect("ECIES-ответ");
+    assert_eq!(encrypted.tags.len(), 1);
+    assert_eq!(encrypted.tags[0].len(), 8, "ECIES-тег 8 байт");
+
+    // Ответ флудфилла: тег-garlic с `DatabaseStore` по нашему ключу.
+    let reply_key = encrypted.session_key;
+    let tag_bytes: [u8; 8] = encrypted.tags[0]
+        .as_slice()
+        .try_into()
+        .expect("8-байтовый тег");
+    let store_msg =
+        I2npMessage::from_body(I2npBody::DatabaseStore(bob_store)).expect("DatabaseStore message");
+    let reply_wire = ctx
+        .wrap_symmetric_garlic(
+            &reply_key,
+            u64::from_le_bytes(tag_bytes),
+            &[EciesGarlicClove::wrap_local(&store_msg)],
+        )
+        .expect("tag garlic");
+    let reply = I2npMessage::new(
+        I2npMessageType::Garlic,
+        GarlicBody::new(reply_wire)
+            .to_buffer()
+            .expect("garlic body"),
+    );
+
+    let rest = ctx
+        .handle_router_garlic(reply.payload())
+        .expect("tag garlic");
+    assert!(
+        rest.is_empty(),
+        "DatabaseStore съеден клиентским слоем destination'а"
+    );
+    assert!(!ctx.lease_set_request_pending(&bob_hash), "запрос завершён");
+    assert!(
+        ctx.remote_lease_sets().contains(&bob_hash, now_ms),
+        "LS2 в клиентском кэше"
+    );
+    assert_eq!(ctx.pending_garlic_keys(), 0, "тег одноразовый");
+}
+
+/// Клиентский кэш живёт отдельно от netDb флудфилла: не-флудфилл тоже
+/// принимает чужой `LeaseSet2` (i2pd `m_RemoteLeaseSets`).
+#[test]
+fn destination_cache_stores_lease_set_on_non_floodfill() {
+    let mut ctx = minimal_ctx();
+    let now_ms = now_ms_plus(0);
+    let (key, store) = signed_lease_set2_store(600);
+
+    assert_eq!(
+        ctx.handle_destination_database_store(&store.to_buffer().expect("store bytes"), now_ms)
+            .expect("destination store"),
+        StoreHandling::LeaseSetInserted(key)
+    );
+    assert!(ctx.remote_lease_sets().contains(&key, now_ms));
+    assert_eq!(ctx.lsdb_len(), 0, "netDb флудфилла не тронут");
+}
+
+/// Свой собственный `LeaseSet2` в клиентский кэш не кладётся: i2pd
+/// «Own remote `LeaseSet` dropped» (`Destination.cpp:528-529`).
+#[test]
+fn destination_cache_drops_own_lease_set() {
+    use uu_i2p::tunnel_pool::InboundLease;
+
+    let mut ctx = minimal_ctx();
+    ctx.enable_local_destination(I2PPrivateKeys::generate_default().expect("dest keys"))
+        .expect("enable destination");
+    let own_hash = *ctx.local_destination().expect("dest").ident_hash();
+    let now_s = uu_i2p::timestamp::now_s();
+    ctx.local_destination_mut()
+        .expect("dest")
+        .update_lease_set(now_s, &[InboundLease::new(ident(0x9A), 777, now_s)])
+        .expect("свой LS2");
+    let ls = ctx
+        .local_destination()
+        .expect("dest")
+        .lease_set()
+        .expect("LS2")
+        .to_buffer()
+        .expect("LS2 bytes");
+    let store = DatabaseStore::new_lease_set_typed(own_hash, StoreType::LeaseSet2, ls)
+        .expect("DatabaseStore");
+
+    assert_eq!(
+        ctx.handle_destination_database_store(
+            &store.to_buffer().expect("store bytes"),
+            now_ms_plus(0)
+        )
+        .expect("destination store"),
+        StoreHandling::LeaseSetDropped(own_hash)
+    );
+    assert!(!ctx.remote_lease_sets().contains(&own_hash, now_ms_plus(0)));
+}
+
 // --- Data destination'а (итерация 25) ---------------------------------
 
 /// Полный обмен `Data` между двумя destination'ами: Alice узнаёт
@@ -2359,7 +2577,7 @@ fn destination_data_roundtrip_between_two_contexts() {
             .expect("bob LS2")
     );
 
-    // Alice узнаёт LS2 Боба как флудфилл.
+    // Alice узнаёт LS2 Боба как ответ на поиск (клиентский кэш).
     let bob_ls = bob
         .local_destination()
         .expect("bob dest")
@@ -2371,11 +2589,11 @@ fn destination_data_roundtrip_between_two_contexts() {
         .expect("DatabaseStore");
     assert_eq!(
         alice
-            .handle_database_store(&store.to_buffer().expect("store bytes"))
+            .handle_destination_database_store(&store.to_buffer().expect("store bytes"), now_ms)
             .expect("Alice stores Bob LS2"),
         StoreHandling::LeaseSetInserted(bob_hash)
     );
-    assert!(alice.lsdb().contains(&bob_hash, now_ms));
+    assert!(alice.remote_lease_sets().contains(&bob_hash, now_ms));
 
     // Первый garlic — NS Alice, внутри Data и (из-за новой сессии)
     // LS2 самой Alice.
@@ -2422,9 +2640,10 @@ fn destination_data_roundtrip_between_two_contexts() {
     );
     assert!(bob.take_destination_data().is_empty(), "очередь опустошена");
 
-    // LS2 Alice приехал в новую сессию: Боб-флудфилл его сохранил.
+    // LS2 Alice приехал в новую сессию: Боб сохранил его в клиентский
+    // кэш destination'а (i2pd `m_RemoteLeaseSets`, не netDb).
     assert!(
-        bob.lsdb().contains(&alice_hash, now_ms),
+        bob.remote_lease_sets().contains(&alice_hash, now_ms),
         "Боб сохранил LS2 Alice из NS"
     );
 }
@@ -2468,7 +2687,7 @@ fn destination_data_reuses_established_session() {
     let store =
         DatabaseStore::new_lease_set_typed(bob_hash, StoreType::LeaseSet2, bob_ls).expect("store");
     alice
-        .handle_database_store(&store.to_buffer().expect("bytes"))
+        .handle_destination_database_store(&store.to_buffer().expect("bytes"), now_ms)
         .expect("Alice stores Bob LS2");
 
     // 1. NS + Data.

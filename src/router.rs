@@ -1265,6 +1265,11 @@ impl Router {
         // (`Streaming.cpp:1564-1680`).
         self.send_stream_packets(now_ms).await;
 
+        // `LeaseSetDestination::RequestLeaseSet`: клиентские запросы
+        // `LeaseSet2`. Идут после streaming'а, чтобы поиск, начатый в
+        // этом же тике, ушёл сразу.
+        self.send_lease_set_lookups(now_ms).await;
+
         // i2pd `NetDbRequests::HandleExploratoryTimer`
         // (`NetDbRequests.cpp:529`): раз в 27-225 с заводим несколько
         // поисков случайных ключей, чтобы флудфиллы рассказали нам о
@@ -1326,6 +1331,36 @@ impl Router {
                         "router: streaming-пакет не отправлен"
                     ),
                 }
+            }
+        }
+    }
+
+    /// Отправляет `DatabaseLookup` клиентских запросов `LeaseSet2`.
+    ///
+    /// [`RouterContext::tick_lease_set_requests`] собирает туннельные
+    /// сообщения (i2pd `LeaseSetDestination::SendLeaseSetRequest`), а
+    /// транспорт — здесь, как и у streaming-пакетов.
+    async fn send_lease_set_lookups(&mut self, now_ms: u64) {
+        let transmits = match self.context.tick_lease_set_requests(now_ms) {
+            Ok(transmits) => transmits,
+            Err(error) => {
+                warn!(%error, "router: клиентские запросы LeaseSet не обработаны");
+                return;
+            }
+        };
+        for tunnel_transmit in transmits {
+            let to = tunnel_transmit.to;
+            match self.send_to_peer(&to, tunnel_transmit.message).await {
+                Ok(()) => trace!(
+                    tunnel = ?tunnel_transmit.tunnel,
+                    "router: DatabaseLookup за LeaseSet отправлен"
+                ),
+                Err(error) => warn!(
+                    peer = %to.to_base64(),
+                    tunnel = ?tunnel_transmit.tunnel,
+                    %error,
+                    "router: DatabaseLookup за LeaseSet не отправлен"
+                ),
             }
         }
     }
@@ -1672,6 +1707,9 @@ impl Router {
             }
             StoreHandling::LeaseSetIgnored(ident) => {
                 debug!(transport = %kind, key = %ident.to_base32(), "router: LeaseSet, но мы не флудфилл");
+            }
+            StoreHandling::LeaseSetDropped(ident) => {
+                debug!(transport = %kind, key = %ident.to_base32(), "router: LeaseSet destination'а отброшен (свой/чужой ident/тип)");
             }
             StoreHandling::NotStorable(store_type) => {
                 debug!(transport = %kind, ?store_type, "router: DatabaseStore такого типа не храним");

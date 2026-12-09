@@ -28,6 +28,7 @@ pub mod inbound_tunnel;
 pub mod lease;
 pub mod lease_set;
 pub mod lease_set2;
+pub mod lease_set_requests;
 pub mod local_destination;
 pub mod lsdb;
 pub mod netdb;

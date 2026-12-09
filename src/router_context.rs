@@ -43,7 +43,7 @@ use crate::{
     EciesDelivery, EciesGarlicClove, IdentHash,
     config::RouterConfig,
     crypto::{I2PX25519Keys, NoiseSymmetricState, init_noise_n_state},
-    database_lookup::{DatabaseLookup, LookupType},
+    database_lookup::{DatabaseLookup, EncryptedReply, LookupType},
     database_search_reply::DatabaseSearchReply,
     database_store::{DatabaseStore, ReplyInstruction, StoreType},
     delivery_status::DeliveryStatus,
@@ -55,6 +55,7 @@ use crate::{
     i2np::{I2npHeader, I2npMessageType},
     i2np_message::{I2npBody, I2npMessage},
     ident_metrics::create_routing_key,
+    lease_set_requests::{LeaseSetRequests, NextStep, RequestOutcome},
     lease_set2::LeaseSet2,
     local_destination::{LocalDestination, lease_set_lease_count, lease_set_routing_key},
     lsdb::{Lsdb, LsdbOutcome},
@@ -120,6 +121,10 @@ pub enum StoreHandling {
     /// `LeaseSet` пришёл, но мы не флудфилл (i2pd: «Not Floodfill,
     /// `LeaseSet` store request ignored»).
     LeaseSetIgnored(IdentHash),
+    /// `LeaseSet` пришёл в destination-слой, но не сохранён: это наш
+    /// собственный LS (i2pd «Own remote `LeaseSet` dropped»,
+    /// `Destination.cpp:507-510`) или неизвестный тип.
+    LeaseSetDropped(IdentHash),
     /// Такой `store_type` мы не храним (`EncryptedLeaseSet2`,
     /// `MetaLeaseSet2`, неизвестный).
     NotStorable(StoreType),
@@ -239,6 +244,18 @@ pub struct RouterContext {
     own_ri: FullRouterInfo,
     netdb: NetDb,
     lsdb: Lsdb,
+    /// Чужие `LeaseSet2` клиентского слоя (i2pd
+    /// `LeaseSetDestination::m_RemoteLeaseSets`, `Destination.h:214`).
+    ///
+    /// Хранилище отдельное от [`Self::lsdb`]: последнее — netDb
+    /// флудфилла, куда LS кладёт `DatabaseStore` только при
+    /// `caps::FLOODFILL`. Сюда попадают LS, доставленные destination'у
+    /// (garlic-clove или локальная доставка входящего туннеля), — без
+    /// них нельзя отправить `Data` чужому destination'у.
+    remote_lease_sets: Lsdb,
+    /// Идущие клиентские запросы `LeaseSet2`
+    /// (i2pd `m_LeaseSetRequests`, `Destination.h:213`).
+    lease_set_requests: LeaseSetRequests,
     /// Туннели, в построении которых мы участвуем (`TransitTunnels`
     /// в i2pd).
     tunnels: TunnelParticipation,
@@ -555,7 +572,7 @@ impl RouterContext {
 
         // 3. Обработка каждого clove.
         for clove in result.blocks {
-            if let Err(e) = self.process_clove(&clove, result.remote_static) {
+            if let Err(e) = self.process_clove(&clove, result.remote_static, engine) {
                 warn!(
                     error = %e,
                     "handle_garlic: process_clove failed; continuing"
@@ -695,10 +712,19 @@ impl RouterContext {
     /// ошибки [`parse_blocks`] и AEAD одноразового garlic'а.
     pub fn handle_router_garlic(&mut self, i2np_payload: &[u8]) -> Result<Vec<I2npMessage>> {
         let body = GarlicBody::from_buffer(i2np_payload)?;
-        let blocks = if let Some(blocks) = self.unwrap_tag_garlic(&body.payload)? {
-            blocks
+        // Источник важен: в i2pd теговый garlic принадлежит тому
+        // туннельному пулу, который его доставил. Тег, выданный
+        // клиентским запросом `LeaseSet2` (`AddECIESx25519Key` в
+        // `SendLeaseSetRequest`), обрабатывает destination
+        // (`LeaseSetDestination::HandleCloveI2NPMessage`,
+        // `Destination.cpp:379-398`), а `Noise_N` — роутер
+        // (`RouterContext::HandleCloveI2NPMessage`). У нас один пул,
+        // поэтому различаем по типу garlic'а, как i2pd различал бы по
+        // владельцу пула.
+        let (from_tag, blocks) = if let Some(blocks) = self.unwrap_tag_garlic(&body.payload)? {
+            (true, blocks)
         } else if let Some(plain) = self.unwrap_router_garlic(&body.payload) {
-            parse_blocks(&plain)?
+            (false, parse_blocks(&plain)?)
         } else {
             trace!("handle_router_garlic: ни тег, ни Noise_N не наши");
             return Ok(Vec::new());
@@ -709,14 +735,46 @@ impl RouterContext {
             let GarlicBlock::EciesGarlicClove(clove) = block else {
                 continue;
             };
-            match clove.delivery {
-                EciesDelivery::Local => messages.push(clove.to_i2np_message()),
-                ref other => debug!(
+            if clove.delivery != EciesDelivery::Local {
+                debug!(
                     msg_type = %clove.message_type,
-                    delivery = ?other,
+                    delivery = ?clove.delivery,
                     "handle_router_garlic: не Local; пропускаем"
-                ),
+                );
+                continue;
             }
+            let message = clove.to_i2np_message();
+            if from_tag {
+                match message.message_type() {
+                    // `LeaseSetDestination::HandleDatabaseStoreMessage`
+                    I2npMessageType::DatabaseStore => {
+                        match self.handle_destination_database_store(message.payload(), now_ms()) {
+                            Ok(handling) => debug!(
+                                ?handling,
+                                "handle_router_garlic: DatabaseStore в кэш destination'а"
+                            ),
+                            Err(error) => warn!(
+                                %error,
+                                "handle_router_garlic: DatabaseStore destination'а отброшен"
+                            ),
+                        }
+                        continue;
+                    }
+                    // `LeaseSetDestination::HandleDatabaseSearchReplyMessage`
+                    I2npMessageType::DatabaseSearchReply => {
+                        if let Err(error) = self.handle_destination_search_reply(message.payload())
+                        {
+                            warn!(
+                                %error,
+                                "handle_router_garlic: DatabaseSearchReply destination'а отброшен"
+                            );
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            messages.push(message);
         }
         debug!(count = messages.len(), "handle_router_garlic: разобран");
         Ok(messages)
@@ -787,7 +845,12 @@ impl RouterContext {
     /// См. [`Self::process_local_clove`]. Ошибки от `Tunnel`/`Router`
     /// веток не возвращаются — они не реализованы, но и не
     /// считаются ошибкой.
-    fn process_clove(&mut self, clove: &EciesGarlicClove, from_static: [u8; 32]) -> Result<()> {
+    fn process_clove(
+        &mut self,
+        clove: &EciesGarlicClove,
+        from_static: [u8; 32],
+        engine: GarlicEngine,
+    ) -> Result<()> {
         trace!(
             msg_type = %clove.message_type,
             msg_id = clove.message_id,
@@ -795,14 +858,14 @@ impl RouterContext {
         );
 
         match &clove.delivery {
-            EciesDelivery::Local => self.process_local_clove(clove, from_static),
+            EciesDelivery::Local => self.process_local_clove(clove, from_static, engine),
             EciesDelivery::Destination(ident) => {
                 let ours = self
                     .local_destination
                     .as_ref()
                     .is_some_and(|dest| dest.ident_hash() == ident);
                 if ours {
-                    self.process_local_clove(clove, from_static)
+                    self.process_local_clove(clove, from_static, engine)
                 } else {
                     debug!(
                         dest = %ident.to_base64(),
@@ -834,10 +897,13 @@ impl RouterContext {
     /// Разбирает тип I2NP внутри clove'а и вызывает соответствующую
     /// логику [`RouterContext`]:
     ///
-    /// - `DatabaseStore` → [`Self::handle_database_store`] (кладёт
-    ///   RI в netdb);
+    /// - `DatabaseStore` → [`Self::handle_database_store`] у роутера,
+    ///   [`Self::handle_destination_database_store`] у destination'а
+    ///   (i2pd: `HandleCloveI2NPMessage` → глобальный диспетчер либо
+    ///   `LeaseSetDestination::HandleDatabaseStoreMessage`);
     /// - `DatabaseSearchReply` → [`Self::process_database_search_reply`]
-    ///   (обновляет `excluded` активных поисков);
+    ///   у роутера, [`Self::handle_destination_search_reply`] у
+    ///   destination'а;
     /// - `DeliveryStatus` → `msg_id` откладывается в
     ///   `pending_delivery_status` до конца обработки garlic'а:
     ///   сверку с токеном публикации делает [`Router`];
@@ -857,11 +923,17 @@ impl RouterContext {
         &mut self,
         clove: &EciesGarlicClove,
         from_static: [u8; 32],
+        engine: GarlicEngine,
     ) -> Result<()> {
         let payload: &[u8] = &clove.payload;
         match clove.message_type {
             I2npMessageType::DatabaseStore => {
-                let handling = self.handle_database_store(payload)?;
+                let handling = match engine {
+                    GarlicEngine::Router => self.handle_database_store(payload)?,
+                    GarlicEngine::Destination => {
+                        self.handle_destination_database_store(payload, now_ms())?
+                    }
+                };
                 debug!(
                     msg_id = clove.message_id,
                     handling = ?handling,
@@ -869,7 +941,12 @@ impl RouterContext {
                 );
             }
             I2npMessageType::DatabaseSearchReply => {
-                self.process_database_search_reply(payload)?;
+                match engine {
+                    GarlicEngine::Router => self.process_database_search_reply(payload)?,
+                    GarlicEngine::Destination => {
+                        self.handle_destination_search_reply(payload)?;
+                    }
+                }
                 debug!(
                     msg_id = clove.message_id,
                     "process_local_clove: DatabaseSearchReply handled"
@@ -988,6 +1065,8 @@ impl RouterContext {
             own_ri,
             netdb,
             lsdb: Lsdb::new(),
+            remote_lease_sets: Lsdb::new(),
+            lease_set_requests: LeaseSetRequests::new(),
             tunnels,
             tunnel_pool: None,
             local_destination: None,
@@ -1101,12 +1180,44 @@ impl RouterContext {
         self.lsdb.len()
     }
 
+    /// Клиентский кэш чужих `LeaseSet2`
+    /// (i2pd `LeaseSetDestination::m_RemoteLeaseSets`).
+    #[must_use]
+    pub const fn remote_lease_sets(&self) -> &Lsdb {
+        &self.remote_lease_sets
+    }
+
+    /// Сколько чужих `LeaseSet2` в клиентском кэше (для логов и тестов).
+    #[must_use]
+    pub fn remote_lease_sets_len(&self) -> usize {
+        self.remote_lease_sets.len()
+    }
+
+    /// Есть ли активный клиентский запрос `LeaseSet2` по `dest`.
+    #[must_use]
+    pub fn lease_set_request_pending(&self, dest: &IdentHash) -> bool {
+        self.lease_set_requests.is_pending(dest)
+    }
+
+    /// Сколько клиентских запросов `LeaseSet2` идёт (для тестов).
+    #[must_use]
+    pub fn lease_set_requests_len(&self) -> usize {
+        self.lease_set_requests.len()
+    }
+
     /// Убирает просроченные `LeaseSet`'ы (i2pd `NetDb::ManageLeaseSets`).
     ///
-    /// Возвращает число удалённых. Дёшево на пустом/небольшом
+    /// Заодно чистит клиентский кэш destination'а — i2pd делает это
+    /// отдельным таймером `CleanupRemoteLeaseSets`
+    /// (`Destination.cpp:1026-1041`), но правило то же: запись живёт
+    /// до своего `expiration time`.
+    ///
+    /// Возвращает суммарное число удалённых. Дёшево на пустом/небольшом
     /// хранилище, поэтому зовётся с общего тика роутера.
     pub fn expire_lease_sets(&mut self, now_ms: u64) -> usize {
-        self.lsdb.expire(now_ms)
+        let netdb = self.lsdb.expire(now_ms);
+        let remote = self.remote_lease_sets.expire(now_ms);
+        netdb.saturating_add(remote)
     }
 
     /// Туннели, в которых мы участвуем.
@@ -1558,8 +1669,11 @@ impl RouterContext {
     /// Повторяет путь i2pd `Stream::SendPackets` +
     /// `GarlicRoutingSession::WrapSingleMessage`:
     ///
-    /// 1. `LeaseSet2` получателя берётся из [`crate::lsdb::Lsdb`]
-    ///    (поиск неизвестного LS пока не делаем — отдельный шаг);
+    /// 1. `LeaseSet2` получателя берётся из клиентского кэша
+    ///    destination'а ([`crate::lsdb::Lsdb`] `remote_lease_sets`,
+    ///    i2pd `LeaseSetDestination::m_RemoteLeaseSets` через
+    ///    `FindLeaseSet`); если его нет — начинается поиск
+    ///    ([`Self::request_lease_set`]) и пакет теряется до ответа;
     /// 2. из `LeaseSet2` — его encryption-ключ (ECIES-X25519) и живая
     ///    лизa (gateway + `TunnelID`);
     /// 3. payload приложения заворачивается в I2NP `Data`
@@ -1588,10 +1702,14 @@ impl RouterContext {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<Option<DestinationTransmit>> {
-        let Some(entry) = self.lsdb.get(dest, now_ms) else {
+        // i2pd `Stream::UpdateCurrentRemoteLease`: `FindLeaseSet`, а
+        // при промахе — `RequestDestination` (поиск флудфилла).
+        let Some(entry) = self.remote_lease_sets.get(dest, now_ms) else {
+            let outcome = self.request_lease_set(*dest, now_ms);
             debug!(
                 dest = %dest.to_base64(),
-                "build_destination_garlic: LeaseSet получателя неизвестен"
+                ?outcome,
+                "build_destination_garlic: LeaseSet получателя неизвестен, ищем"
             );
             return Ok(None);
         };
@@ -1603,7 +1721,7 @@ impl RouterContext {
             );
             return Ok(None);
         }
-        // Подпись уже проверена при вставке в LSDB.
+        // Подпись уже проверена при вставке в клиентский кэш.
         let lease_set = LeaseSet2::from_buffer(entry.bytes())?;
 
         let Some(section) = lease_set.encryption_key() else {
@@ -2208,6 +2326,352 @@ impl RouterContext {
             LsdbOutcome::Stale => StoreHandling::LeaseSetStale(key),
             LsdbOutcome::Rejected => StoreHandling::LeaseSetRejected(key),
         })
+    }
+
+    // --- Клиентский слой LeaseSet2 (i2pd LeaseSetDestination) ------------
+
+    /// Кладёт чужой `LeaseSet2` в клиентский кэш destination'а.
+    ///
+    /// Повторяет `LeaseSetDestination::HandleDatabaseStoreMessage`
+    /// (`Destination.cpp:401-568`) в части типов 1/3:
+    ///
+    /// 1. `LeaseSet` типа 1 не принимается: i2pd хранит его только в
+    ///    старом «сыром» формате, который разработчик i2pd собирается
+    ///    вырезать; клиентский путь — только `LeaseSet2`
+    ///    (`Destination.cpp:426-427`);
+    /// 2. объект разбирается и проверяется подписью, `GetIdentHash()`
+    ///    обязан совпасть с `key` (`Destination.cpp:521`);
+    /// 3. свой собственный LS не хранится («Own remote `LeaseSet`
+    ///    dropped», `Destination.cpp:528-529`);
+    /// 4. истёкший/unpublished LS не хранится
+    ///    (`Destination.cpp:523-526`);
+    /// 5. по этому `key` завершается ожидающий запрос
+    ///    ([`Self::request_lease_set`]), независимо от того, удалось
+    ///    ли сохранить (`Destination.cpp:560-567`).
+    ///
+    /// Кэш — [`crate::lsdb::Lsdb`], но отдельный от [`Self::lsdb`]:
+    /// последний принадлежит netDb флудфилла, а этот — destination'у,
+    /// как `m_LeaseSets` и `m_RemoteLeaseSets` в i2pd.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки разбора `DatabaseStore`/`LeaseSet2`, а также слишком
+    /// длинного payload'а ([`crate::lsdb::Lsdb::insert`]).
+    pub fn handle_destination_database_store(
+        &mut self,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<StoreHandling> {
+        let ds = DatabaseStore::from_buffer(payload)?;
+        let key = ds.key;
+        if key.is_zero() {
+            return Err(I2PError::Malformed(
+                "router_context: DatabaseStore с нулевым ключом",
+            ));
+        }
+        if ds.store_type != StoreType::LeaseSet2 {
+            // `LeaseSet` типа 1 — legacy-формат, который в i2pd
+            // собираются вырезать; клиентский кэш у нас только для
+            // `LeaseSet2`. Остальные типы i2pd тоже отбрасывает:
+            // «Unexpected client's DatabaseStore type ... dropped»
+            // (`Destination.cpp:558-559`).
+            debug!(
+                key = %key.to_base32(),
+                store_type = ?ds.store_type,
+                "handle_destination_database_store: тип не принимаем"
+            );
+            let handling = if ds.store_type == StoreType::LeaseSet {
+                StoreHandling::LeaseSetDropped(key)
+            } else {
+                StoreHandling::NotStorable(ds.store_type)
+            };
+            self.lease_set_requests.complete(&key);
+            return Ok(handling);
+        }
+
+        // Сначала отдельный объект с проверкой подписи, как i2pd
+        // (`std::make_shared<LeaseSet2>`, затем `IsValid`).
+        let bytes = ds.payload_raw().to_vec();
+        let parsed = LeaseSet2::from_buffer(&bytes)?;
+        parsed.verify(&bytes)?;
+        let ident = *parsed.ident_hash();
+        let handling = if ident != key {
+            warn!(
+                key = %key.to_base32(),
+                ident = %ident.to_base32(),
+                "handle_destination_database_store: ident не совпал с ключом"
+            );
+            StoreHandling::LeaseSetDropped(key)
+        } else if self
+            .local_destination
+            .as_ref()
+            .is_some_and(|dest| dest.ident_hash() == &key)
+        {
+            debug!(
+                key = %key.to_base32(),
+                "handle_destination_database_store: свой LeaseSet не храним"
+            );
+            StoreHandling::LeaseSetDropped(key)
+        } else {
+            match self
+                .remote_lease_sets
+                .insert(key, ds.store_type, bytes, now_ms)?
+            {
+                LsdbOutcome::Inserted => StoreHandling::LeaseSetInserted(key),
+                LsdbOutcome::Updated => StoreHandling::LeaseSetUpdated(key),
+                LsdbOutcome::Stale => StoreHandling::LeaseSetStale(key),
+                LsdbOutcome::Rejected => StoreHandling::LeaseSetRejected(key),
+            }
+        };
+
+        if self.lease_set_requests.complete(&key) {
+            debug!(
+                key = %key.to_base32(),
+                "handle_destination_database_store: запрос LeaseSet завершён"
+            );
+        }
+        Ok(handling)
+    }
+
+    /// `DatabaseSearchReply` в клиентском слое destination'а
+    /// (`LeaseSetDestination::HandleDatabaseSearchReplyMessage`,
+    /// `Destination.cpp:579-609`).
+    ///
+    /// Если по этому ключу идёт наш запрос: заводим поиск `RouterInfo`
+    /// для незнакомых пиров и сразу пробуем следующего флудфилла. Когда
+    /// флудфиллы кончились (лимит
+    /// [`crate::lease_set_requests::MAX_NUM_FLOODFILLS_PER_REQUEST`]),
+    /// запрос завершается провалом.
+    ///
+    /// # Errors
+    ///
+    /// См. [`DatabaseSearchReply::from_buffer`].
+    pub fn handle_destination_search_reply(&mut self, payload: &[u8]) -> Result<()> {
+        let reply = DatabaseSearchReply::from_buffer(payload)?;
+        debug!(
+            key = %reply.key.to_base32(),
+            peers = reply.peer_hashes.len(),
+            "destination: DatabaseSearchReply"
+        );
+        if !self.lease_set_requests.is_pending(&reply.key) {
+            debug!(
+                key = %reply.key.to_base32(),
+                "destination: запроса по этому ключу нет"
+            );
+            return Ok(());
+        }
+        self.request_peers_from_search_reply(&reply);
+        if !self.lease_set_requests.note_search_reply(&reply.key) {
+            warn!(
+                key = %reply.key.to_base32(),
+                "destination: флудфиллы для запроса LeaseSet кончились"
+            );
+            self.lease_set_requests.complete(&reply.key);
+        }
+        Ok(())
+    }
+
+    /// Начать клиентский поиск `LeaseSet2` по `dest`.
+    ///
+    /// Повторяет `LeaseSetDestination::RequestDestination` +
+    /// `RequestLeaseSet` (`Destination.cpp:813-916`):
+    ///
+    /// - destination не готов (`IsReady`, `Destination.h:157`) —
+    ///   [`RequestOutcome::NotReady`];
+    /// - в netDb нет флудфилла — [`RequestOutcome::NoFloodfills`];
+    /// - иначе регистрируется запрос, и следующий
+    ///   [`Self::tick_lease_set_requests`] отправит `DatabaseLookup`.
+    ///
+    /// # Errors
+    ///
+    /// Нет: ошибки сборки сообщения возвращает тик.
+    pub fn request_lease_set(&mut self, dest: IdentHash, now_ms: u64) -> RequestOutcome {
+        let ready = self.local_destination.as_ref().is_some_and(|local| {
+            local
+                .lease_set()
+                .is_some_and(|ls| ls.expiration_time_ms() > now_ms)
+        }) && self
+            .tunnel_pool
+            .as_ref()
+            .is_some_and(|pool| pool.established_outbound_count() > 0);
+        if !ready {
+            debug!(dest = %dest.to_base32(), "request_lease_set: destination не готов");
+            return RequestOutcome::NotReady;
+        }
+        if self.netdb.closest_floodfills(&dest, 1).is_empty() {
+            warn!(
+                dest = %dest.to_base32(),
+                "request_lease_set: флудфиллов в netDb нет"
+            );
+            return RequestOutcome::NoFloodfills;
+        }
+        let outcome = self.lease_set_requests.request(dest, now_ms);
+        if outcome == RequestOutcome::Added {
+            debug!(dest = %dest.to_base32(), "request_lease_set: запрос начат");
+        }
+        outcome
+    }
+
+    /// Один шаг клиентских запросов `LeaseSet2`: послать `DatabaseLookup`
+    /// тем, кому пора, и завершить проваленные.
+    ///
+    /// Вызывается с общего тика роутера. Возвращает готовые
+    /// [`TunnelTransmit`] — вызывающий отправляет их по транспорту.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки сборки `DatabaseLookup`/garlic/`TunnelData`.
+    pub fn tick_lease_set_requests(&mut self, now_ms: u64) -> Result<Vec<TunnelTransmit>> {
+        let destinations: Vec<IdentHash> = self.lease_set_requests.destinations().collect();
+        let mut out = Vec::new();
+        for dest in destinations {
+            match self.lease_set_requests.next_step(&dest, now_ms) {
+                NextStep::Wait => {}
+                NextStep::Failed => {
+                    warn!(
+                        dest = %dest.to_base32(),
+                        "request_lease_set: LeaseSet не найден за отведённое время"
+                    );
+                    self.lease_set_requests.complete(&dest);
+                }
+                NextStep::Send => match self.send_lease_set_lookup(&dest, now_ms) {
+                    Ok(Some(mut sent)) => out.append(&mut sent),
+                    Ok(None) => {
+                        // i2pd `RequestLeaseSet`: если первая отправка
+                        // не удалась, флудфилл уже в `excluded`, и
+                        // запрос пробует следующего
+                        // (`Destination.cpp:884-897`). Повтор по
+                        // таймеру такой второй попытки не делает
+                        // (`Destination.cpp:986-995`), поэтому
+                        // повод для неё — ровно первая отправка.
+                        let first_attempt = self
+                            .lease_set_requests
+                            .get(&dest)
+                            .is_some_and(|request| request.attempts == 1);
+                        if first_attempt
+                            && let Ok(Some(mut sent)) = self.send_lease_set_lookup(&dest, now_ms)
+                        {
+                            out.append(&mut sent);
+                            continue;
+                        }
+                        warn!(
+                            dest = %dest.to_base32(),
+                            "request_lease_set: DatabaseLookup не отправлен"
+                        );
+                        self.lease_set_requests.complete(&dest);
+                    }
+                    Err(error) => {
+                        warn!(
+                            dest = %dest.to_base32(),
+                            %error,
+                            "request_lease_set: DatabaseLookup не собран"
+                        );
+                        self.lease_set_requests.complete(&dest);
+                    }
+                },
+            }
+        }
+        Ok(out)
+    }
+
+    /// Собирает и заворачивает `DatabaseLookup` за `LeaseSet` для
+    /// ближайшего ещё не опрошенного флудфилла.
+    ///
+    /// `LeaseSetDestination::SendLeaseSetRequest`
+    /// (`Destination.cpp:918-970`): сначала выбираются свой входящий
+    /// (для ответа) и исходящий туннели, затем флудфилл вносится в
+    /// `excluded`, генерируются одноразовые `replyKey`/`replyTag`
+    /// (`AddECIESx25519Key`), и `DatabaseLookup` уходит роутеру через
+    /// свой исходящий туннель (`eDeliveryTypeRouter`).
+    ///
+    /// `Ok(None)` — отправить некуда: нет флудфилла, ECIES-ключа у
+    /// него или установленных туннелей.
+    fn send_lease_set_lookup(
+        &mut self,
+        dest: &IdentHash,
+        now_ms: u64,
+    ) -> Result<Option<Vec<TunnelTransmit>>> {
+        let excluded: HashSet<IdentHash> = self
+            .lease_set_requests
+            .get(dest)
+            .map_or_default(|request| request.excluded.clone());
+        let Some(ri) = self
+            .netdb
+            .closest_floodfills_excluding(dest, 1, &excluded)
+            .into_iter()
+            .next()
+        else {
+            debug!(dest = %dest.to_base32(), "send_lease_set_lookup: флудфиллов больше нет");
+            return Ok(None);
+        };
+        let floodfill = *ri.ident_hash();
+        let Some(floodfill_key) = ri.encryption_public_key() else {
+            debug!(
+                floodfill = %floodfill.to_base64(),
+                "send_lease_set_lookup: у флудфилла нет ECIES-ключа"
+            );
+            self.lease_set_requests.mark_sent(dest, floodfill, now_ms);
+            return Ok(None);
+        };
+
+        let Some(pool) = self.tunnel_pool.as_mut() else {
+            return Ok(None);
+        };
+        let (Some(inbound), Some(outbound)) = (pool.next_inbound(None), pool.next_outbound(None))
+        else {
+            debug!("send_lease_set_lookup: нет установленных туннелей");
+            return Ok(None);
+        };
+        let Some(inbound_lease) = pool.inbound_lease(inbound) else {
+            return Ok(None);
+        };
+
+        // i2pd вставляет флудфилл в `excluded` до сборки сообщения —
+        // он попадает в сам `DatabaseLookup`.
+        self.lease_set_requests.mark_sent(dest, floodfill, now_ms);
+        let excluded_now: Vec<IdentHash> = self
+            .lease_set_requests
+            .get(dest)
+            .map_or_default(|request| request.excluded.iter().copied().collect());
+
+        let mut reply_key = [0u8; 32];
+        self.rng.fill(&mut reply_key);
+        let reply_tag: u64 = self.rng.random();
+        self.submit_garlic_reply_keys(&GarlicReplyKeys {
+            key: reply_key,
+            tag: reply_tag.to_le_bytes(),
+        });
+
+        let mut lookup = DatabaseLookup::new_lease_set(
+            *dest,
+            inbound_lease.gateway,
+            Some(inbound_lease.tunnel_id),
+            excluded_now,
+        );
+        lookup.encrypted_reply = Some(EncryptedReply {
+            session_key: reply_key,
+            tags: vec![reply_tag.to_le_bytes().to_vec()],
+        });
+        let message = I2npMessage::from_body(I2npBody::DatabaseLookup(lookup))?;
+        let garlic = self.wrap_router_garlic(&message, &floodfill_key, now_ms / 1000)?;
+        let block = TunnelMessageBlock {
+            delivery: Delivery::Router { hash: floodfill },
+            message: garlic.to_buffer()?,
+        };
+        let sent = match self.tunnel_pool.as_mut() {
+            Some(pool) => pool.wrap_outbound_block(outbound, &block)?,
+            None => Vec::new(),
+        };
+        if sent.is_empty() {
+            return Ok(None);
+        }
+        debug!(
+            dest = %dest.to_base32(),
+            floodfill = %floodfill.to_base64(),
+            reply_tunnel = inbound_lease.tunnel_id,
+            "send_lease_set_lookup: DatabaseLookup отправлен"
+        );
+        Ok(Some(sent))
     }
 
     /// Начать поиск `RouterInfo` по `ident`.

@@ -2201,6 +2201,57 @@ netDb-пути LS не сохраняет.
 6. `rustfmt --edition 2024`, `cargo test --all-targets`,
    `cargo clippy --all-targets`, коммит.
 
+## Сделано (пункты 2–4, 6)
+
+- `src/lease_set_requests.rs` — state machine запросов:
+  - `LEASESET_REQUEST_TIMEOUT_MS = 1200`, `MAX_LEASESET_REQUEST_TIMEOUT_MS
+    = 17000`, `MAX_NUM_FLOODFILLS_PER_REQUEST = 7`
+    (`Destination.h:52-56`);
+  - `request()`: живой дубликат — `Duplicate`, старше 17 с —
+    `ExpiredDuplicate` (`Destination.cpp:898-910`);
+  - `next_step()` — путь таймера: общий предел и интервал, лимита
+    флудфиллов **нет** (`Destination.cpp:975-1005`);
+  - `note_search_reply()` — путь `DatabaseSearchReply`: лимит 7 есть,
+    отправка немедленная, общий предел не проверяется
+    (`Destination.cpp:607-634`); признак `resend_now` в запросе;
+  - `mark_sent()` кладёт флудфилл в `excluded`, считает `attempts`.
+- `RouterContext`:
+  - `remote_lease_sets: Lsdb` — клиентский кэш (i2pd
+    `m_RemoteLeaseSets`), отдельный от флудфилл-`lsdb`;
+  - `handle_destination_database_store` — проверка LS2 и подписи,
+    `ident == key`, свой LS не храним, истёкший/unpublished
+    отвергается, ожидающий запрос завершается при любом исходе
+    (`Destination.cpp:401-568`);
+  - `request_lease_set` — `IsReady` (`Destination.h:157`) + наличие
+    флудфилла; `tick_lease_set_requests`/`send_lease_set_lookup` —
+    `DatabaseLookup::new_lease_set` с ECIES-ответом и регистрацией
+    reply key/tag в `tag_keys`, отправка через свой исходящий туннель
+    (`Destination.cpp:919-971`); при провале первой отправки — вторая
+    попытка следующему флудфиллу (`Destination.cpp:884-897`);
+  - `handle_destination_search_reply` — RI-поиски по новым пирам и
+    немедленный `resend_now` (`Destination.cpp:578-611`);
+  - `build_destination_garlic` читает `remote_lease_sets` и при
+    промахе запускает поиск (i2pd `FindLeaseSet` +
+    `RequestDestination`, `Destination.cpp:209-240`);
+  - `expire_lease_sets` чистит и клиентский кэш
+    (`CleanupRemoteLeaseSets`, `Destination.cpp:1026-1041`).
+- `Router::tick` → `send_lease_set_lookups`: отправка туннельных
+  сообщений через транспорт.
+- `tests/lease_set_requests.rs` — 9 тестов state machine;
+  `tests/router_context.rs` — полный путь «запрос → `DatabaseLookup` →
+  тег-garlic с `DatabaseStore` → кэш»; `tests/stream.rs` — LS2 в
+  клиентском кэше.
+- Фаззинг-цель `fuzz/fuzz_targets/LeaseSetRequests.rs` (behavior
+  assert'ы: переходы вне таблицы, дубликаты, лимиты, немедленный
+  resend после общего предела, идемпотентность `complete`).
+
+**`LeaseSet` типа 1 не поддерживаем осознанно**: формат устарел,
+разработчик i2pd собирается его вырезать; клиентский путь — только
+`LeaseSet2` (тип 3). Клиентский кэш тип 1 отбрасывает.
+
+Осталось: живой прогон (п. 5) и async-API `Router`
+(`tcp_stream`/`tcp_bind_inapp`/`tcp_bind_os`).
+
 ## Грепы следующей итерации
 
 ```sh

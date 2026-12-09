@@ -240,8 +240,8 @@ fn install_lease(ctx: &mut RouterContext, tag: u8, port: u16) {
         .expect("LS2");
 }
 
-/// Кладёт `LeaseSet2` из `owner` в LSDB `learner` (как пришедший
-/// `DatabaseStore`).
+/// Кладёт `LeaseSet2` из `owner` в клиентский кэш `learner` (как
+/// пришедший garlic-ответом на поиск, i2pd `m_RemoteLeaseSets`).
 fn learn_lease_set(learner: &mut RouterContext, owner: &RouterContext, hash: IdentHash) {
     let bytes = owner
         .local_destination()
@@ -257,7 +257,10 @@ fn learn_lease_set(learner: &mut RouterContext, owner: &RouterContext, hash: Ide
     )
     .expect("store");
     learner
-        .handle_database_store(&store.to_buffer().expect("store bytes"))
+        .handle_destination_database_store(
+            &store.to_buffer().expect("store bytes"),
+            uu_i2p::timestamp::now_ms(),
+        )
         .expect("learner stores LS2");
 }
 
@@ -347,7 +350,10 @@ fn stream_roundtrip_over_ecies_garlic() {
     )
     .expect("store");
     alice_ctx
-        .handle_database_store(&store.to_buffer().expect("store bytes"))
+        .handle_destination_database_store(
+            &store.to_buffer().expect("store bytes"),
+            lease_time_s * 1000,
+        )
         .expect("Alice stores Bob LS2");
 
     let alice_id = alice.connect(bob_hash, 777, 4242).expect("connect");
