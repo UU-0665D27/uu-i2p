@@ -21,13 +21,11 @@
 //!
 //! ## Раздельные статические ключи
 //!
-//! Сейчас `uu_i2p::RouterConfig` хранит один static-ключ на NTCP2 и
-//! SSU2 (так `Ssu2Local::from_router_config` и `Ntcp2Local::from_config`
-//! берут его из `ntcp2_static`). В i2pd ключи раздельные
-//! (`SSU2PrivateKeys.staticPrivateKey`), поэтому при чтении чужого
-//! `datadir` ключи могут отличаться: используется ключ из `ntcp2.keys`,
-//! а расхождение логируется. `// TODO(keys): раздельные static-ключи
-//! SSU2/NTCP2 в RouterConfig.`
+//! В i2pd пары разные (`m_NTCP2Keys`/`m_SSU2Keys`,
+//! `SSU2PrivateKeys.staticPrivateKey`), поэтому
+//! [`uu_i2p::RouterConfigBuilder::ssu2_keys`] получает пару из
+//! `ssu2.keys`, а [`uu_i2p::RouterConfigBuilder::ntcp2_keys`] — из
+//! `ntcp2.keys`. Если `ssu2.keys` нет, builder подставляет пару NTCP2.
 
 use std::{
     fmt,
@@ -260,6 +258,12 @@ impl Ssu2Keys {
     #[must_use]
     pub const fn public(&self) -> &[u8; 32] {
         &self.public
+    }
+
+    /// Приватный static-ключ.
+    #[must_use]
+    pub const fn private(&self) -> &[u8; 32] {
+        &self.private
     }
 
     /// Intro-ключ (`i=`).

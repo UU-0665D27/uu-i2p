@@ -204,6 +204,7 @@ pub struct RouterConfig {
     keys: I2PPrivateKeys,
     ntcp2_static: I2PX25519Keys,
     ntcp2_iv: [u8; 16],
+    ssu2_static: I2PX25519Keys,
     ssu2_intro_key: Option<[u8; 32]>,
     listen: Vec<ListenEndpoint>,
     caps: RouterInfoCaps,
@@ -248,11 +249,21 @@ impl RouterConfig {
         &self.ntcp2_iv
     }
 
+    /// Static X25519-ключ SSU2 (`s=` в SSU2-адресах).
+    ///
+    /// В i2pd ключи NTCP2 и SSU2 раздельные (`m_NTCP2Keys` и
+    /// `m_SSU2Keys`, `RouterContext.h:31-90`); если `[ssu2] static` не
+    /// задан, builder подставляет пару из `ntcp2.keys` — это прежнее
+    /// поведение, а не «фолбэк»: i2pd просто не делит их между собой.
+    #[must_use]
+    pub const fn ssu2_static(&self) -> &I2PX25519Keys {
+        &self.ssu2_static
+    }
+
     /// Intro-ключ SSU2 (`i=` в адресе SSU2). `None`, пока нет SSU2-endpoint'ов.
     ///
     /// Один ключ на все SSU2-интерфейсы — так же, как i2pd хранит его в
-    /// `RouterContext::m_SSU2Keys->intro`. Static-ключ (`s=`) у NTCP2 и SSU2
-    /// общий ([`Self::ntcp2_static`]).
+    /// `RouterContext::m_SSU2Keys->intro`.
     #[must_use]
     pub const fn ssu2_intro_key(&self) -> Option<&[u8; 32]> {
         self.ssu2_intro_key.as_ref()
@@ -303,9 +314,12 @@ impl RouterConfig {
     ///
     /// См. [`FullRouterInfo::from_keys`].
     pub fn build_router_info(&self, timestamp_ms: u64) -> Result<FullRouterInfo> {
-        let mut static_bytes = [0u8; 32];
-        static_bytes.copy_from_slice(self.ntcp2_static.public_key());
-        let s = I2PTag::from_array(static_bytes);
+        let mut ntcp2_static_bytes = [0u8; 32];
+        ntcp2_static_bytes.copy_from_slice(self.ntcp2_static.public_key());
+        let ntcp2_s = I2PTag::from_array(ntcp2_static_bytes);
+        let mut ssu2_static_bytes = [0u8; 32];
+        ssu2_static_bytes.copy_from_slice(self.ssu2_static.public_key());
+        let ssu2_s = I2PTag::from_array(ssu2_static_bytes);
 
         let mut builder = RouterInfo::builder().timestamp(timestamp_ms);
 
@@ -322,12 +336,12 @@ impl RouterConfig {
 
             let address = match ep.transport {
                 Transport::Ntcp2 => ep.advertise.map_or_else(
-                    || I2PAddress::ntcp2_unpublished(port, s, is_v4, is_v6),
-                    |ip| I2PAddress::ntcp2_published(ip, port, s, iv),
+                    || I2PAddress::ntcp2_unpublished(port, ntcp2_s, is_v4, is_v6),
+                    |ip| I2PAddress::ntcp2_published(ip, port, ntcp2_s, iv),
                 ),
                 Transport::Ssu2 => ep.advertise.map_or_else(
-                    || I2PAddress::ssu2_unpublished(port, s, intro, is_v4, is_v6),
-                    |ip| I2PAddress::ssu2_published(ip, port, s, intro),
+                    || I2PAddress::ssu2_unpublished(port, ssu2_s, intro, is_v4, is_v6),
+                    |ip| I2PAddress::ssu2_published(ip, port, ssu2_s, intro),
                 ),
             };
             builder = builder.add_address(address);
@@ -355,6 +369,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("version", &self.version)
             .field("ident_hash", self.keys.public().ident_hash())
             .field("ntcp2_public", self.ntcp2_static.public_key())
+            .field("ssu2_public", self.ssu2_static.public_key())
             .field("ssu2_intro_key_set", &self.ssu2_intro_key.is_some())
             .field("listen", &self.listen)
             .field("caps", &self.caps)
@@ -384,6 +399,7 @@ pub struct RouterConfigBuilder {
     keys: Option<I2PPrivateKeys>,
     ntcp2_static: Option<I2PX25519Keys>,
     ntcp2_iv: Option<[u8; 16]>,
+    ssu2_static: Option<I2PX25519Keys>,
     ssu2_intro_key: Option<[u8; 32]>,
     listen: Vec<ListenEndpoint>,
     caps: Option<RouterInfoCaps>,
@@ -409,6 +425,7 @@ impl std::fmt::Debug for RouterConfigBuilder {
             )
             .field("ntcp2_static_set", &self.ntcp2_static.is_some())
             .field("ntcp2_iv", &self.ntcp2_iv)
+            .field("ssu2_static_set", &self.ssu2_static.is_some())
             .field("ssu2_intro_key_set", &self.ssu2_intro_key.is_some())
             .field("listen", &self.listen)
             .field("caps", &self.caps)
@@ -447,11 +464,21 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Intro-ключ SSU2. Обязателен, если среди listen-endpoint'ов есть SSU2.
+    /// Static-ключ и intro-ключ SSU2 (как `ssu2.keys` в i2pd).
     ///
-    /// Static-ключ (`s=`) отдельно задавать не нужно: он общий с NTCP2
-    /// ([`Self::ntcp2_keys`]) — как в i2pd, где NTCP2 и SSU2 используют одну
-    /// пару статических ключей.
+    /// Не вызван — SSU2 использует пару из [`Self::ntcp2_keys`], если
+    /// отдельный файл ключей недоступен.
+    #[must_use]
+    pub fn ssu2_keys(mut self, static_key: I2PX25519Keys, intro_key: [u8; 32]) -> Self {
+        self.ssu2_static = Some(static_key);
+        self.ssu2_intro_key = Some(intro_key);
+        self
+    }
+
+    /// Intro-ключ SSU2 без отдельного static-ключа.
+    ///
+    /// Обязателен, если среди listen-endpoint'ов есть SSU2. Static-ключ
+    /// (`s=`) в этом случае берётся из [`Self::ntcp2_keys`].
     #[must_use]
     pub const fn ssu2_intro_key(mut self, intro_key: [u8; 32]) -> Self {
         self.ssu2_intro_key = Some(intro_key);
@@ -608,6 +635,14 @@ impl RouterConfigBuilder {
             seen.push(key);
         }
 
+        // Отдельного `ssu2.keys` нет: та же пара, что у NTCP2
+        // (i2pd в этом случае тоже не различает файлы).
+        let ssu2_static = self.ssu2_static.unwrap_or_else(|| {
+            I2PX25519Keys::from_private(
+                &ntcp2_static.private_key(),
+                Some(ntcp2_static.public_key()),
+            )
+        });
         let ssu2_intro_key = self.ssu2_intro_key;
         if self.listen.iter().any(|ep| ep.transport == Transport::Ssu2) && ssu2_intro_key.is_none()
         {
@@ -622,6 +657,7 @@ impl RouterConfigBuilder {
             keys,
             ntcp2_static,
             ntcp2_iv,
+            ssu2_static,
             ssu2_intro_key,
             listen: self.listen,
             caps: self.caps.unwrap_or_else(|| RouterInfoCaps::parse(b"L")),

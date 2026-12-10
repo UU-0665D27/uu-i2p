@@ -13,7 +13,8 @@
 //! Сборка повторяет `i2pd` (`daemon/Daemon.cpp`,
 //! `RouterContext::Load`): идентичность из `router.keys`, ключи
 //! транспортов из `datadir`, сокеты по `address4`/`address6` и портам
-//! `[ssu2]`/`[ntcp2]`, один [`BanList`] на SSU2 и NTCP2
+//! `[ssu2]`/`[ntcp2]`, раздельные static-ключи SSU2 и NTCP2 (как
+//! `m_SSU2Keys`/`m_NTCP2Keys`), один [`BanList`] на оба транспорта
 //! (`Transports::m_BanList`). Дальше [`Router::serve`] включает
 //! destination/streaming и уводит роутер в задачу; бинарник ждёт
 //! Ctrl-C.
@@ -21,7 +22,6 @@
 //! ## Ограничения текущей итерации
 //!
 //! - ключи destination'а эфемерные: `b32` меняется после перезапуска;
-//! - SSU2 и NTCP2 используют один static-ключ (см. [`keys`]);
 //! - `router.info` не переиспользуется: caps/floodfill берутся из
 //!   конфигурации, а не из прошлого запуска;
 //! - постквантовые версии транспортов не поддерживаются.
@@ -182,13 +182,6 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
     } else {
         None
     };
-    if let Some(ssu2) = &ssu2_keys
-        && ssu2.public() != ntcp2_keys.public()
-    {
-        warn!(
-            "keys: static-ключ ssu2.keys отличается от ntcp2.keys; используем ntcp2.keys для обоих транспортов"
-        );
-    }
 
     let ssu2_socket = if config.ssu2.enabled {
         let socket = UdpSocket::bind(config.bind_addr(config.ssu2)).await?;
@@ -214,7 +207,11 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
         .allow_reserved_advertise(config.allow_reserved_advertise());
     if let (Some(socket), Some(ssu2)) = (&ssu2_socket, &ssu2_keys) {
         let addr = socket.local_addr()?;
-        builder = builder.ssu2_intro_key(ssu2.intro());
+        // Раздельные пары, как `m_NTCP2Keys`/`m_SSU2Keys` в i2pd.
+        builder = builder.ssu2_keys(
+            I2PX25519Keys::from_private(ssu2.private(), Some(ssu2.public())),
+            ssu2.intro(),
+        );
         builder = match config.advertise(config.ssu2) {
             Some(ip) => builder.listen_ssu2_published(addr, ip),
             None => builder.listen_ssu2_unpublished(addr),

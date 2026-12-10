@@ -65,6 +65,7 @@ fn ssu2_roundtrip() {
     let parsed = Ssu2Keys::parse(&bytes).expect("разбирается");
     assert_eq!(parsed, keys);
     assert_eq!(bytes[..32], *keys.public());
+    assert_eq!(bytes[32..64], *keys.private());
     assert_eq!(bytes[64..], keys.intro());
 }
 

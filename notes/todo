@@ -2379,10 +2379,25 @@ roundtrip, длины, права 0600, пересоздание битых кл
 Прогон: `Conf` — 312 554 исполнения, `Keys` — 3 323 631, артефактов
 нет; `new_units_added` 6275/980.
 
-Осталось: раздельные static-ключи SSU2/NTCP2 в `RouterConfig`,
-постоянные ключи destination'а (`*.dat` в `datadir`), сохранение
-`router.info`, `log=syslog`, выбор случайного порта как
-`SelectRandomPort` (сейчас ОС).
+32. **Раздельные static-ключи SSU2 и NTCP2.**
+
+В i2pd это разные пары (`m_NTCP2Keys`/`m_SSU2Keys`, `RouterContext.h`),
+а `RouterConfig` держал одну (`ntcp2_static`) и подставлял её в SSU2-адрес
+(`s=`). Добавлено поле `ssu2_static` + builder `ssu2_keys(static, intro)`;
+`ssu2_intro_key` остался как «intro без отдельного static» и подставляет
+пару NTCP2 (прежнее поведение, тесты/примеры не меняются).
+`RouterConfig::ssu2_static()` — новый аксессор; `build_router_info`
+берёт `s=` каждого транспорта из своей пары, `Ssu2Local::from_router_config`
+— приватный ключ SSU2. Бинарник читает `ssu2.keys` и передаёт его через
+`ssu2_keys`; предупреждение о расхождении с `ntcp2.keys` убрано.
+
+Тесты: `tests/config.rs::build_router_info_ssu2_has_separate_static_key`,
+`ssu2_static_defaults_to_ntcp2_pair`; `tests/ssu2_pool.rs` зелёный.
+
+Осталось: постоянные ключи destination'а (`*.dat` в `datadir`),
+сохранение `router.info`, `log=syslog`, выбор случайного порта как
+`SelectRandomPort` (сейчас ОС), `ntcp2.keys` не создаётся, если NTCP2
+выключен (сейчас создаётся всегда).
 
 ## Грепы следующей итерации
 
@@ -2393,5 +2408,6 @@ grep -n "struct Ntcp2Keys\|struct Ssu2Keys\|load_or_create" -A20 src/bin/common/
 grep -n "ntcp2_static\|ssu2_intro_key\|fn ntcp2_keys" -A10 src/config.rs
 grep -n "NewNTCP2Keys\|NewSSU2Keys\|LoadPrivateKeys\|router.keys" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
 grep -n "SelectRandomPort" -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "ssu2_static\|fn ssu2_keys" -A10 src/config.rs src/ssu2_pool.rs
 grep -rn "TODO(destination-keys)\|TODO(keys)" src
 ```

@@ -184,8 +184,8 @@ impl Ssu2Local {
         );
         Ok(Self {
             static_keys: I2PX25519Keys::from_private(
-                &cfg.ntcp2_static().private_key(),
-                Some(cfg.ntcp2_static().public_key()),
+                &cfg.ssu2_static().private_key(),
+                Some(cfg.ssu2_static().public_key()),
             ),
             intro_key,
             ri_bytes,

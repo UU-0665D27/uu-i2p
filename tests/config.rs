@@ -336,6 +336,47 @@ mod tests {
     }
 
     #[test]
+    fn build_router_info_ssu2_has_separate_static_key() {
+        let (ntcp2_static, iv) = ntcp2();
+        let ntcp2_public = *ntcp2_static.public_key();
+        let ssu2_static = I2PX25519Keys::generate();
+        let ssu2_public = *ssu2_static.public_key();
+        let intro = [0x22u8; 32];
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(ntcp2_static, iv)
+            .ssu2_keys(ssu2_static, intro)
+            .listen_published("0.0.0.0:2827".parse().unwrap(), "1.2.3.4".parse().unwrap())
+            .listen_ssu2_published("0.0.0.0:2828".parse().unwrap(), "1.2.3.4".parse().unwrap())
+            .build()
+            .unwrap();
+        assert_ne!(ntcp2_public, ssu2_public);
+        assert_eq!(cfg.ssu2_static().public_key(), &ssu2_public);
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ri.body().addresses.len(), 2);
+        // `s=` каждого транспорта — из своего файла ключей
+        // (`m_NTCP2Keys`/`m_SSU2Keys` в i2pd), intro — только у SSU2.
+        assert_eq!(ri.body().addresses[0].s.0, ntcp2_public);
+        assert_eq!(ri.body().addresses[1].s.0, ssu2_public);
+        assert_eq!(ri.body().addresses[1].i.0, intro);
+    }
+
+    #[test]
+    fn ssu2_static_defaults_to_ntcp2_pair() {
+        let (static_key, iv) = ntcp2();
+        let public = *static_key.public_key();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_unpublished("127.0.0.1:2827".parse().unwrap())
+            .build()
+            .unwrap();
+        // Без отдельного `ssu2.keys` пара совпадает с NTCP2.
+        assert_eq!(cfg.ssu2_static().public_key(), &public);
+    }
+
+    #[test]
     fn build_router_info_ntcp2_and_ssu2_share_port() {
         let (static_key, iv) = ntcp2();
         let cfg = RouterConfig::builder()
