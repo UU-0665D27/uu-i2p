@@ -47,6 +47,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use uu_i2p::reseed::ReseedOptions;
 
 /// `netId` основного I2P (`libi2pd/Config.cpp:56`).
 pub const DEFAULT_NET_ID: u8 = 2;
@@ -74,6 +75,32 @@ pub const MIN_NETDB_INTERVAL_SECS: u64 = 15;
 /// Верхняя граница `persist.netdbinterval`
 /// (`NETDB_MAX_PERSIST_INTERVAL`, `NetDb.hpp:65`), с.
 pub const MAX_NETDB_INTERVAL_SECS: u64 = 30 * 60;
+
+/// `reseed.threshold` по умолчанию (`Config.cpp:269`).
+pub const DEFAULT_RESEED_THRESHOLD: u16 = 25;
+
+/// `reseed.urls` по умолчанию — дословно список i2pd
+/// (`Config.cpp:274-294`). Порядок не важен: серверы выбираются
+/// случайно.
+pub const DEFAULT_RESEED_URLS: &str = "https://reseed2.i2p.net/,\
+https://reseed.diva.exchange/,\
+https://reseed-fr.i2pd.xyz/,\
+https://reseed.onion.im/,\
+https://i2pseed.creativecowpat.net:8443/,\
+https://coconut.incognet.io/,\
+https://reseed-pl.i2pd.xyz/,\
+https://www2.mk16.de/,\
+https://i2p.novg.net/,\
+https://reseed.stormycloud.org/,\
+https://reseed.sahil.world/,\
+https://i2p.diyarciftci.xyz/,\
+https://furland.horoshij.space/reseed/,\
+https://spiral.likogan.dev/,\
+https://i2p.ntp.poweredbyberlin.de/,\
+https://reseed2.i2pgit.org/,\
+https://reseed.kiota.ch/,\
+https://sto01.i2p-reseed.hosted-by-skhron.eu/,\
+https://waw01.i2p-reseed.hosted-by-skhron.eu/";
 
 /// Хопов в exploratory-туннеле по умолчанию
 /// (`exploratory.inbound.length`/`outbound.length`, `Config.cpp:333`).
@@ -189,6 +216,10 @@ pub struct Settings {
     pub logfile: String,
     /// Минимальный уровень: `debug`, `info`, `warn`, `error`, `none`.
     pub loglevel: String,
+    /// Секция `[reseed]`.
+    pub reseed: Reseed,
+    /// Секция `[meshnets]`.
+    pub meshnets: MeshNets,
     /// Секция `[persist]`.
     pub persist: Persist,
     /// Секция `[exploratory]`.
@@ -216,6 +247,8 @@ impl Default for Settings {
             log: String::new(),
             logfile: String::new(),
             loglevel: DEFAULT_LOG_LEVEL.to_owned(),
+            reseed: Reseed::default(),
+            meshnets: MeshNets::default(),
             persist: Persist::default(),
             exploratory: Exploratory::default(),
             ssu2: Transport::default(),
@@ -328,6 +361,8 @@ impl Settings {
             ));
         }
 
+        let reseed = resolve_reseed(&self.reseed, self.meshnets)?;
+
         Ok(Config {
             datadir: self.datadir,
             net_id: self.netid,
@@ -344,6 +379,7 @@ impl Settings {
             logfile,
             log_level,
             netdb_interval: Duration::from_secs(netdb_secs),
+            reseed,
             exploratory,
             ssu2: TransportConfig {
                 enabled: self.ssu2.enabled,
@@ -357,6 +393,51 @@ impl Settings {
             },
         })
     }
+}
+
+/// Секция `[reseed]` (`Config.cpp:266-302`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Reseed {
+    /// Проверять ли подпись SU3.
+    pub verify: bool,
+    /// Минимум RI, ниже которого нужен reseed.
+    pub threshold: u16,
+    /// Локальный `.su3` или `https://`-URL.
+    pub file: String,
+    /// Локальный `.zip`.
+    pub zipfile: String,
+    /// HTTP/SOCKS-прокси (не поддержан — [`Error::Unsupported`]).
+    pub proxy: String,
+    /// HTTPS-серверы через запятую.
+    pub urls: String,
+    /// Yggdrasil-серверы (не поддержаны).
+    pub yggurls: String,
+    /// Следовать ли редиректам 301/302/307.
+    pub followredirect: bool,
+}
+
+impl Default for Reseed {
+    fn default() -> Self {
+        Self {
+            verify: false,
+            threshold: DEFAULT_RESEED_THRESHOLD,
+            file: String::new(),
+            zipfile: String::new(),
+            proxy: String::new(),
+            urls: DEFAULT_RESEED_URLS.to_owned(),
+            yggurls: String::new(),
+            followredirect: false,
+        }
+    }
+}
+
+/// Секция `[meshnets]`.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct MeshNets {
+    /// `meshnets.yggdrasil` — не поддержан.
+    pub yggdrasil: bool,
 }
 
 /// Секция `[persist]`.
@@ -498,6 +579,8 @@ pub struct Config {
     /// Как часто сохранять netDb на диск (clamp 15..1800 с,
     /// `persist.netdbinterval`).
     pub netdb_interval: Duration,
+    /// Reseed (`reseed.*`).
+    pub reseed: ReseedOptions,
     /// Exploratory-пул (`exploratory.*`).
     pub exploratory: ExploratoryConfig,
     /// SSU2.
@@ -672,6 +755,45 @@ fn parse_ip(key: &'static str, raw: &str) -> Result<Option<IpAddr>, Error> {
 /// # Errors
 ///
 /// [`Error::Invalid`], если путь начинается с `~`, а `home` неизвестен.
+/// Проверяет `[reseed]`/`[meshnets]` и собирает [`ReseedOptions`].
+///
+/// Yggdrasil-транспорта у нас нет (`meshnets.yggdrasil`), а
+/// `reseed.proxy` — HTTP CONNECT/SOCKS5 — ещё не реализован. Молча
+/// игнорировать нельзя: reseed с прокси просто не пойдёт.
+fn resolve_reseed(reseed: &Reseed, meshnets: MeshNets) -> Result<ReseedOptions, Error> {
+    if meshnets.yggdrasil {
+        return Err(Error::unsupported(
+            "meshnets.yggdrasil",
+            "true",
+            "Yggdrasil-транспорт не реализован",
+        ));
+    }
+    if !reseed.proxy.trim().is_empty() {
+        return Err(Error::unsupported(
+            "reseed.proxy",
+            reseed.proxy.trim(),
+            "reseed через прокси не реализован",
+        ));
+    }
+    Ok(ReseedOptions {
+        verify: reseed.verify,
+        threshold: reseed.threshold,
+        file: reseed.file.trim().to_owned(),
+        zipfile: reseed.zipfile.trim().to_owned(),
+        urls: split_list(&reseed.urls),
+        follow_redirect: reseed.followredirect,
+    })
+}
+
+/// Разбивает список i2pd (`a,b,c`) на непустые элементы.
+fn split_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 pub fn expand_tilde(raw: &str, home: Option<&str>) -> Result<PathBuf, Error> {
     if raw == "~" || raw.starts_with("~/") {
         let Some(home) = home else {

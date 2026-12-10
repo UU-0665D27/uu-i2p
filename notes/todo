@@ -2473,15 +2473,67 @@ i2pd 3.0.0-272 (`bandwidth = X`, SSU2 127.0.0.1:12355): наш роутер
 Не сделано: reseed (SU3), `router.info` при старте не переиспользуется,
 нулевые туннели.
 
+35. **Reseed: SU3/ZIP, подпись и HTTPS-опрос серверов.**
+
+`reseed` повторяет `Reseeder` (`libi2pd/Reseed.cpp`) и разбит на чистые
+парсеры и оркестрацию:
+
+- `src/su3.rs` — заголовок, лимит 128 МБ, типы (zip/3), подпись
+  `RSA-SHA512-4096` как сырое `s^e mod n` с `e = 65537` и сравнением по
+  правому краю (`Reseed.cpp:213-336`);
+- `src/reseed_zip.rs` — локальные заголовки, stored/deflate, CRC только
+  для deflate, data descriptor, `compressedSize + 4`, побайтовый поиск
+  `PK\x07\x08`, размер файла 64 МБ, имя < 255 (`Reseed.cpp:350-533`);
+- `src/reseed_http.rs` — инкрементальный разбор ответа (Content-Length,
+  chunked, EOF) с лимитом 129 МБ; используется `https.rs`;
+- `src/reseed.rs` — `Bootstrap` (`reseed.file` → URL/файл → SU3, иначе
+  `reseed.zipfile`, иначе 10 попыток по 30 с с бюджетом 180 с), загрузка
+  PEM-сертификатов (`x509-parser`: CN издателя + RSA-модуль 512 байт),
+  вставка RI и очистка netDb, если больше половины старше 270 ч
+  («Mammoth's shit», `Reseed.cpp:494-512`);
+- `src/reseed/https.rs` — TLS без проверки сертификата (`verify_none`,
+  `Reseed.cpp:630`), полный URL в request-target, `User-Agent:
+  Wget/1.11.4`, редиректы 301/302/307 при `reseed.followredirect`.
+
+`RouterContext::add_reseeded_router_info` применяет те же правила
+времени, что `handle_database_store` (не из будущего, не старше
+`NETDB_MAX_EXPIRATION_TIMEOUT`). `common` после `load_netdb` вызывает
+reseed при `RI < reseed.threshold` **или** `floodfills < 5` **или** нет
+пригодного пира (`NetDb::Start`, `NetDb.cpp:69-75`). Конфиг читает
+`[reseed]` (дефолтный список 19 URL — дословно `Config.cpp:266-302`) и
+`[meshnets]`; `reseed.proxy` и `meshnets.yggdrasil = true` отвергаются
+как `Unsupported`, а не игнорируются.
+
+Тесты: `tests/su3.rs` (8: заголовок, magic/типы/лимиты/обрезка,
+подпись настоящим тестовым RSA-ключом), `tests/reseed_zip.rs` (8:
+stored/deflate/CRC/data descriptor/лимиты/ранний останов),
+`tests/reseed.rs` (10: пороги, подсчёт, очистка, сертификат, локальный
+ZIP, пустой список URL), `tests/reseed_http.rs` (7: куски ответа,
+Content-Length, chunked, EOF), `tests/conf.rs` (+3: дефолты `[reseed]`,
+разбор секции, отказ `proxy`/Yggdrasil).
+
+Фаззеры: `Su3` — 1 907 347 исполнений (2322 новых пути, 45 с),
+`ReseedZip` — 652 083 (4851), `ReseedHttp` — эмуляция ответа сервера
+кусками: 682 465 (3470, 90 с). Инварианты: лимиты заголовка/файлов,
+stored без CRC, `report.added <= files`, очистка обнуляет `added`,
+при `verify = true` и пустой таблице сертификатов не принимается ни
+один RI. Артефактов нет.
+
+Не сделано: `reseed.proxy`, Yggdrasil (`reseed.yggurls`/`meshnets`),
+live-проверка скачивания с настоящего reseed-сервера, истечение RI в
+netDb.
+
 ## Грепы следующей итерации
 
 ```sh
-grep -n "Reseed::Bootstrap\|LoadSU3File\|ReseedFromFile\|reseed\." -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Reseed.cpp
-grep -n "reseed\." -A3 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Config.cpp
-grep -n "NetDb::Reseed\|ReseedFromFloodfill\|LoadRouterInfo" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
-grep -n "struct Store\|fn load_into\|fn sync\|fn reject_reason" -A15 src/netdb_store.rs
-grep -n "with_netdb_store\|sync_netdb\|NETDB_MIN_PERSIST_INTERVAL" -A10 src/router.rs
-grep -n "load_netdb\|save_router_info\|ROUTER_INFO" -A10 src/bin/common/main.rs
-grep -n "exploratory\|enable_tunnel_pool\|manage_tunnels" -A10 src/bin/common/main.rs src/router_context.rs
-grep -n "fn manage\|fn create_tunnels\|fn expire" -A20 src/tunnel_pool.rs
+# reseed: что сверять при доработках и live-проверке
+grep -n "ProcessSU3Stream\|ProcessZIPStream\|FindZipDataDescriptor\|LoadCertificate\|HttpsRequest\|ReseedRequest" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Reseed.cpp
+grep -n "reseed\.\|meshnets\." -A3 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Config.cpp
+grep -n "fn parse\|fn verify_rsa_sha512\|MAX_RESEED" -A20 src/su3.rs
+grep -n "fn parse_zip_stream\|fn process_entry\|data_descriptor" -A20 src/reseed_zip.rs
+grep -n "fn bootstrap\|fn process_zip\|fn process_su3\|fn maybe_clear" -A25 src/reseed.rs
+grep -n "fn feed\|fn finish\|decode_chunked" -A20 src/reseed_http.rs
+grep -n "reseed_if_needed\|needs_reseed" -A15 src/bin/common/main.rs src/reseed.rs
+# истечение RI в netDb (следующий шаг)
+grep -n "SaveUpdated\|NETDB_MAX_EXPIRATION_TIMEOUT\|expire" -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
 ```

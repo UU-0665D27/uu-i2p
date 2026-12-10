@@ -435,3 +435,87 @@ quantity = -1
     assert_eq!(config.exploratory.outbound_hops, 2);
     assert_eq!(config.exploratory.outbound_count, 3);
 }
+
+#[test]
+fn reseed_defaults_match_i2pd() {
+    let config = Settings::load("", &[])
+        .expect("дефолты")
+        .resolve()
+        .expect("валидно");
+    assert!(!config.reseed.verify);
+    assert_eq!(config.reseed.threshold, 25);
+    assert_eq!(config.reseed.file, "");
+    assert_eq!(config.reseed.zipfile, "");
+    assert!(!config.reseed.follow_redirect);
+    assert_eq!(config.reseed.urls.len(), 19);
+    assert_eq!(config.reseed.urls[0], "https://reseed2.i2p.net/");
+    assert_eq!(
+        config.reseed.urls[18],
+        "https://waw01.i2p-reseed.hosted-by-skhron.eu/"
+    );
+    assert!(
+        config
+            .reseed
+            .urls
+            .iter()
+            .all(|url| url.starts_with("https://"))
+    );
+}
+
+#[test]
+fn parses_reseed_section() {
+    let text = "
+[reseed]
+verify = true
+threshold = 10
+file = /tmp/reseed.su3
+zipfile = /tmp/reseed.zip
+followredirect = true
+urls = https://a.example/ , https://b.example/,,
+";
+    let config = Settings::load(text, &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert!(config.reseed.verify);
+    assert_eq!(config.reseed.threshold, 10);
+    assert_eq!(config.reseed.file, "/tmp/reseed.su3");
+    assert_eq!(config.reseed.zipfile, "/tmp/reseed.zip");
+    assert!(config.reseed.follow_redirect);
+    assert_eq!(
+        config.reseed.urls,
+        vec![
+            "https://a.example/".to_owned(),
+            "https://b.example/".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn unsupported_reseed_features_are_rejected() {
+    // `reseed.proxy` — HTTP CONNECT/SOCKS5 — ещё не реализован, а
+    // `meshnets.yggdrasil` требует транспорта, которого у нас нет.
+    let proxy = Settings::load("[reseed]\nproxy = socks5://127.0.0.1:9050", &[])
+        .expect("разбор")
+        .resolve()
+        .expect_err("прокси не поддержан");
+    assert!(matches!(
+        proxy,
+        Error::Unsupported {
+            key: "reseed.proxy",
+            ..
+        }
+    ));
+
+    let yggdrasil = Settings::load("[meshnets]\nyggdrasil = true", &[])
+        .expect("разбор")
+        .resolve()
+        .expect_err("Yggdrasil не поддержан");
+    assert!(matches!(
+        yggdrasil,
+        Error::Unsupported {
+            key: "meshnets.yggdrasil",
+            ..
+        }
+    ));
+}

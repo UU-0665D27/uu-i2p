@@ -68,3 +68,24 @@ path = "fuzz_targets/TunnelPool.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "Su3"
+path = "fuzz_targets/Su3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ReseedZip"
+path = "fuzz_targets/ReseedZip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ReseedHttp"
+path = "fuzz_targets/ReseedHttp.rs"
+test = false
+doc = false
+bench = false

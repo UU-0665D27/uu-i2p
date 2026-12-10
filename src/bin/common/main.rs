@@ -24,8 +24,8 @@
 //! - ключи destination'а эфемерные: `b32` меняется после перезапуска;
 //! - `router.info` не переиспользуется: caps/floodfill берутся из
 //!   конфигурации, а не из прошлого запуска;
-//! - reseed не реализован: пустой `netDb` не пополняется сам, пока
-//!   роутер ни с кем не соединился;
+//! - `reseed.proxy` и `meshnets.yggdrasil` не поддержаны (конфиг
+//!   отвергает непустые значения);
 //! - постквантовые версии транспортов не поддерживаются.
 
 mod conf;
@@ -47,6 +47,8 @@ use tracing_subscriber::{EnvFilter, fmt};
 use uu_i2p::{
     AppConfig, BanList, I2PPrivateKeys, I2PX25519Keys, NetDbStore, Ntcp2Local, Ntcp2Transport,
     Router, RouterApp, RouterConfig, RouterContext, Ssu2Local, Ssu2Pool, TunnelPoolConfig,
+    reseed::{self, HttpsReseedSource},
+    router::SystemClock,
 };
 
 /// Корень ошибок бинарника: всё, что умеет `Display`.
@@ -237,6 +239,7 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
     info!(ident = %own.to_base64(), "common: собран RouterInfo");
     save_router_info(datadir, &own_ri);
     let netdb_store = load_netdb(&mut context, datadir, i32::from(config.net_id));
+    reseed_if_needed(&mut context, config, datadir).await?;
 
     // `Tunnels::ManageTunnels` (`Tunnel.cpp:990-1003`): exploratory-пул
     // с размерами `exploratory.*` (разброс 0). Его сборка — первые
@@ -295,12 +298,77 @@ fn save_router_info(datadir: &Path, own_ri: &[u8]) {
     }
 }
 
+/// Делает reseed, если netDb пуст/мал или не с кем соединиться
+/// (`NetDb::Start`, `NetDb.cpp:69-75`).
+///
+/// Условия i2pd: RI меньше `reseed.threshold` **или** флудфиллов меньше
+/// [`reseed::NETDB_MIN_FLOODFILLS`], либо нет ни одного пригодного
+/// роутера (`!GetRandomRouter (own, false, false, false)`).
+async fn reseed_if_needed(
+    context: &mut RouterContext,
+    config: &conf::Config,
+    datadir: &Path,
+) -> Result<(), BoxError> {
+    let own = *context.own_ident_hash();
+    let routers = context.netdb().len();
+    let floodfills = context.netdb().floodfills().count();
+    let has_usable_peer = context.netdb().iter().any(|(ident, ri)| {
+        *ident != own && context.netdb().is_reachable(ri) && ri.has_valid_addresses()
+    });
+    if !reseed::needs_reseed(&config.reseed, routers, floodfills, has_usable_peer) {
+        info!(
+            routers,
+            floodfills, "common: netDb достаточен, reseed не нужен"
+        );
+        return Ok(());
+    }
+    info!(
+        routers,
+        floodfills,
+        threshold = config.reseed.threshold,
+        verify = config.reseed.verify,
+        "common: нужен reseed"
+    );
+    let certificates = if config.reseed.verify {
+        // `fs::GetCertsDir()/reseed` — у нас `datadir/certificates/reseed`.
+        let dir = datadir.join("certificates/reseed");
+        match reseed::load_certificates(&dir) {
+            Ok(keys) => keys,
+            Err(error) => {
+                warn!(dir = %dir.display(), %error, "common: сертификаты reseed не загружены");
+                reseed::ReseedCertificates::default()
+            }
+        }
+    } else {
+        reseed::ReseedCertificates::default()
+    };
+    let source = HttpsReseedSource::new();
+    let report = reseed::bootstrap(
+        &config.reseed,
+        &certificates,
+        &source,
+        context,
+        &SystemClock,
+    )
+    .await;
+    info!(
+        added = report.added,
+        files = report.files,
+        cleared = report.cleared,
+        "common: reseed завершён"
+    );
+    if report.added == 0 {
+        warn!("common: reseed не добавил ни одного RI");
+    }
+    Ok(())
+}
+
 /// Загружает netDb с диска до запуска транспортов (`NetDb::Load`,
 /// `NetDb.cpp:625`).
 ///
 /// Свой RI в хранилище не лежит — его отсекает
-/// [`NetDbStore::load_into`]. Сеть без единого RI бесполезна: reseed
-/// пока не реализован, о чём пишем `warn!`.
+/// [`NetDbStore::load_into`]. Сеть без единого RI бесполезна, поэтому
+/// вызывающий следом решает, нужен ли reseed.
 fn load_netdb(context: &mut RouterContext, datadir: &Path, net_id: i32) -> NetDbStore {
     let own = *context.own_ident_hash();
     let mut store = NetDbStore::new(datadir);
@@ -318,9 +386,7 @@ fn load_netdb(context: &mut RouterContext, datadir: &Path, net_id: i32) -> NetDb
         "common: netDb загружен"
     );
     if loaded.routers.is_empty() {
-        warn!(
-            "common: netDb пуст — роутер не с кем говорить (reseed не реализован, см. notes/todo)"
-        );
+        warn!("common: netDb пуст — роутер пока не с кем говорить");
     }
     store
 }

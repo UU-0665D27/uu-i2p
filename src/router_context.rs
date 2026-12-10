@@ -2272,6 +2272,42 @@ impl RouterContext {
         })
     }
 
+    /// Вставляет `RouterInfo`, пришедший из reseed'а
+    /// (`NetDb::AddRouterInfo (ident, buf, len)`, `NetDb.cpp:306-348`).
+    ///
+    /// Отличия от [`Self::handle_database_store`] только в источнике:
+    /// здесь нет `DatabaseStore`-обёртки и `key`, но остаются те же
+    /// правила времени (RI не из будущего и не старше
+    /// [`NETDB_MAX_EXPIRATION_TIMEOUT`]; при обновлении RI из будущего
+    /// запись удаляется) и достижимости ([`NetDb::add_router_info`]).
+    ///
+    /// Возвращает флаг `updated` из i2pd: `true`, если запись добавлена
+    /// или заменена более свежей.
+    pub fn add_reseeded_router_info(&mut self, bytes: &[u8], now_ms: u64) -> bool {
+        let Ok(ri) = FullRouterInfo::from_buffer(bytes) else {
+            debug!("add_reseeded_router_info: RouterInfo не разобран");
+            return false;
+        };
+        let ident = *ri.ident_hash();
+        let timestamp = ri.body().timestamp;
+        let existed_before = self.netdb.contains(&ident);
+        if !existed_before && !Self::ri_timestamp_is_sane(timestamp, now_ms) {
+            debug!(
+                ident = %ident.to_base64(),
+                timestamp,
+                now_ms,
+                "add_reseeded_router_info: RouterInfo по времени не годится"
+            );
+            return false;
+        }
+        let outcome = self.netdb.add_router_info(ri);
+        if outcome == InsertOutcome::Updated && Self::ri_is_from_future(timestamp, now_ms) {
+            self.netdb.remove(&ident);
+            return false;
+        }
+        outcome.is_changed()
+    }
+
     /// `timestamp` RI ушёл в будущее дальше допуска.
     ///
     /// i2pd `NetDb.cpp:317`: `now + NETDB_EXPIRATION_TIMEOUT_THRESHOLD >
@@ -3078,6 +3114,28 @@ impl std::fmt::Debug for RouterContext {
             .field("netdb_size", &self.netdb.len())
             .field("ecies_sessions", &self.ecies.session_count())
             .finish_non_exhaustive()
+    }
+}
+
+/// Приёмник RI из reseed'а (`netdb.AddRouterInfo`, `NetDb.cpp:306-348`).
+impl crate::reseed::ReseedTarget for RouterContext {
+    fn add_router_info(&mut self, bytes: &[u8], now_ms: u64) -> bool {
+        self.add_reseeded_router_info(bytes, now_ms)
+    }
+
+    fn router_timestamps(&self) -> Vec<u64> {
+        self.netdb
+            .iter()
+            .map(|(_, ri)| ri.body().timestamp)
+            .collect()
+    }
+
+    fn floodfill_count(&self) -> usize {
+        self.netdb.floodfills().count()
+    }
+
+    fn clear_router_infos(&mut self) {
+        self.netdb.clear();
     }
 }
 
