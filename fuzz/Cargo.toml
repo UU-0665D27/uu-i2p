@@ -61,3 +61,10 @@ path = "fuzz_targets/NetDbStore.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "TunnelPool"
+path = "fuzz_targets/TunnelPool.rs"
+test = false
+doc = false
+bench = false

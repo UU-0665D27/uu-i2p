@@ -46,7 +46,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use uu_i2p::{
     AppConfig, BanList, I2PPrivateKeys, I2PX25519Keys, NetDbStore, Ntcp2Local, Ntcp2Transport,
-    Router, RouterApp, RouterConfig, RouterContext, Ssu2Local, Ssu2Pool,
+    Router, RouterApp, RouterConfig, RouterContext, Ssu2Local, Ssu2Pool, TunnelPoolConfig,
 };
 
 /// Корень ошибок бинарника: всё, что умеет `Display`.
@@ -237,6 +237,20 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
     info!(ident = %own.to_base64(), "common: собран RouterInfo");
     save_router_info(datadir, &own_ri);
     let netdb_store = load_netdb(&mut context, datadir, i32::from(config.net_id));
+
+    // `Tunnels::ManageTunnels` (`Tunnel.cpp:990-1003`): exploratory-пул
+    // с размерами `exploratory.*` (разброс 0). Его сборка — первые
+    // исходящие соединения роутера: хопы выбираются из netDb.
+    let mut exploratory = TunnelPoolConfig::new(
+        config.exploratory.inbound_hops,
+        config.exploratory.outbound_hops,
+        config.exploratory.inbound_count,
+        config.exploratory.outbound_count,
+        0,
+        0,
+    );
+    exploratory.set_exploratory(true);
+    context.enable_tunnel_pool(exploratory);
 
     let mut router = Router::new(context);
 

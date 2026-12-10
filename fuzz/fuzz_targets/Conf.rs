@@ -33,6 +33,7 @@ fn check(text: &str) {
     let ssu2_version = settings.ssu2.version;
     let ntcp2_version = settings.ntcp2.version;
     let raw_interval = settings.persist.netdbinterval;
+    let raw_exploratory = settings.exploratory;
     let Ok(config) = settings.resolve() else {
         return;
     };
@@ -49,6 +50,19 @@ fn check(text: &str) {
     assert_eq!(config.netdb_interval, Duration::from_secs(expected));
     assert!(config.netdb_interval >= Duration::from_secs(conf::MIN_NETDB_INTERVAL_SECS));
     assert!(config.netdb_interval <= Duration::from_secs(conf::MAX_NETDB_INTERVAL_SECS));
+
+    // i2pd передаёт `exploratory.*` как `int`, мы снизу упираем в 0
+    // (`Tunnel.cpp:995-999`).
+    let expected = |value: i32| usize::try_from(value.max(0)).expect("неотрицательно");
+    assert_eq!(
+        config.exploratory,
+        conf::ExploratoryConfig {
+            inbound_hops: expected(raw_exploratory.inbound.length),
+            outbound_hops: expected(raw_exploratory.outbound.length),
+            inbound_count: expected(raw_exploratory.inbound.quantity),
+            outbound_count: expected(raw_exploratory.outbound.quantity),
+        }
+    );
 
     assert_eq!(
         config.transport_port(config.ssu2),

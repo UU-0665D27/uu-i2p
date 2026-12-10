@@ -12,6 +12,9 @@
 //!
 //! - конфигурацию (`TunnelPool::TunnelPool`): число хопов, число
 //!   туннелей, `variance` и его клампы (`ClampVariance`);
+//! - признак exploratory-пула (`TunnelPool::IsExploratory`): при выборе
+//!   хопов i2pd передаёт `clientTunnel = false`, поэтому средняя
+//!   загрузка (`D`) не отбрасывается (`NetDb.cpp:1195`);
 //! - выбор пути (`SelectPeers`/`StandardSelectPeers`/`SelectExplicitPeers`)
 //!   через шов [`TunnelPeerSelector`];
 //! - создание не более [`TUNNEL_POOL_MAX_NUM_BUILD_REQUESTS`] туннелей
@@ -203,6 +206,7 @@ pub struct TunnelPoolConfig {
     outbound_variance: i32,
     explicit_peers: Vec<IdentHash>,
     high_bandwidth: bool,
+    exploratory: bool,
 }
 
 impl TunnelPoolConfig {
@@ -225,6 +229,7 @@ impl TunnelPoolConfig {
             outbound_variance,
             explicit_peers: Vec::new(),
             high_bandwidth: false,
+            exploratory: false,
         };
         config.clamp_variance();
         config
@@ -263,6 +268,22 @@ impl TunnelPoolConfig {
     #[must_use]
     pub const fn high_bandwidth(&self) -> bool {
         self.high_bandwidth
+    }
+
+    /// Exploratory-пул (`TunnelPool::IsExploratory`,
+    /// `TunnelPool.cpp:569-572`).
+    ///
+    /// Влияет только на выбор хопов: i2pd зовёт `GetRandomRouter` с
+    /// `clientTunnel = false`, поэтому средняя загрузка (`D`) не
+    /// отбрасывается (`NetDb.cpp:1195`).
+    pub const fn set_exploratory(&mut self, exploratory: bool) {
+        self.exploratory = exploratory;
+    }
+
+    /// Exploratory-пул?
+    #[must_use]
+    pub const fn exploratory(&self) -> bool {
+        self.exploratory
     }
 
     /// Хопов у входящего туннеля (без variance).

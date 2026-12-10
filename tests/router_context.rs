@@ -13,7 +13,7 @@ use uu_i2p::{
     netdb_requests::SendAction,
     private_keys::I2PPrivateKeys,
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
-    router_info_address::I2PAddress,
+    router_info_address::{I2PAddress, SsuExt, TransportStyle, caps as addr_caps},
     short_tunnel_build::ShortTunnelBuildBody,
     timestamp::date_string,
     tunnel_config::TunnelHopConfig,
@@ -1813,6 +1813,53 @@ fn manage_tunnels_without_pool_is_empty() {
     let result = ctx.manage_tunnels(1_700_000_000, 1_700_000_000_000);
     assert_eq!(result.builds.len(), 0);
     assert_eq!(result.expired.len(), 0);
+}
+
+/// Чужой RI с опубликованным SSU2-адресом и заданными caps.
+fn foreign_ssu2_ri(caps: &[u8]) -> FullRouterInfo {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let body = RouterInfo::builder()
+        .timestamp(1_700_000_000)
+        .caps(RouterInfoCaps::parse(caps))
+        .version(971)
+        .net_id(2)
+        .add_address(I2PAddress {
+            transport_style: TransportStyle::Ssu2,
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            s: I2PTag::from_array([0x44; 32]),
+            i: I2PTag::from_array([0x45; 32]),
+            v: 2,
+            port: 9100,
+            date: 0,
+            caps: addr_caps::V4,
+            published: true,
+            ssu: Some(SsuExt::new()),
+        })
+        .build();
+    FullRouterInfo::from_keys(&keys, body).expect("ri")
+}
+
+/// Exploratory-пул берёт хоп со средней загрузкой (`D`), обычный —
+/// нет: `NetDb::GetRandomRouter` получает `clientTunnel = false` для
+/// exploratory (`TunnelPool.cpp:577-587`, `NetDb.cpp:1195`).
+#[test]
+fn exploratory_pool_allows_medium_congestion() {
+    let mut exploratory = published_ssu2_ctx();
+    exploratory.netdb_mut().insert(foreign_ssu2_ri(b"PD"));
+    let mut config = TunnelPoolConfig::new(1, 1, 1, 1, 0, 0);
+    config.set_exploratory(true);
+    exploratory.enable_tunnel_pool(config);
+    let built = exploratory.manage_tunnels(1_700_000_000, 1_700_000_000_000);
+    assert_eq!(built.builds.len(), 1, "exploratory-пул должен взять D-хоп");
+
+    let mut client = published_ssu2_ctx();
+    client.netdb_mut().insert(foreign_ssu2_ri(b"PD"));
+    client.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
+    let skipped = client.manage_tunnels(1_700_000_000, 1_700_000_000_000);
+    assert!(
+        skipped.builds.is_empty(),
+        "клиентский пул не должен брать D-хоп"
+    );
 }
 
 /// Пул строит входящий туннель по RI из netDb; исходящий ждёт

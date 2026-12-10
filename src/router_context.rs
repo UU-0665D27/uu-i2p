@@ -1277,8 +1277,10 @@ impl RouterContext {
             return TunnelManageResult::default();
         };
         let high_bandwidth = pool.config().high_bandwidth();
+        let exploratory = pool.config().exploratory();
         let selector = NetDbPeerSelector::new(&self.netdb, &self.own_ri, now_ms)
-            .with_high_bandwidth(high_bandwidth);
+            .with_high_bandwidth(high_bandwidth)
+            .with_exploratory(exploratory);
         let mut result = pool.manage(now_secs, now_ms, &selector);
 
         let tests = std::mem::take(&mut result.tests);

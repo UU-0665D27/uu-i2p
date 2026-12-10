@@ -69,6 +69,16 @@ fn empty_conf_matches_i2pd_defaults() {
     assert_eq!(config.ntcp2.port, 0);
     // `persist.netdbinterval` в i2pd по умолчанию 60 с.
     assert_eq!(config.netdb_interval, Duration::from_secs(60));
+    // Exploratory-пул: 2 хопа, 3 туннеля в каждую сторону.
+    assert_eq!(
+        config.exploratory,
+        conf::ExploratoryConfig {
+            inbound_hops: 2,
+            outbound_hops: 2,
+            inbound_count: 3,
+            outbound_count: 3,
+        }
+    );
     // У i2pd по умолчанию reservedrange = true, значит loopback не
     // публикуем.
     assert!(!config.allow_reserved_advertise());
@@ -377,4 +387,51 @@ fn netdb_interval_is_clamped_like_netdb_start() {
         .resolve()
         .expect("валидно");
     assert_eq!(config.netdb_interval, Duration::from_secs(15));
+}
+
+#[test]
+fn parses_exploratory_pool() {
+    let text = "
+[exploratory.inbound]
+length = 1
+quantity = 2
+
+[exploratory.outbound]
+length = 4
+quantity = 5
+";
+    let config = Settings::load(text, &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(
+        config.exploratory,
+        conf::ExploratoryConfig {
+            inbound_hops: 1,
+            outbound_hops: 4,
+            inbound_count: 2,
+            outbound_count: 5,
+        }
+    );
+}
+
+#[test]
+fn exploratory_negative_values_are_zero() {
+    // i2pd передаёт `int` в `TunnelPool` и клампит только сверху; у нас
+    // отрицательное число хопов/туннелей упирается в 0 (нулевые
+    // туннели — `TODO(tunnels)`).
+    let text = "
+[exploratory.inbound]
+length = -2
+quantity = -1
+";
+    let config = Settings::load(text, &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(config.exploratory.inbound_hops, 0);
+    assert_eq!(config.exploratory.inbound_count, 0);
+    // Второе направление остаётся дефолтным.
+    assert_eq!(config.exploratory.outbound_hops, 2);
+    assert_eq!(config.exploratory.outbound_count, 3);
 }

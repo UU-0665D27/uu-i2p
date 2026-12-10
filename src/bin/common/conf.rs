@@ -14,6 +14,9 @@
 //!   `logfile`, `loglevel`;
 //! - `[persist]`: `netdbinterval` (секунды, clamp 15..1800 —
 //!   `NetDb::Start`, `NetDb.cpp:87-91`);
+//! - `[exploratory.inbound]`/`[exploratory.outbound]`: `length`,
+//!   `quantity` — exploratory-пул (`Config.cpp:333-337`, дефолты
+//!   2/2 хопа, 3/3 туннеля, разброс 0);
 //! - `[ssu2]`/`[ntcp2]`: `enabled`, `published`, `port`, `version`.
 //!
 //! Правила публикации адресов повторяют `RouterContext::NewRouterInfo`
@@ -71,6 +74,15 @@ pub const MIN_NETDB_INTERVAL_SECS: u64 = 15;
 /// Верхняя граница `persist.netdbinterval`
 /// (`NETDB_MAX_PERSIST_INTERVAL`, `NetDb.hpp:65`), с.
 pub const MAX_NETDB_INTERVAL_SECS: u64 = 30 * 60;
+
+/// Хопов в exploratory-туннеле по умолчанию
+/// (`exploratory.inbound.length`/`outbound.length`, `Config.cpp:333`).
+pub const DEFAULT_EXPLORATORY_LENGTH: i32 = 2;
+
+/// Туннелей в направлении exploratory-пула по умолчанию
+/// (`exploratory.inbound.quantity`/`outbound.quantity`,
+/// `Config.cpp:335`).
+pub const DEFAULT_EXPLORATORY_QUANTITY: i32 = 3;
 
 /// Ошибка конфигурации.
 #[derive(Debug)]
@@ -179,6 +191,8 @@ pub struct Settings {
     pub loglevel: String,
     /// Секция `[persist]`.
     pub persist: Persist,
+    /// Секция `[exploratory]`.
+    pub exploratory: Exploratory,
     /// Секция `[ssu2]`.
     pub ssu2: Transport,
     /// Секция `[ntcp2]`.
@@ -203,6 +217,7 @@ impl Default for Settings {
             logfile: String::new(),
             loglevel: DEFAULT_LOG_LEVEL.to_owned(),
             persist: Persist::default(),
+            exploratory: Exploratory::default(),
             ssu2: Transport::default(),
             ntcp2: Transport::default(),
         }
@@ -293,6 +308,18 @@ impl Settings {
         let max = i32::try_from(MAX_NETDB_INTERVAL_SECS).unwrap_or(i32::MAX);
         let netdb_secs = u64::try_from(self.persist.netdbinterval.clamp(min, max))
             .unwrap_or(MIN_NETDB_INTERVAL_SECS);
+
+        // i2pd передаёт значения как `int` в `TunnelPool`
+        // (`Tunnel.cpp:995-999`), где клампятся только сверху
+        // (`TunnelPool.cpp:47-52`). Отрицательное число хопов у i2pd
+        // даёт пустой список пиров (нулевой туннель, у нас пока
+        // `TODO(tunnels)`), поэтому снизу упираем в 0.
+        let exploratory = ExploratoryConfig {
+            inbound_hops: usize::try_from(self.exploratory.inbound.length.max(0)).unwrap_or(0),
+            outbound_hops: usize::try_from(self.exploratory.outbound.length.max(0)).unwrap_or(0),
+            inbound_count: usize::try_from(self.exploratory.inbound.quantity.max(0)).unwrap_or(0),
+            outbound_count: usize::try_from(self.exploratory.outbound.quantity.max(0)).unwrap_or(0),
+        };
         if !self.ssu2.enabled && !self.ntcp2.enabled {
             return Err(Error::invalid(
                 "ssu2.enabled",
@@ -317,6 +344,7 @@ impl Settings {
             logfile,
             log_level,
             netdb_interval: Duration::from_secs(netdb_secs),
+            exploratory,
             ssu2: TransportConfig {
                 enabled: self.ssu2.enabled,
                 published: self.ssu2.published,
@@ -344,6 +372,49 @@ impl Default for Persist {
     fn default() -> Self {
         Self {
             netdbinterval: i32::try_from(DEFAULT_NETDB_INTERVAL_SECS).unwrap_or(60),
+        }
+    }
+}
+
+/// Exploratory-пул: размеры, которые i2pd передаёт в
+/// `CreateTunnelPool` (`Tunnel.cpp:995-999`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExploratoryConfig {
+    /// Хопов во входящем туннеле.
+    pub inbound_hops: usize,
+    /// Хопов в исходящем туннеле.
+    pub outbound_hops: usize,
+    /// Входящих туннелей.
+    pub inbound_count: usize,
+    /// Исходящих туннелей.
+    pub outbound_count: usize,
+}
+
+/// Секция `[exploratory]`.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct Exploratory {
+    /// `[exploratory.inbound]`.
+    pub inbound: ExploratoryDirection,
+    /// `[exploratory.outbound]`.
+    pub outbound: ExploratoryDirection,
+}
+
+/// `[exploratory.inbound]`/`[exploratory.outbound]`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct ExploratoryDirection {
+    /// `length` — хопов в туннеле.
+    pub length: i32,
+    /// `quantity` — туннелей в направлении.
+    pub quantity: i32,
+}
+
+impl Default for ExploratoryDirection {
+    fn default() -> Self {
+        Self {
+            length: DEFAULT_EXPLORATORY_LENGTH,
+            quantity: DEFAULT_EXPLORATORY_QUANTITY,
         }
     }
 }
@@ -427,6 +498,8 @@ pub struct Config {
     /// Как часто сохранять netDb на диск (clamp 15..1800 с,
     /// `persist.netdbinterval`).
     pub netdb_interval: Duration,
+    /// Exploratory-пул (`exploratory.*`).
+    pub exploratory: ExploratoryConfig,
     /// SSU2.
     pub ssu2: TransportConfig,
     /// NTCP2.

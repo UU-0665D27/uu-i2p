@@ -2434,12 +2434,44 @@ netDb; `Store::sync` пишет изменившиеся RI и удаляет п
 `loaded = 1`, `router.info` записан.
 
 Не сделано: reseed (`reseed.file`/`reseed.zipfile`/`reseed.urls`,
-SU3-подпись), поэтому пустой netDb сам не пополняется; роутер не
-инициирует соединения с известными пирами сам — нет аналога
-`Transports::ConnectToRandomRouters`, так что загруженный netDb пока
-используется только для выбора флудфилла/туннельных пиров; истечение
-RI в netDb (`SaveUpdated` expiration) не реализовано — файлы
-вычищаются только при следующей загрузке по возрасту (180 суток).
+SU3-подпись), поэтому пустой netDb сам не пополняется; истечение RI в
+netDb (`SaveUpdated` expiration) не реализовано — файлы вычищаются
+только при следующей загрузке по возрасту (180 суток).
+
+34. **Exploratory-пул по умолчанию — первые исходящие соединения.**
+
+В текущем i2pd (3.0.0-272) `Transports::ConnectToRandomRouters` уже
+нет: соединения появляются при сборке собственных туннелей. Путь i2pd:
+`Tunnels::ManageTunnels` (`Tunnel.cpp:990-1020`) создаёт exploratory-пул
+с размерами `exploratory.*` (`Config.cpp:333-337`: 2/2 хопа, 3/3
+туннеля), а `TunnelPool::CreateTunnels` → `SelectNextHop` →
+`NetDb::GetRandomRouter` выбирает хопы из netDb.
+
+`common` читает `[exploratory.inbound]`/`[exploratory.outbound]`
+(`length`, `quantity`, дефолты 2/2/3/3), создаёт пул (`exploratory`
+признак добавлен в `TunnelPoolConfig`) и включает его до `Router::new`.
+`RouterContext::manage_tunnels` передаёт признак в
+`NetDbPeerSelector::with_exploratory`, поэтому exploratory-пул берёт
+хоп со средней загрузкой (`D`), а клиентский — нет (`NetDb.cpp:1195`).
+Нулевые туннели (`hops == 0`) по-прежнему `TODO(tunnels)`.
+
+Тесты: `tests/conf.rs` (разбор `[exploratory.*]`, отрицательные
+значения → 0, дефолты), `tests/router_context.rs`
+(`exploratory_pool_allows_medium_congestion`). Фаззер
+`fuzz/fuzz_targets/TunnelPool.rs`: произвольная последовательность
+`manage`/`expire`/`TestTunnels`/`ProcessTunnelTest`/`HandleTunnelData`/
+`handle_reply` с поддельным селектором; инварианты — лимит build'ов на
+тик, пул без туннелей/хопов не строит, `next_*` отдаёт только
+established, повторный `expire` идемпотентен, чужой `tunnel_id` не
+даёт блоков, в далёком будущем всё истекает. Прогон: `TunnelPool` —
+67 262 исполнения (1336 новых путей), `Conf` с `[exploratory.*]` —
+145 366; артефактов нет. Smoke на отдельном
+i2pd 3.0.0-272 (`bandwidth = X`, SSU2 127.0.0.1:12355): наш роутер
+сам подключился по SSU2, построил входящий и исходящий туннели и
+участвовал в чужих — WARN/ERROR нет.
+
+Не сделано: reseed (SU3), `router.info` при старте не переиспользуется,
+нулевые туннели.
 
 ## Грепы следующей итерации
 
@@ -2450,4 +2482,6 @@ grep -n "NetDb::Reseed\|ReseedFromFloodfill\|LoadRouterInfo" -A30 /home/u_uu/Doc
 grep -n "struct Store\|fn load_into\|fn sync\|fn reject_reason" -A15 src/netdb_store.rs
 grep -n "with_netdb_store\|sync_netdb\|NETDB_MIN_PERSIST_INTERVAL" -A10 src/router.rs
 grep -n "load_netdb\|save_router_info\|ROUTER_INFO" -A10 src/bin/common/main.rs
+grep -n "exploratory\|enable_tunnel_pool\|manage_tunnels" -A10 src/bin/common/main.rs src/router_context.rs
+grep -n "fn manage\|fn create_tunnels\|fn expire" -A20 src/tunnel_pool.rs
 ```
