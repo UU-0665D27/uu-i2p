@@ -1,0 +1,77 @@
+#![no_main]
+
+//! Фаззинг разбора i2pd-совместимого `i2pd.conf`
+//! (`src/bin/common/conf.rs`): произвольный текст подаётся в
+//! [`conf::Settings::load`], затем валидные значения — в `resolve`.
+//!
+//! Проверяются не только паники, но и инварианты конфигурации:
+//!
+//! - `load` не падает ни на каком входе (в т.ч. на битом UTF-8 —
+//!   невалидные байты отбрасываются до вызова);
+//! - `resolve` пропускает только версии транспортов
+//!   [`conf::SUPPORTED_PROTOCOL_VERSION`] (постквантовые отвергаются);
+//! - у принятой конфигурации включён хотя бы один транспорт и хотя бы
+//!   одно семейство адресов (`ipv4 || ipv6`);
+//! - порт транспорта — свой, иначе общий (`transport_port`);
+//! - рекламируемый адрес всегда того семейства, которое включено;
+//! - повторный разбор того же текста даёт тот же результат
+//!   (детерминизм, нет скрытого глобального состояния).
+
+#[path = "../../src/bin/common/conf.rs"]
+mod conf;
+
+use libfuzzer_sys::fuzz_target;
+
+fn check(text: &str) {
+    let Ok(settings) = conf::Settings::load(text, &[]) else {
+        return;
+    };
+    let ssu2_version = settings.ssu2.version;
+    let ntcp2_version = settings.ntcp2.version;
+    let Ok(config) = settings.resolve() else {
+        return;
+    };
+
+    assert_eq!(ssu2_version, conf::SUPPORTED_PROTOCOL_VERSION);
+    assert_eq!(ntcp2_version, conf::SUPPORTED_PROTOCOL_VERSION);
+    assert!(config.ipv4 || config.ipv6);
+    assert!(config.ssu2.enabled || config.ntcp2.enabled);
+
+    assert_eq!(
+        config.transport_port(config.ssu2),
+        if config.ssu2.port == 0 {
+            config.port
+        } else {
+            config.ssu2.port
+        }
+    );
+    assert_eq!(
+        config.transport_port(config.ntcp2),
+        if config.ntcp2.port == 0 {
+            config.port
+        } else {
+            config.ntcp2.port
+        }
+    );
+
+    for transport in [config.ssu2, config.ntcp2] {
+        let addr = config.bind_addr(transport);
+        assert_eq!(addr.port(), config.transport_port(transport));
+        assert_eq!(addr.ip(), config.bind_ip());
+        if let Some(ip) = config.advertise(transport) {
+            assert_eq!(ip.is_ipv4(), config.ipv4);
+        }
+    }
+
+    // Идемпотентность: тот же текст — та же конфигурация.
+    let again = conf::Settings::load(text, &[])
+        .expect("повторный разбор")
+        .resolve()
+        .expect("повторное разрешение");
+    assert_eq!(format!("{config:?}"), format!("{again:?}"));
+}
+
+fuzz_target!(|data: &[u8]| {
+    let text = String::from_utf8_lossy(data);
+    check(&text);
+});

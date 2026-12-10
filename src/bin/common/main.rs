@@ -1,0 +1,262 @@
+//! Основной бинарник uu-i2p: роутер + destination приложения.
+//!
+//! Запуск: `cargo run --bin common -- [--conf PATH] [--datadir DIR]
+//! [--set key=value]...`
+//!
+//! Без `--conf` читается `src/bin/common/i2pd.conf` (относительно
+//! текущего каталога); если файла нет — работают дефолты [`conf`],
+//! совпадающие с i2pd. Секции `[ssu2]`/`[ntcp2]` включают транспорты,
+//! `router.info` и netDb между запусками пока не сохраняются — из
+//! `datadir` читаются только ключи (`router.keys`, `ntcp2.keys`,
+//! `ssu2.keys`, см. [`keys`]).
+//!
+//! Сборка повторяет `i2pd` (`daemon/Daemon.cpp`,
+//! `RouterContext::Load`): идентичность из `router.keys`, ключи
+//! транспортов из `datadir`, сокеты по `address4`/`address6` и портам
+//! `[ssu2]`/`[ntcp2]`, один [`BanList`] на SSU2 и NTCP2
+//! (`Transports::m_BanList`). Дальше [`Router::serve`] включает
+//! destination/streaming и уводит роутер в задачу; бинарник ждёт
+//! Ctrl-C.
+//!
+//! ## Ограничения текущей итерации
+//!
+//! - ключи destination'а эфемерные: `b32` меняется после перезапуска;
+//! - SSU2 и NTCP2 используют один static-ключ (см. [`keys`]);
+//! - `router.info` не переиспользуется: caps/floodfill берутся из
+//!   конфигурации, а не из прошлого запуска;
+//! - постквантовые версии транспортов не поддерживаются.
+
+mod conf;
+mod keys;
+
+use std::{
+    error::Error as StdError,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use clap::Parser;
+use tokio::net::{TcpListener, UdpSocket};
+use tracing::{info, warn};
+use tracing_subscriber::{EnvFilter, fmt};
+
+use uu_i2p::{
+    AppConfig, BanList, I2PPrivateKeys, I2PX25519Keys, Ntcp2Local, Ntcp2Transport, Router,
+    RouterApp, RouterConfig, RouterContext, Ssu2Local, Ssu2Pool,
+};
+
+/// Корень ошибок бинарника: всё, что умеет `Display`.
+type BoxError = Box<dyn StdError + Send + Sync>;
+
+/// Конфиг по умолчанию — рядом с исходниками бинарника.
+const DEFAULT_CONF: &str = "src/bin/common/i2pd.conf";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "uu-i2p",
+    version,
+    about = "Роутер uu-i2p (переписывание i2pd на Rust)",
+    long_about = "Читает i2pd-совместимый i2pd.conf, поднимает SSU2/NTCP2 и \
+                  запускает роутер с destination'ом приложения."
+)]
+struct Cli {
+    /// Путь к i2pd.conf (по умолчанию `src/bin/common/i2pd.conf`).
+    #[arg(long, value_name = "PATH")]
+    conf: Option<PathBuf>,
+
+    /// Каталог данных; перекрывает `datadir` из i2pd.conf.
+    #[arg(long, value_name = "DIR")]
+    datadir: Option<PathBuf>,
+
+    /// Перекрыть опцию i2pd.conf, например `--set ssu2.port=12345`.
+    #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+    set: Vec<(String, String)>,
+}
+
+/// `key=value` для `--set`.
+fn parse_set(raw: &str) -> Result<(String, String), String> {
+    let (key, value) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("ожидается key=value, получено {raw:?}"))?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!("пустой ключ в {raw:?}"));
+    }
+    Ok((key.to_owned(), value.trim().to_owned()))
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("common: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), BoxError> {
+    let config = load_config(&cli)?;
+    init_logging(&config)?;
+
+    let datadir = conf::expand_tilde(&config.datadir, std::env::var("HOME").ok().as_deref())?;
+    fs::create_dir_all(&datadir)?;
+    info!(
+        datadir = %datadir.display(),
+        net_id = config.net_id,
+        ipv4 = config.ipv4,
+        ipv6 = config.ipv6,
+        floodfill = config.floodfill,
+        reserved_range = config.reserved_range,
+        "common: конфигурация загружена"
+    );
+
+    let app = start_router(&config, &datadir).await?;
+    info!(b32 = %app.b32(), "common: роутер готов, Ctrl-C — остановка");
+
+    tokio::signal::ctrl_c().await?;
+    info!("common: получен Ctrl-C, останавливаюсь");
+    app.shutdown().await;
+    Ok(())
+}
+
+/// Читает `i2pd.conf`, накладывает CLI и проверяет значения.
+fn load_config(cli: &Cli) -> Result<conf::Config, BoxError> {
+    let mut overrides = cli.set.clone();
+    if let Some(datadir) = &cli.datadir {
+        overrides.push(("datadir".to_owned(), datadir.to_string_lossy().into_owned()));
+    }
+
+    let path = cli
+        .conf
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONF));
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        // Без явного `--conf` отсутствие файла — не ошибка: работают
+        // дефолты. Явно указанный файл обязан читаться.
+        Err(error) if error.kind() == ErrorKind::NotFound && cli.conf.is_none() => None,
+        Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+    };
+
+    let settings = conf::Settings::load(text.as_deref().unwrap_or_default(), &overrides)?;
+    Ok(settings.resolve()?)
+}
+
+/// Инициализирует `tracing` по `log`/`logfile`/`loglevel`.
+///
+/// `RUST_LOG`, если задан, перекрывает `loglevel` — удобно для
+/// отладки, как в примерах.
+fn init_logging(config: &conf::Config) -> Result<(), BoxError> {
+    let filter = std::env::var("RUST_LOG").map_or_else(
+        |_| EnvFilter::new(config.log_level.filter()),
+        EnvFilter::new,
+    );
+    let builder = fmt().with_env_filter(filter).with_target(true);
+    match (config.log, &config.logfile) {
+        (conf::LogTarget::File, Some(path)) => {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            builder.with_writer(Mutex::new(file)).init();
+        }
+        (conf::LogTarget::File, None) => {
+            return Err("i2pd.conf: log = file требует непустой logfile".into());
+        }
+        (conf::LogTarget::Stdout, _) => builder.init(),
+    }
+    Ok(())
+}
+
+/// Поднимает сокеты, собирает конфиг роутера и отдаёт его приложению.
+async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp, BoxError> {
+    let router_keys = keys::load_or_create_router(datadir)?;
+    let ntcp2_keys = keys::load_or_create_ntcp2(datadir)?;
+    let ssu2_keys = if config.ssu2.enabled {
+        Some(keys::load_or_create_ssu2(datadir)?)
+    } else {
+        None
+    };
+    if let Some(ssu2) = &ssu2_keys
+        && ssu2.public() != ntcp2_keys.public()
+    {
+        warn!(
+            "keys: static-ключ ssu2.keys отличается от ntcp2.keys; используем ntcp2.keys для обоих транспортов"
+        );
+    }
+
+    let ssu2_socket = if config.ssu2.enabled {
+        let socket = UdpSocket::bind(config.bind_addr(config.ssu2)).await?;
+        info!(addr = %socket.local_addr()?, "common: SSU2 слушает UDP");
+        Some(socket)
+    } else {
+        None
+    };
+    let ntcp2_listener = if config.ntcp2.enabled {
+        let listener = TcpListener::bind(config.bind_addr(config.ntcp2)).await?;
+        info!(addr = %listener.local_addr()?, "common: NTCP2 слушает TCP");
+        Some(listener)
+    } else {
+        None
+    };
+
+    let static_keys = I2PX25519Keys::from_private(ntcp2_keys.private(), Some(ntcp2_keys.public()));
+    let mut builder = RouterConfig::builder()
+        .keys(router_keys.clone())
+        .ntcp2_keys(static_keys, ntcp2_keys.iv())
+        .net_id(config.net_id)
+        .floodfill(config.floodfill)
+        .allow_reserved_advertise(config.allow_reserved_advertise());
+    if let (Some(socket), Some(ssu2)) = (&ssu2_socket, &ssu2_keys) {
+        let addr = socket.local_addr()?;
+        builder = builder.ssu2_intro_key(ssu2.intro());
+        builder = match config.advertise(config.ssu2) {
+            Some(ip) => builder.listen_ssu2_published(addr, ip),
+            None => builder.listen_ssu2_unpublished(addr),
+        };
+    }
+    if let Some(listener) = &ntcp2_listener {
+        let addr = listener.local_addr()?;
+        builder = match config.advertise(config.ntcp2) {
+            Some(ip) => builder.listen_published(addr, ip),
+            None => builder.listen_unpublished(addr),
+        };
+    }
+    let router_config = builder.build()?;
+
+    let mut router = Router::new(RouterContext::new(router_config)?);
+    let own = *router.context().own_ident_hash();
+    let own_ri = router.context().own_ri().to_buffer()?;
+    info!(ident = %own.to_base64(), "common: собран RouterInfo");
+
+    // Один список банов на SSU2 и NTCP2, как `Transports::m_BanList`.
+    let ban = Arc::new(BanList::new());
+    if let Some(socket) = ssu2_socket {
+        let local =
+            Ssu2Local::from_router_config(router.context().config(), uu_i2p::timestamp::now_ms())?
+                .with_private_keys(router_keys);
+        router.attach(Arc::new(Ssu2Pool::with_socket_and_ban(
+            socket,
+            local,
+            Arc::clone(&ban),
+        )?))?;
+    }
+    if let Some(listener) = ntcp2_listener {
+        let local = Ntcp2Local::from_config(router.context().config(), own_ri)?;
+        let transport = Arc::new(Ntcp2Transport::with_local_and_ban(local, ban));
+        transport.listen(listener)?;
+        router.attach(transport)?;
+    }
+
+    // Ключи destination'а пока эфемерные: b32 меняется после
+    // перезапуска. `// TODO(destination-keys)`: файл в `datadir`, как
+    // `*.dat` у i2pd-клиентов.
+    warn!("common: ключи destination'а эфемерные, b32 изменится после перезапуска");
+    let destination_keys = I2PPrivateKeys::generate_default()?;
+    Ok(router.serve(&AppConfig::new(destination_keys))?)
+}

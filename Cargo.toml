@@ -34,6 +34,12 @@ time = "0.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
+# Основной бинарник (`src/bin/common`): CLI и i2pd-совместимый
+# `i2pd.conf`. В библиотеке не используются.
+clap = { version = "4.6", features = ["derive"] }
+config = { version = "0.15", default-features = false, features = ["ini"] }
+serde = { version = "1.0", features = ["derive"] }
+
 [lints.clippy]
 all="deny"
 pedantic="deny"

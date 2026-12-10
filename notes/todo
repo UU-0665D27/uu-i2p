@@ -2328,3 +2328,70 @@ grep -n "m_LocalPort\|Accept" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streami
 grep -rn "RouterConfigBuilder\|ListenEndpoint\|RouterConfig::builder" src examples src/bin
 grep -n "struct Ssu2Pool\|fn start_connect\|by_endpoint" src/ssu2_pool.rs
 ```
+
+31. **Основной бинарник: i2pd-совместимый конфиг, ключи, сборка роутера.**
+
+31.1 `src/bin/common/conf.rs` — `i2pd.conf` тем же INI-форматом, что
+`boost::program_options::parse_config_file` (`Config.cpp:497`):
+`[section]`, `key = value`, `#`-комментарии. Разбор — `serde` поверх
+`config` (`rust-ini`), поэтому имена полей `Settings` совпадают с
+опциями i2pd. Дефолты — из `Config.cpp:26-120` (`netid=2`,
+`host=""`, `nat=true`, `port=0`, `ipv4=true`, `ipv6=false`,
+`reservedrange=true`, `log/loglevel`), версия транспорта — 2
+(в PQ-сборке i2pd 4, у нас `Unsupported`). Публикация адреса повторяет
+`RouterContext::NewRouterInfo` (`RouterContext.cpp:100-200`):
+`nat=false` → `address4`, иначе `host`; порт — свой
+`[ssu2]/[ntcp2] port`, иначе общий `port`.
+
+Осознанные отличия (описаны в модуль-доках): неизвестные ключи
+игнорируются (boost бросает `unknown_option` — настоящий `i2pd.conf`
+иначе нечитаем), повтор ключа — последнее значение (boost —
+`multiple_occurrences`), `--set key=value` перекрывает файл,
+`log=syslog` и версии 3/4/5 — `Unsupported`.
+
+31.2 `src/bin/common/keys.rs` — раскладка `datadir` как
+`RouterContext::Load`/`NewNTCP2Keys`/`NewSSU2Keys`
+(`RouterContext.h:31-90`): `router.keys` = identity (391) + crypto
+private (32) + signing private (32) = 455, `ntcp2.keys` = 32+32+16 = 80,
+`ssu2.keys` = 32+32+32 = 96. Секреты пишутся с правами `0600`.
+Битые `ntcp2.keys`/`ssu2.keys` пересоздаются (как i2pd), битый
+`router.keys` — ошибка запуска: личность не затирается.
+
+31.3 `src/bin/common/main.rs` — `clap` (`--conf`, `--datadir`,
+`--set key=value`), `tracing` по `log`/`logfile`/`loglevel`
+(`RUST_LOG` приоритетнее), ключи из `datadir`, сокеты по
+`bind_addr`, один `BanList` на SSU2+NTCP2 (`Transports::m_BanList`),
+`Ssu2Local::with_private_keys` + `Ntcp2Local::from_config`,
+`Router::serve(&AppConfig::new(...))`, остановка по Ctrl-C.
+`src/bin/common/i2pd.conf` — образец файла.
+
+Ограничения: SSU2 и NTCP2 делят один static-ключ (`RouterConfig`
+хранит один `ntcp2_static`), ключи destination'а эфемерные,
+`router.info`/netDb между запусками не сохраняются.
+
+31.4 Тесты и фаззинг: `tests/conf.rs` (14 тестов: дефолты, разбор,
+CLI-перекрытия, ошибки, адресация, `~`), `tests/keys.rs` (10 тестов:
+roundtrip, длины, права 0600, пересоздание битых ключей, сохранение
+личности). Фаззинг-цели `fuzz/fuzz_targets/Conf.rs` (инварианты
+конфигурации: версия 2, `ipv4 || ipv6`, порт транспорта, семейство
+рекламируемого адреса, детерминизм) и `Keys.rs` (длины, roundtrip
+`parse`↔`to_bytes`, стабильность `router.keys` при пере-сериализации).
+Прогон: `Conf` — 312 554 исполнения, `Keys` — 3 323 631, артефактов
+нет; `new_units_added` 6275/980.
+
+Осталось: раздельные static-ключи SSU2/NTCP2 в `RouterConfig`,
+постоянные ключи destination'а (`*.dat` в `datadir`), сохранение
+`router.info`, `log=syslog`, выбор случайного порта как
+`SelectRandomPort` (сейчас ОС).
+
+## Грепы следующей итерации
+
+```sh
+grep -n "mod conf\|mod keys\|load_config\|start_router" src/bin/common/main.rs
+grep -n "struct Settings\|struct Config\|fn resolve\|fn advertise\|fn bind_addr" -A25 src/bin/common/conf.rs
+grep -n "struct Ntcp2Keys\|struct Ssu2Keys\|load_or_create" -A20 src/bin/common/keys.rs
+grep -n "ntcp2_static\|ssu2_intro_key\|fn ntcp2_keys" -A10 src/config.rs
+grep -n "NewNTCP2Keys\|NewSSU2Keys\|LoadPrivateKeys\|router.keys" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "SelectRandomPort" -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -rn "TODO(destination-keys)\|TODO(keys)" src
+```

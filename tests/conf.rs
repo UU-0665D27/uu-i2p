@@ -1,0 +1,354 @@
+//! Тесты разбора `i2pd.conf` (`src/bin/common/conf.rs`) без I/O.
+//!
+//! Модуль бинарника подключается через `#[path]`, поэтому те же
+//! функции проверяются здесь и фаззером `fuzz/fuzz_targets/Conf.rs`.
+
+#[path = "../src/bin/common/conf.rs"]
+mod conf;
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
+
+use conf::{Error, LogLevel, LogTarget, Settings, expand_tilde};
+
+const SAMPLE: &str = r"
+# комментарий
+datadir = /var/lib/uu-i2p
+netid = 3
+floodfill = true
+reservedrange = false
+nat = false
+ipv4 = true
+ipv6 = false
+host = 198.51.100.10
+address4 = 10.0.0.1
+port = 2827
+log = file
+logfile = /tmp/uu-i2p.log
+loglevel = debug
+
+[ssu2]
+enabled = true
+published = false
+port = 12345
+version = 2
+
+[ntcp2]
+enabled = true
+published = true
+port = 0
+version = 2
+";
+
+#[test]
+fn empty_conf_matches_i2pd_defaults() {
+    let config = Settings::load("", &[])
+        .expect("пустой файл разбирается")
+        .resolve()
+        .expect("дефолты валидны");
+    assert_eq!(config.datadir, "~/.i2pd");
+    assert_eq!(config.net_id, 2);
+    assert!(!config.floodfill);
+    assert!(config.reserved_range);
+    assert!(config.nat);
+    assert!(config.ipv4);
+    assert!(!config.ipv6);
+    assert_eq!(config.host, None);
+    assert_eq!(config.address4, None);
+    assert_eq!(config.address6, None);
+    assert_eq!(config.port, 0);
+    assert_eq!(config.log, LogTarget::Stdout);
+    assert_eq!(config.logfile, None);
+    assert_eq!(config.log_level, LogLevel::Warn);
+    assert!(config.ssu2.enabled && config.ssu2.published);
+    assert!(config.ntcp2.enabled && config.ntcp2.published);
+    assert_eq!(config.ssu2.port, 0);
+    assert_eq!(config.ntcp2.port, 0);
+    // У i2pd по умолчанию reservedrange = true, значит loopback не
+    // публикуем.
+    assert!(!config.allow_reserved_advertise());
+}
+
+#[test]
+fn parses_i2pd_style_file() {
+    let config = Settings::load(SAMPLE, &[])
+        .expect("образец разбирается")
+        .resolve()
+        .expect("образец валиден");
+    assert_eq!(config.datadir, "/var/lib/uu-i2p");
+    assert_eq!(config.net_id, 3);
+    assert!(config.floodfill);
+    assert!(!config.reserved_range);
+    assert!(config.allow_reserved_advertise());
+    assert!(!config.nat);
+    assert_eq!(config.host, Some("198.51.100.10".parse().unwrap()));
+    assert_eq!(config.address4, Some("10.0.0.1".parse().unwrap()));
+    assert_eq!(config.port, 2827);
+    assert_eq!(config.log, LogTarget::File);
+    assert_eq!(config.logfile, Some(PathBuf::from("/tmp/uu-i2p.log")));
+    assert_eq!(config.log_level, LogLevel::Debug);
+    // Порт SSU2 свой, у NTCP2 — общий.
+    assert_eq!(config.transport_port(config.ssu2), 12345);
+    assert_eq!(config.transport_port(config.ntcp2), 2827);
+    // Bind-адрес — локальный `address4` и порт транспорта.
+    assert_eq!(
+        config.bind_addr(config.ssu2),
+        SocketAddr::new("10.0.0.1".parse().unwrap(), 12345)
+    );
+    assert_eq!(
+        config.bind_addr(config.ntcp2),
+        SocketAddr::new("10.0.0.1".parse().unwrap(), 2827)
+    );
+    assert!(!config.ssu2.published);
+    assert!(config.ntcp2.published);
+}
+
+#[test]
+fn cli_overrides_file() {
+    let overrides = vec![
+        ("ssu2.port".to_owned(), "4321".to_owned()),
+        ("datadir".to_owned(), "/tmp/uu".to_owned()),
+        ("floodfill".to_owned(), "false".to_owned()),
+    ];
+    let config = Settings::load(SAMPLE, &overrides)
+        .expect("переопределения применяются")
+        .resolve()
+        .expect("результат валиден");
+    assert_eq!(config.ssu2.port, 4321);
+    assert_eq!(config.datadir, "/tmp/uu");
+    assert!(!config.floodfill);
+    // Не тронутые ключи остаются из файла.
+    assert_eq!(config.ntcp2.port, 0);
+}
+
+#[test]
+fn overrides_can_enable_missing_key() {
+    let overrides = vec![("ipv6".to_owned(), "true".to_owned())];
+    let config = Settings::load("", &overrides)
+        .expect("ключ добавляется")
+        .resolve()
+        .expect("результат валиден");
+    assert!(config.ipv6);
+}
+
+#[test]
+fn duplicate_key_keeps_last_value() {
+    // Отличие от boost (`multiple_occurrences`), задокументировано в
+    // `conf.rs`: rust-ini оставляет последнее значение.
+    let config = Settings::load("loglevel = debug\nloglevel = error\n", &[])
+        .expect("повтор ключа не роняет разбор")
+        .resolve()
+        .expect("результат валиден");
+    assert_eq!(config.log_level, LogLevel::Error);
+}
+
+#[test]
+fn rejects_bad_values() {
+    fn error(text: &str) -> Error {
+        Settings::load(text, &[])
+            .expect("INI разбирается")
+            .resolve()
+            .expect_err("значение должно быть отвергнуто")
+    }
+    // Нечисловой порт отсекается уже на этапе десериализации.
+    assert!(matches!(
+        Settings::load("port = abc", &[]),
+        Err(Error::Parse(_))
+    ));
+    assert!(matches!(
+        error("host = not-an-ip"),
+        Error::Invalid { key: "host", .. }
+    ));
+    assert!(matches!(
+        error("address4 = ::1"),
+        Error::Invalid {
+            key: "address4",
+            ..
+        }
+    ));
+    assert!(matches!(
+        error("address6 = 127.0.0.1"),
+        Error::Invalid {
+            key: "address6",
+            ..
+        }
+    ));
+    assert!(matches!(
+        error("loglevel = loud"),
+        Error::Invalid {
+            key: "loglevel",
+            ..
+        }
+    ));
+    assert!(matches!(
+        error("ipv4 = false\nipv6 = false"),
+        Error::Invalid { key: "ipv4", .. }
+    ));
+    assert!(matches!(
+        error("ipv4 = false\nipv6 = true\nhost = 127.0.0.1"),
+        Error::Invalid { key: "host", .. }
+    ));
+    assert!(matches!(
+        error("log = file"),
+        Error::Invalid { key: "logfile", .. }
+    ));
+    assert!(matches!(
+        error("log = syslog"),
+        Error::Unsupported { key: "log", .. }
+    ));
+    assert!(matches!(
+        error("[ssu2]\nversion = 4"),
+        Error::Unsupported {
+            key: "ssu2.version",
+            ..
+        }
+    ));
+    assert!(matches!(
+        error("[ntcp2]\nversion = 3"),
+        Error::Unsupported {
+            key: "ntcp2.version",
+            ..
+        }
+    ));
+    assert!(matches!(
+        error("[ssu2]\nenabled = false\n[ntcp2]\nenabled = false"),
+        Error::Invalid {
+            key: "ssu2.enabled",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn unknown_i2pd_keys_are_ignored() {
+    // Настоящий i2pd.conf содержит десятки незнакомых секций; они не
+    // должны мешать запуску (отличие от i2pd задокументировано).
+    let config = Settings::load(
+        "[http]\nenabled = true\nport = 7070\n[sam]\nenabled = true\n",
+        &[],
+    )
+    .expect("незнакомые ключи пропускаются")
+    .resolve()
+    .expect("результат валиден");
+    assert_eq!(config.net_id, 2);
+}
+
+#[test]
+fn advertises_host_only_without_nat() {
+    let nat = Settings::load("host = 198.51.100.10\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(
+        nat.advertise(nat.ssu2),
+        Some("198.51.100.10".parse::<IpAddr>().unwrap())
+    );
+
+    let no_nat = Settings::load(
+        "nat = false\naddress4 = 10.0.0.1\nhost = 198.51.100.10\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    assert_eq!(
+        no_nat.advertise(no_nat.ssu2),
+        Some("10.0.0.1".parse::<IpAddr>().unwrap())
+    );
+
+    // Без внешнего адреса не публикуем, но listener остаётся.
+    let local = Settings::load("", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(local.advertise(local.ssu2), None);
+}
+
+#[test]
+fn published_flag_only_hides_address() {
+    let config = Settings::load("[ssu2]\npublished = false\nhost = 198.51.100.10\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert!(config.ssu2.enabled);
+    assert_eq!(config.advertise(config.ssu2), None);
+}
+
+#[test]
+fn host_of_wrong_family_is_not_advertised() {
+    let config = Settings::load("host = 2001:db8::1\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    // ipv4-ветка i2pd подменила бы адрес на 0.0.0.0; у нас — не
+    // публикуем.
+    assert_eq!(config.advertise(config.ssu2), None);
+}
+
+#[test]
+fn ipv6_only_uses_address6() {
+    let config = Settings::load(
+        "ipv4 = false\nipv6 = true\naddress6 = 2001:db8::1\nhost = 2001:db8::2\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    assert_eq!(config.bind_ip(), "2001:db8::1".parse::<IpAddr>().unwrap());
+    assert_eq!(
+        config.advertise(config.ntcp2),
+        Some("2001:db8::1".parse::<IpAddr>().unwrap())
+    );
+}
+
+#[test]
+fn bind_ip_defaults_to_unspecified() {
+    let v4 = Settings::load("", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(v4.bind_ip(), "0.0.0.0".parse::<IpAddr>().unwrap());
+
+    let v6 = Settings::load("ipv4 = false\nipv6 = true\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(v6.bind_ip(), "::".parse::<IpAddr>().unwrap());
+}
+
+#[test]
+fn expand_tilde_matches_i2pd() {
+    assert_eq!(
+        expand_tilde("~/.i2pd", Some("/home/u")).expect("раскрывается"),
+        PathBuf::from("/home/u/.i2pd")
+    );
+    assert_eq!(
+        expand_tilde("~", Some("/home/u")).expect("раскрывается"),
+        PathBuf::from("/home/u")
+    );
+    assert_eq!(
+        expand_tilde("/var/lib/i2pd", Some("/home/u")).expect("не трогается"),
+        PathBuf::from("/var/lib/i2pd")
+    );
+    assert!(expand_tilde("~/i2pd", None).is_err());
+}
+
+#[test]
+fn log_levels_map_to_filters() {
+    for (raw, filter) in [
+        ("debug", "debug"),
+        ("info", "info"),
+        ("warn", "warn"),
+        ("error", "error"),
+        ("none", "off"),
+        ("DEBUG", "debug"),
+    ] {
+        let config = Settings::load(&format!("loglevel = {raw}\n"), &[])
+            .expect("разбор")
+            .resolve()
+            .expect("валидно");
+        assert_eq!(config.log_level.filter(), filter);
+    }
+}

@@ -1,0 +1,568 @@
+//! Конфигурация `common`: i2pd-совместимый `i2pd.conf`.
+//!
+//! Файл читается тем же INI-форматом, что и i2pd
+//! (`boost::program_options::parse_config_file`, `libi2pd/Config.cpp:497`):
+//! секции `[ssu2]`/`[ntcp2]`, строки `key = value`, комментарии `#`.
+//! Разбор и приведение типов — `serde` поверх `config`; имена полей
+//! [`Settings`] совпадают с именами опций i2pd, поэтому один и тот же
+//! файл подходит и i2pd, и нам.
+//!
+//! ## Что берём из i2pd
+//!
+//! - общие: `datadir`, `netid`, `floodfill`, `reservedrange`, `nat`,
+//!   `ipv4`, `ipv6`, `host`, `address4`, `address6`, `port`, `log`,
+//!   `logfile`, `loglevel`;
+//! - `[ssu2]`/`[ntcp2]`: `enabled`, `published`, `port`, `version`.
+//!
+//! Правила публикации адресов повторяют `RouterContext::NewRouterInfo`
+//! (`libi2pd/RouterContext.cpp:100-200`): при `nat = false` внешним
+//! адресом считается `address4`, иначе — `host`; пустой адрес означает
+//! «не публиковать» (`published` не выключает listener, только адрес).
+//! Порт транспорта — `[ssu2] port`/`[ntcp2] port`, иначе общий `port`,
+//! иначе 0 (ОС выберет свободный).
+//!
+//! ## Отличия от i2pd (осознанные)
+//!
+//! - неизвестные секции и ключи игнорируются: у i2pd `variables_map`
+//!   бросает `unknown_option`, но у нас ещё нет webconsole/прокси/SAM, а
+//!   их строки в настоящем `i2pd.conf` не должны мешать запуску;
+//! - повтор ключа — побеждает последнее значение (boost бросает
+//!   `multiple_occurrences`);
+//! - `--set key=value` перекрывает файл (в i2pd командная строка и файл
+//!   конфликтуют);
+//! - `ssu2.version`/`ntcp2.version` по умолчанию 2, а не 4: постквантовые
+//!   версии (ML-KEM) не реализованы, явные 3/4/5 — [`Error::Unsupported`];
+//! - `log = syslog` не поддерживается — [`Error::Unsupported`].
+
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+};
+
+use serde::Deserialize;
+
+/// `netId` основного I2P (`libi2pd/Config.cpp:56`).
+pub const DEFAULT_NET_ID: u8 = 2;
+
+/// `datadir` по умолчанию — как у i2pd (`~/.i2pd`).
+pub const DEFAULT_DATADIR: &str = "~/.i2pd";
+
+/// `loglevel` по умолчанию (`libi2pd/Config.cpp:44`).
+pub const DEFAULT_LOG_LEVEL: &str = "warn";
+
+/// Единственная поддерживаемая версия транспорта.
+///
+/// Постквантовые варианты (SSU2 v3/4, NTCP2 v3/4/5, ML-KEM) — отдельная
+/// итерация; здесь они отвергаются, а не «упрощаются».
+pub const SUPPORTED_PROTOCOL_VERSION: u8 = 2;
+
+/// Ошибка конфигурации.
+#[derive(Debug)]
+pub enum Error {
+    /// Файл не разобрался (`config`/`serde`): синтаксис INI или тип значения.
+    Parse(config::ConfigError),
+    /// Опция понятна, но значение недопустимо.
+    Invalid {
+        /// Имя опции как в `i2pd.conf`.
+        key: &'static str,
+        /// Что было записано.
+        value: String,
+        /// Чего ждали.
+        reason: &'static str,
+    },
+    /// Опция i2pd, которую мы пока не реализуем.
+    Unsupported {
+        /// Имя опции как в `i2pd.conf`.
+        key: &'static str,
+        /// Что было записано.
+        value: String,
+        /// Почему не поддерживается.
+        reason: &'static str,
+    },
+}
+
+impl Error {
+    fn invalid(key: &'static str, value: &str, reason: &'static str) -> Self {
+        Self::Invalid {
+            key,
+            value: value.to_owned(),
+            reason,
+        }
+    }
+
+    fn unsupported(key: &'static str, value: &str, reason: &'static str) -> Self {
+        Self::Unsupported {
+            key,
+            value: value.to_owned(),
+            reason,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(error) => write!(f, "i2pd.conf: {error}"),
+            Self::Invalid { key, value, reason } | Self::Unsupported { key, value, reason } => {
+                write!(f, "i2pd.conf: {key} = {value:?}: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Parse(error) => Some(error),
+            Self::Invalid { .. } | Self::Unsupported { .. } => None,
+        }
+    }
+}
+
+impl From<config::ConfigError> for Error {
+    fn from(error: config::ConfigError) -> Self {
+        Self::Parse(error)
+    }
+}
+
+/// Сырые значения файла — ровно то, что записано в `i2pd.conf`.
+///
+/// Отсутствующие ключи берут [`Default`]: дефолты совпадают с i2pd
+/// (`libi2pd/Config.cpp`), кроме версии транспорта (см. модуль-доки).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // плоские ключи i2pd.conf
+pub struct Settings {
+    /// Каталог данных (ключи, в будущем `router.info`/netDb).
+    pub datadir: String,
+    /// `netId`.
+    pub netid: u8,
+    /// Флудфилл.
+    pub floodfill: bool,
+    /// Проверять ли чужие RI/соединения на reserved-диапазоны.
+    pub reservedrange: bool,
+    /// Считать ли себя за NAT (тогда внешний адрес — только `host`).
+    pub nat: bool,
+    /// Включить IPv4-транспорты.
+    pub ipv4: bool,
+    /// Включить IPv6-транспорты.
+    pub ipv6: bool,
+    /// Внешний IP, который публикуем в `RouterInfo`.
+    pub host: String,
+    /// Локальный IPv4, к которому биндятся сокеты.
+    pub address4: String,
+    /// Локальный IPv6, к которому биндятся сокеты.
+    pub address6: String,
+    /// Общий порт транспортов (0 — свободный).
+    pub port: u16,
+    /// Куда писать лог: `stdout`, `file` или `syslog`.
+    pub log: String,
+    /// Файл лога для `log = file`.
+    pub logfile: String,
+    /// Минимальный уровень: `debug`, `info`, `warn`, `error`, `none`.
+    pub loglevel: String,
+    /// Секция `[ssu2]`.
+    pub ssu2: Transport,
+    /// Секция `[ntcp2]`.
+    pub ntcp2: Transport,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            datadir: DEFAULT_DATADIR.to_owned(),
+            netid: DEFAULT_NET_ID,
+            floodfill: false,
+            reservedrange: true,
+            nat: true,
+            ipv4: true,
+            ipv6: false,
+            host: String::new(),
+            address4: String::new(),
+            address6: String::new(),
+            port: 0,
+            log: String::new(),
+            logfile: String::new(),
+            loglevel: DEFAULT_LOG_LEVEL.to_owned(),
+            ssu2: Transport::default(),
+            ntcp2: Transport::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// Разбирает текст `i2pd.conf` и накладывает переопределения.
+    ///
+    /// `overrides` — пары `(ключ, значение)` из `--set`/CLI; они
+    /// применяются поверх файла (`sanitize` не нужен: ключи — это имена
+    /// опций i2pd).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Parse`]: синтаксис INI или тип значения (например,
+    /// `port = abc`).
+    pub fn load(text: &str, overrides: &[(String, String)]) -> Result<Self, Error> {
+        let mut builder = config::Config::builder()
+            .add_source(config::File::from_str(text, config::FileFormat::Ini));
+        for (key, value) in overrides {
+            builder = builder.set_override(key.as_str(), value.as_str())?;
+        }
+        Ok(builder.build()?.try_deserialize()?)
+    }
+
+    /// Проверяет значения и приводит их к типам роутера.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] — адрес/уровень лога/набор семей разобран, но
+    /// непригоден; [`Error::Unsupported`] — опция i2pd, которую мы не
+    /// реализуем (`syslog`, постквантовые версии).
+    pub fn resolve(self) -> Result<Config, Error> {
+        let host = parse_ip("host", &self.host)?;
+        let address4 = parse_ip("address4", &self.address4)?;
+        let address6 = parse_ip("address6", &self.address6)?;
+        if let Some(ip) = address4
+            && !ip.is_ipv4()
+        {
+            return Err(Error::invalid("address4", &self.address4, "нужен IPv4"));
+        }
+        if let Some(ip) = address6
+            && !ip.is_ipv6()
+        {
+            return Err(Error::invalid("address6", &self.address6, "нужен IPv6"));
+        }
+        if !self.ipv4 && !self.ipv6 {
+            return Err(Error::invalid(
+                "ipv4",
+                "false",
+                "ipv4 и ipv6 выключены — роутеру нечего слушать",
+            ));
+        }
+        if !self.ipv4
+            && let Some(ip) = host
+            && !ip.is_ipv6()
+        {
+            return Err(Error::invalid(
+                "host",
+                &self.host,
+                "при ipv4 = false нужен IPv6",
+            ));
+        }
+
+        let log = LogTarget::parse(self.log.trim())?;
+        let logfile = if self.logfile.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(self.logfile.trim()))
+        };
+        if log == LogTarget::File && logfile.is_none() {
+            return Err(Error::invalid(
+                "logfile",
+                "",
+                "log = file требует непустой logfile",
+            ));
+        }
+        let log_level = LogLevel::parse(self.loglevel.trim())?;
+
+        self.ssu2.check("ssu2")?;
+        self.ntcp2.check("ntcp2")?;
+        if !self.ssu2.enabled && !self.ntcp2.enabled {
+            return Err(Error::invalid(
+                "ssu2.enabled",
+                "false",
+                "оба транспорта выключены — роутеру не с кем говорить",
+            ));
+        }
+
+        Ok(Config {
+            datadir: self.datadir,
+            net_id: self.netid,
+            floodfill: self.floodfill,
+            reserved_range: self.reservedrange,
+            nat: self.nat,
+            ipv4: self.ipv4,
+            ipv6: self.ipv6,
+            host,
+            address4,
+            address6,
+            port: self.port,
+            log,
+            logfile,
+            log_level,
+            ssu2: TransportConfig {
+                enabled: self.ssu2.enabled,
+                published: self.ssu2.published,
+                port: self.ssu2.port,
+            },
+            ntcp2: TransportConfig {
+                enabled: self.ntcp2.enabled,
+                published: self.ntcp2.published,
+                port: self.ntcp2.port,
+            },
+        })
+    }
+}
+
+/// Секция транспорта (`[ssu2]`/`[ntcp2]`).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct Transport {
+    /// Включён ли транспорт.
+    pub enabled: bool,
+    /// Публиковать ли адрес в `RouterInfo`.
+    pub published: bool,
+    /// Порт транспорта (0 — общий `port`).
+    pub port: u16,
+    /// Версия протокола (поддерживается только
+    /// [`SUPPORTED_PROTOCOL_VERSION`]).
+    pub version: u8,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            published: true,
+            port: 0,
+            version: SUPPORTED_PROTOCOL_VERSION,
+        }
+    }
+}
+
+impl Transport {
+    /// Проверяет версию протокола.
+    fn check(self, section: &'static str) -> Result<(), Error> {
+        if self.version == SUPPORTED_PROTOCOL_VERSION {
+            return Ok(());
+        }
+        let key = match section {
+            "ssu2" => "ssu2.version",
+            _ => "ntcp2.version",
+        };
+        Err(Error::unsupported(
+            key,
+            &self.version.to_string(),
+            "поддерживается только версия 2 (постквантовые — итерация 28)",
+        ))
+    }
+}
+
+/// Проверенная конфигурация роутера.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // плоские ключи i2pd.conf
+pub struct Config {
+    /// Каталог данных (может начинаться с `~`).
+    pub datadir: String,
+    /// `netId`.
+    pub net_id: u8,
+    /// Флудфилл.
+    pub floodfill: bool,
+    /// `reservedrange`: `false` — принимать и публиковать reserved-адреса.
+    pub reserved_range: bool,
+    /// `nat`: `true` — внешний адрес только из `host`.
+    pub nat: bool,
+    /// IPv4 включён.
+    pub ipv4: bool,
+    /// IPv6 включён.
+    pub ipv6: bool,
+    /// `host` — внешний IP.
+    pub host: Option<IpAddr>,
+    /// `address4` — локальный IPv4 для bind.
+    pub address4: Option<IpAddr>,
+    /// `address6` — локальный IPv6 для bind.
+    pub address6: Option<IpAddr>,
+    /// Общий порт транспортов.
+    pub port: u16,
+    /// Куда писать лог.
+    pub log: LogTarget,
+    /// Файл лога.
+    pub logfile: Option<PathBuf>,
+    /// Минимальный уровень лога.
+    pub log_level: LogLevel,
+    /// SSU2.
+    pub ssu2: TransportConfig,
+    /// NTCP2.
+    pub ntcp2: TransportConfig,
+}
+
+impl Config {
+    /// IP, к которому биндятся сокеты (`address4`/`address6`, иначе
+    /// unspecified нужного семейства).
+    #[must_use]
+    pub fn bind_ip(&self) -> IpAddr {
+        if self.ipv4 {
+            self.address4.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        } else {
+            self.address6.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+        }
+    }
+
+    /// Порт транспорта: свой, иначе общий, иначе 0 (ОС выберет).
+    #[must_use]
+    pub const fn transport_port(&self, transport: TransportConfig) -> u16 {
+        if transport.port == 0 {
+            self.port
+        } else {
+            transport.port
+        }
+    }
+
+    /// Адрес bind для транспорта.
+    #[must_use]
+    pub fn bind_addr(&self, transport: TransportConfig) -> SocketAddr {
+        SocketAddr::new(self.bind_ip(), self.transport_port(transport))
+    }
+
+    /// IP, который публикуем в `RouterInfo`, или `None` — не публикуем.
+    ///
+    /// Повторяет `RouterContext::NewRouterInfo`: при `nat = false`
+    /// внешний адрес — `address4`; при `nat = true` — только `host`.
+    /// Для IPv6-only берётся `address6`, затем `host`.
+    #[must_use]
+    pub fn advertise(&self, transport: TransportConfig) -> Option<IpAddr> {
+        if !transport.published {
+            return None;
+        }
+        if self.ipv4 {
+            if !self.nat
+                && let Some(ip) = self.address4
+            {
+                return Some(ip);
+            }
+            // i2pd берёт `host` в ipv4-ветке и подменяет чужое
+            // семейство на `0.0.0.0` (`RouterContext.cpp:141-148`); для
+            // нас это равнозначно «не публиковать».
+            self.host.filter(IpAddr::is_ipv4)
+        } else {
+            self.address6.or_else(|| self.host.filter(IpAddr::is_ipv6))
+        }
+    }
+
+    /// Разрешено ли публиковать reserved-адрес (loopback и т.п.).
+    ///
+    /// Наш `RouterConfig` не публикует такие адреса по умолчанию, а в
+    /// i2pd ровно это разрешает `reservedrange = false`; поэтому флаг
+    /// пробрасывается из него, а не задаётся отдельной опцией.
+    #[must_use]
+    pub const fn allow_reserved_advertise(&self) -> bool {
+        !self.reserved_range
+    }
+}
+
+/// Проверенная секция транспорта.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportConfig {
+    /// Включён.
+    pub enabled: bool,
+    /// Публикуем адрес.
+    pub published: bool,
+    /// Порт (0 — общий `port`).
+    pub port: u16,
+}
+
+/// Куда писать лог.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogTarget {
+    /// Стандартный вывод.
+    Stdout,
+    /// Файл [`Config::logfile`].
+    File,
+}
+
+impl LogTarget {
+    fn parse(raw: &str) -> Result<Self, Error> {
+        match raw.to_ascii_lowercase().as_str() {
+            "" | "stdout" => Ok(Self::Stdout),
+            "file" => Ok(Self::File),
+            "syslog" => Err(Error::unsupported(
+                "log",
+                raw,
+                "syslog не реализован, используй stdout или file",
+            )),
+            _ => Err(Error::invalid(
+                "log",
+                raw,
+                "ожидается stdout, file или syslog",
+            )),
+        }
+    }
+}
+
+/// Минимальный уровень лога.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    /// `debug`.
+    Debug,
+    /// `info`.
+    Info,
+    /// `warn`.
+    Warn,
+    /// `error`.
+    Error,
+    /// `none` — выключить.
+    None,
+}
+
+impl LogLevel {
+    fn parse(raw: &str) -> Result<Self, Error> {
+        match raw.to_ascii_lowercase().as_str() {
+            "debug" => Ok(Self::Debug),
+            "info" => Ok(Self::Info),
+            "warn" => Ok(Self::Warn),
+            "error" => Ok(Self::Error),
+            "none" => Ok(Self::None),
+            _ => Err(Error::invalid(
+                "loglevel",
+                raw,
+                "ожидается debug, info, warn, error или none",
+            )),
+        }
+    }
+
+    /// Прямая директива для `tracing_subscriber::EnvFilter`.
+    #[must_use]
+    pub const fn filter(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::None => "off",
+        }
+    }
+}
+
+/// Разбирает непустой IP из опции (пустое значение — `None`).
+fn parse_ip(key: &'static str, raw: &str) -> Result<Option<IpAddr>, Error> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse()
+        .map(Some)
+        .map_err(|_| Error::invalid(key, raw, "ожидается IP-адрес"))
+}
+
+/// Раскрывает ведущий `~` в домашний каталог.
+///
+/// i2pd подставляет домашний каталог в `datadir = ~/.i2pd`; `home`
+/// передаётся снаружи, чтобы функция оставалась без обращения к env.
+///
+/// # Errors
+///
+/// [`Error::Invalid`], если путь начинается с `~`, а `home` неизвестен.
+pub fn expand_tilde(raw: &str, home: Option<&str>) -> Result<PathBuf, Error> {
+    if raw == "~" || raw.starts_with("~/") {
+        let Some(home) = home else {
+            return Err(Error::invalid(
+                "datadir",
+                raw,
+                "неизвестен домашний каталог для `~`",
+            ));
+        };
+        let rest = &raw[1..];
+        return Ok(PathBuf::from(format!("{home}{rest}")));
+    }
+    Ok(PathBuf::from(raw))
+}

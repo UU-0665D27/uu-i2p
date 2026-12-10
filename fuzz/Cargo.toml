@@ -10,6 +10,12 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 tokio = { version = "1.54.0", features = ["sync"] }
+# Для целей `Conf`/`Keys`: модули `src/bin/common/{conf,keys}.rs`
+# подключаются через `#[path]`, значит их зависимости нужны и здесь.
+config = { version = "0.15", default-features = false, features = ["ini"] }
+serde = { version = "1.0", features = ["derive"] }
+tracing = "0.1.44"
+rand = "0.10"
 
 [dependencies.uu-i2p]
 path = ".."
@@ -31,6 +37,20 @@ bench = false
 [[bin]]
 name = "LeaseSetRequests"
 path = "fuzz_targets/LeaseSetRequests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "Conf"
+path = "fuzz_targets/Conf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "Keys"
+path = "fuzz_targets/Keys.rs"
 test = false
 doc = false
 bench = false
