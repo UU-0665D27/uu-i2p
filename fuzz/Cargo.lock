@@ -1331,6 +1331,7 @@ name = "uu-i2p-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "tokio",
  "uu-i2p",
 ]
 

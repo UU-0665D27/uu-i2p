@@ -9,9 +9,9 @@
 //!   (шов из итерации 25), чтобы проверить порты и протокол.
 
 use uu_i2p::{
-    I2PPrivateKeys, I2PX25519Keys, IdentHash, RouterConfig, RouterContext, StreamConfig,
-    StreamDatagram, StreamManager, StreamStatus, router_context::DestinationData,
-    streaming::PROTOCOL_TYPE_STREAMING, tunnel_pool::InboundLease,
+    AppState, Command, Control, I2PPrivateKeys, I2PX25519Keys, IdentHash, RouterConfig,
+    RouterContext, StreamConfig, StreamDatagram, StreamManager, StreamStatus,
+    router_context::DestinationData, streaming::PROTOCOL_TYPE_STREAMING, tunnel_pool::InboundLease,
 };
 
 /// Конфиг с коротким RTO, чтобы тесты не ждали 9 секунд.
@@ -494,4 +494,96 @@ fn now_ms_plus(delta_ms: u64) -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .saturating_add(delta_ms)
+}
+
+/// Прикладной слой поверх настоящего [`RouterContext`]: `Connect`/
+/// `Listen`/`Write`/`Read` из [`AppState`] доходят до streaming-движка,
+/// а пакеты идут через ECIES-garlic.
+#[test]
+fn app_state_connects_and_roundtrips_over_garlic() {
+    let (mut alice_ctx, alice_hash) = floodfill_with_streaming();
+    let (mut bob_ctx, bob_hash) = floodfill_with_streaming();
+    install_lease(&mut alice_ctx, 1, 4242);
+    install_lease(&mut bob_ctx, 2, 4242);
+    learn_lease_set(&mut alice_ctx, &bob_ctx, bob_hash);
+    learn_lease_set(&mut bob_ctx, &alice_ctx, alice_hash);
+
+    let now_ms = now_ms_plus(0);
+    // Канал команд нужен только `Client`/`Session`; здесь команды
+    // разбираются вручную.
+    let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut alice_app = AppState::new(alice_hash, commands.clone());
+    let mut bob_app = AppState::new(bob_hash, commands);
+
+    let (reply, mut listen_reply) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        bob_app.handle_command(Command::Listen { port: 4242, reply }, &mut bob_ctx, now_ms),
+        Control::Continue
+    );
+    assert!(listen_reply.try_recv().expect("listen reply").is_ok());
+
+    let (reply, mut connect_reply) = tokio::sync::oneshot::channel();
+    alice_app.handle_command(
+        Command::Connect {
+            remote: bob_hash,
+            remote_port: 4242,
+            reply,
+        },
+        &mut alice_ctx,
+        now_ms,
+    );
+    // `LeaseSet2` Боба уже в клиентском кэше — соединение сразу.
+    let alice_id = connect_reply
+        .try_recv()
+        .expect("connect reply")
+        .expect("connect ok");
+    assert_eq!(alice_app.pending_connects(), 0);
+
+    // SYN → Боб, SYNACK → Алиса.
+    for _ in 0..3 {
+        pump_context_streams(&mut alice_ctx, &mut bob_ctx, now_ms);
+        pump_context_streams(&mut bob_ctx, &mut alice_ctx, now_ms);
+    }
+
+    let clients = bob_app.take_clients(&mut bob_ctx);
+    assert_eq!(clients.len(), 1, "входящий поток принят");
+    assert_eq!(clients[0].remote(), &alice_hash);
+    assert_eq!(clients[0].b32(), alice_hash.to_base32());
+    let bob_id = clients[0].id();
+
+    let (reply, mut write_reply) = tokio::sync::oneshot::channel();
+    alice_app.handle_command(
+        Command::Write {
+            id: alice_id,
+            data: b"hello i2p".to_vec(),
+            reply,
+        },
+        &mut alice_ctx,
+        now_ms,
+    );
+    write_reply
+        .try_recv()
+        .expect("write reply")
+        .expect("write ok");
+
+    for _ in 0..4 {
+        pump_context_streams(&mut alice_ctx, &mut bob_ctx, now_ms);
+        pump_context_streams(&mut bob_ctx, &mut alice_ctx, now_ms);
+    }
+
+    let (reply, mut read_reply) = tokio::sync::oneshot::channel();
+    bob_app.handle_command(
+        Command::Read {
+            id: bob_id,
+            max: 64,
+            reply,
+        },
+        &mut bob_ctx,
+        now_ms,
+    );
+    assert_eq!(bob_app.pending_reads(), 0, "данные уже пришли");
+    assert_eq!(
+        read_reply.try_recv().expect("read reply").expect("read ok"),
+        b"hello i2p"
+    );
 }

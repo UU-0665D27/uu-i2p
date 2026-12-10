@@ -91,6 +91,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::{
     IdentHash,
+    app::{AppState, Command, Control},
     config::Transport as TransportKind,
     database_lookup::DatabaseLookup,
     database_store::DatabaseStore,
@@ -800,6 +801,17 @@ enum RouterEvent {
     },
 }
 
+/// Ждёт команду приложения; без канала — вечно.
+///
+/// `select!` не умеет «выключенную» ветку иначе, чем через future,
+/// который никогда не завершается.
+async fn next_command(commands: Option<&mut mpsc::UnboundedReceiver<Command>>) -> Option<Command> {
+    match commands {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Перекачивает события транспорта в общий канал роутера.
 ///
 /// Пока задача жива, у транспорта ровно один потребитель `next_event` —
@@ -1122,6 +1134,36 @@ impl Router {
     where
         F: Future<Output = ()> + Send,
     {
+        self.run_loop(shutdown, None, None).await
+    }
+
+    /// Цикл роутера для [`crate::app::RouterApp`]: тот же `run_until`,
+    /// плюс команды приложения (соединения, чтение, запись, закрытие).
+    ///
+    /// После каждого тика, события транспорта и команды вызывается
+    /// [`Self::pump_app`]: отложенные `Connect`/`Read`, приём входящих
+    /// потоков и отправка накопленных streaming-пакетов.
+    pub(crate) async fn run_with_app<F>(
+        &mut self,
+        app: AppState,
+        commands: mpsc::UnboundedReceiver<Command>,
+        shutdown: F,
+    ) -> Result<()>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        self.run_loop(shutdown, Some(app), Some(commands)).await
+    }
+
+    async fn run_loop<F>(
+        &mut self,
+        shutdown: F,
+        mut app: Option<AppState>,
+        mut commands: Option<mpsc::UnboundedReceiver<Command>>,
+    ) -> Result<()>
+    where
+        F: Future<Output = ()> + Send,
+    {
         let mut events = self
             .events_rx
             .take()
@@ -1147,6 +1189,9 @@ impl Router {
                     tick_sleep
                         .as_mut()
                         .reset(tokio::time::Instant::now() + tick_period);
+                    if let Some(state) = app.as_mut() {
+                        self.pump_app(state).await;
+                    }
                 }
                 event = events.recv() => {
                     let Some(event) = event else {
@@ -1156,8 +1201,32 @@ impl Router {
                     if let Err(error) = self.handle_router_event(event).await {
                         warn!(%error, "router: ошибка обработки события");
                     }
+                    if let Some(state) = app.as_mut() {
+                        self.pump_app(state).await;
+                    }
                     if self.all_transports_closed() {
                         info!("router: все транспорты остановлены");
+                        break Ok(());
+                    }
+                }
+                command = next_command(commands.as_mut()) => {
+                    let Some(command) = command else {
+                        // Фасад [`RouterApp`] выброшен: команды больше не
+                        // придут, но роутер продолжает работать.
+                        commands = None;
+                        continue;
+                    };
+                    let Some(state) = app.as_mut() else {
+                        continue;
+                    };
+                    let control = state.handle_command(
+                        command,
+                        &mut self.context,
+                        self.clock.now_ms(),
+                    );
+                    self.pump_app(state).await;
+                    if control == Control::Stop {
+                        info!("router: приложение остановило цикл");
                         break Ok(());
                     }
                 }
@@ -1165,6 +1234,17 @@ impl Router {
         };
         self.events_rx = Some(events);
         result
+    }
+
+    /// Прокручивает прикладной слой: отложенные `Connect`/`Read`,
+    /// входящие потоки и отправку накопленных streaming-пакетов.
+    async fn pump_app(&mut self, app: &mut AppState) {
+        let now_ms = self.clock.now_ms();
+        app.poll_connects(&mut self.context, now_ms);
+        let clients = app.take_clients(&mut self.context);
+        app.dispatch(clients, &mut self.context);
+        app.poll_reads(&mut self.context);
+        self.send_stream_packets(now_ms).await;
     }
 
     /// Все подключённые транспорты завершились?

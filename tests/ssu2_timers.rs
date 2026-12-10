@@ -9,9 +9,9 @@ const MIN_INTERVAL: Duration = Duration::from_millis(3);
 const RI_INTERVAL: Duration = Duration::from_mins(20);
 const RI_VARIANCE_MS: u64 = 1_800_000;
 
-/// Политика с **исправленным** троттлингом: попытки не чаще, чем раз в
-/// `resend_attempt_min_interval` (в отличие от фактического поведения i2pd,
-/// где условие написано наоборот и троттлинга нет).
+/// Политика с троттлингом: попытки не чаще, чем раз в
+/// `resend_attempt_min_interval` (так же, как дефолтный `I2pdPolicy`
+/// после фикса i2pd `b14a4eb9`; здесь — явная реализация шва).
 struct FixedThrottlePolicy;
 
 impl Ssu2Policy for FixedThrottlePolicy {
@@ -72,13 +72,19 @@ fn handshake_resend_due_after_interval() {
 }
 
 #[test]
-fn i2pd_throttle_never_blocks_attempts() {
+fn default_policy_throttles_attempts() {
     let mut t = SessionTimers::new();
     let now = Duration::from_secs(1000);
-    // i2pd: условие `now + MIN < last_attempt` практически недостижимо.
+    // i2pd после `b14a4eb9`: `ts < last + MIN` -> отказ.
     assert_eq!(t.resend_step(&I2pdPolicy, now, 0), IDLE);
-    assert_eq!(t.resend_step(&I2pdPolicy, now, 0), IDLE);
-    assert_eq!(t.last_attempt(), Some(now));
+    let throttled = ResendTimerPlan {
+        throttled: true,
+        ..IDLE
+    };
+    assert_eq!(t.resend_step(&I2pdPolicy, now, 0), throttled);
+    // На границе интервала попытка снова разрешена.
+    assert_eq!(t.resend_step(&I2pdPolicy, now + MIN_INTERVAL, 0), IDLE);
+    assert_eq!(t.last_attempt(), Some(now + MIN_INTERVAL));
 }
 
 #[test]
@@ -129,8 +135,10 @@ fn handshake_resend_takes_priority_over_router_info() {
     assert!(!t.handshake_resend_due(&I2pdPolicy, now));
     assert_eq!(t.next_router_info_resend(), Some(ri_deadline));
 
-    // Следующий тик: handshake не пора, RouterInfo — пора.
-    let plan = t.resend_step(&I2pdPolicy, now, 0);
+    // Следующий тик: handshake не пора, RouterInfo — пора. Время
+    // сдвигаем за минимальный интервал троттлинга (`b14a4eb9`).
+    let later = now + MIN_INTERVAL;
+    let plan = t.resend_step(&I2pdPolicy, later, 0);
     assert_eq!(
         plan,
         ResendTimerPlan {
@@ -138,7 +146,7 @@ fn handshake_resend_takes_priority_over_router_info() {
             ..IDLE
         }
     );
-    assert_eq!(t.next_router_info_resend(), Some(now + RI_INTERVAL));
+    assert_eq!(t.next_router_info_resend(), Some(later + RI_INTERVAL));
 }
 
 #[test]

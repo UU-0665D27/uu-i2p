@@ -55,16 +55,21 @@ fn i2pd_defaults_match_constants() {
 }
 
 #[test]
-fn i2pd_can_attempt_resend_matches_buggy_condition() {
+fn can_attempt_resend_throttles_min_interval() {
     let p = I2pdPolicy;
     assert!(p.can_attempt_resend(None, Duration::ZERO));
-    // i2pd блокирует только если last_attempt «из будущего» на MIN_INTERVAL:
-    // `now + MIN < last`. Так как i2pd всегда пишет туда текущее время,
-    // условие практически недостижимо (см. notes/i2pd-bugs.md, п. 3).
+    // i2pd после `b14a4eb9` (PR #2693): `ts < last + MIN` -> отказ.
+    // Пока с последней попытки не прошло MIN_INTERVAL, повтор запрещён;
+    // ровно на границе — разрешён (см. notes/i2pd-bugs.md, п. 3).
     let now = Duration::from_secs(1000);
-    assert!(p.can_attempt_resend(Some(now), now));
+    assert!(p.can_attempt_resend(Some(now), now + SSU2_RESEND_ATTEMPT_MIN_INTERVAL));
+    assert!(!p.can_attempt_resend(Some(now), now));
+    let almost = (now + SSU2_RESEND_ATTEMPT_MIN_INTERVAL)
+        .checked_sub(Duration::from_millis(1))
+        .expect("now >= 1 ms");
+    assert!(!p.can_attempt_resend(Some(now), almost));
+    // Прошлое в далёком прошлом — можно.
     assert!(p.can_attempt_resend(Some(Duration::from_secs(995)), now));
-    assert!(!p.can_attempt_resend(Some(now + Duration::from_secs(5)), now));
 }
 
 #[test]

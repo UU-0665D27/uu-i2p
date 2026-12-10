@@ -284,16 +284,17 @@ pub trait Ssu2Policy: Send + Sync {
 
     /// Можно ли сейчас начать попытку переотправки?
     ///
-    /// Зеркалит первую строку `SSU2Session::Resend` (`SSU2Session.cpp:616`).
-    /// В i2pd там задумывался троттлинг «не чаще чем раз в
-    /// [`Self::resend_attempt_min_interval`]», но условие написано наоборот
-    /// (`ts + MIN < last_attempt`), поэтому фактически троттлинга нет —
-    /// дефолт воспроизводит именно фактическое поведение i2pd (см.
-    /// `notes/i2pd-bugs.md`, п. 3). Исправленный троттлинг подставляется своей
-    /// реализацией трейта.
+    /// Зеркалит первую строку `SSU2Session::Resend` в исправленном виде
+    /// (`b14a4eb9`, PR #2693): `if (ts < last + MIN) return 0;`. До этого
+    /// фикса условие было перевёрнуто (`ts + MIN < last`) и троттлинга
+    /// фактически не было — см. `notes/i2pd-bugs.md`, п. 3.
+    ///
+    /// Троттлинг — «не чаще чем раз в
+    /// [`Self::resend_attempt_min_interval`]»: если последняя попытка была
+    /// только что, новая запрещена.
     fn can_attempt_resend(&self, last_attempt: Option<Duration>, now: Duration) -> bool {
         last_attempt
-            .is_none_or(|last| now.saturating_add(self.resend_attempt_min_interval()) >= last)
+            .is_none_or(|last| now >= last.saturating_add(self.resend_attempt_min_interval()))
     }
 
     /// Интервал плановой переотправки своего `RouterInfo`.

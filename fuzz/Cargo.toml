@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+tokio = { version = "1.54.0", features = ["sync"] }
 
 [dependencies.uu-i2p]
 path = ".."
@@ -16,6 +17,13 @@ path = ".."
 [[bin]]
 name = "LeaseSet2"
 path = "fuzz_targets/LeaseSet2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "StreamApp"
+path = "fuzz_targets/StreamApp.rs"
 test = false
 doc = false
 bench = false

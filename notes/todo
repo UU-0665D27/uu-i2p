@@ -2275,20 +2275,56 @@ LS routing key уже считала. Исправлено — иначе зап
 тому флудфиллу, у которого лежит LS. Греп:
 `closest_floodfills_excluding(dest` быть не должно.
 
-Осталось: async-API `Router` (`tcp_stream`/`tcp_bind_inapp`/
-`tcp_bind_os`).
+30. **Async-API приложения: `Router::serve`, `tcp_stream`, `tcp_bind_*`.**
+
+30.1 `src/app.rs` — сокет-подобный слой над `StreamManager`
+(`StreamingDestination`, `Destination.cpp:1279-1313`; диспетчеризация
+`Streaming.cpp:2226-2390`). Фасад `RouterApp`: `b32`, `tcp_stream`,
+`tcp_stream_to`, `tcp_bind_inapp`, `tcp_bind_os`/`tcp_bind_os_on`.
+Половины `Session`/`Reader`/`Writer` и `Client` для callback'а.
+`Router::serve` включает destination, streaming и пул туннелей и уводит
+роутер в задачу-актор (`run_with_app` в `src/router.rs`); состояние не
+делится — команды идут через `mpsc`, ответы через `oneshot`.
+
+30.2 Чистое ядро `AppState` поверх шва `StreamBackend` (для
+`RouterContext` — делегирование в `stream_*`, клиентский LS-кэш и пул
+туннелей). Отложенный `Connect` до `LeaseSet2` (таймаут
+`APP_CONNECT_TIMEOUT_MS` — как `MAX_LEASESET_REQUEST_TIMEOUT`),
+отложенный `Read`, предел `APP_MAX_PENDING_READS`.
+
+30.3 Backpressure — как в i2pd: `Stream::Send` кладёт в `m_SendBuffer`
+без лимита, окно ограничивает только пакеты «в полёте»
+(`Streaming.cpp:1030-1060`), поэтому `Writer::write` возвращает длину
+сразу после постановки в очередь. Нулевое чтение: `if (!len) return 0;`
+(`Streaming.cpp:967`) — `Reader::read(&mut [])` даёт 0 без обращения к
+актору, внутренний `Command::Read { max: 0 }` отвергается, чтобы «0
+байт» не путался с EOF.
+
+30.4 Тесты: `tests/app.rs` (ядро на подделке `StreamBackend` + половины
+через мини-актор), `tests/stream.rs::app_state_connects_and_roundtrips_over_garlic`
+(два настоящих `RouterContext`, ECIES-garlic). Фаззинг:
+`fuzz/fuzz_targets/StreamApp.rs` (произвольная последовательность
+команд/событий backend'а, behavior assert'ы на состояния и пределы).
+
+30.5 Апстрим после `6ae68325`: `b14a4eb9` (PR #2693) исправил
+перевёрнутый троттлинг `SSU2Session::Resend` — наш дефолт
+`Ssu2Policy::can_attempt_resend` теперь `now >= last + MIN`
+(`notes/i2pd-bugs.md`, п. 3). `92ae568b` (pending outgoing session on
+terminate) у нас уже покрыт: `remove_session_reason` чистит
+`by_endpoint`/`by_ident`.
+
+Осталось: главный бинарник с конфигом (`src/bin/common/main.rs`),
+UDP-форма API (`WANTS.txt`), постоянные ключи destination'а.
 
 ## Грепы следующей итерации
 
 ```sh
-grep -n "closest_routers" src/router_context.rs
-grep -n "request_peers_from_search_reply" -A30 src/router_context.rs
-grep -n "RequestDestination\|m_LeaseSetRequests\|m_RemoteLeaseSets" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp
-grep -n "CreateLeaseSetDatabaseLookupMsg" -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/I2NPProtocol.cpp
-grep -n "Not Floodfill, LeaseSet" -B10 -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
-grep -n "HandleDatabaseSearchReplyMsg\|RequestRouter" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDbRequests.cpp
-grep -n "LeaseSetIgnored\|store_lease_set" src/router_context.rs src/router.rs
-grep -n "pub fn request_lease_set" src/router.rs src/router_context.rs
-grep -rn "tcp_stream\|tcp_bind_inapp\|tcp_bind_os" src examples tests WANTS.txt
-grep -n "StreamManager\|enable_streaming\|stream_accept\|stream_listen" src/router_context.rs src/stream.rs
+grep -n "pub fn serve\|run_with_app\|pump_app" src/app.rs src/router.rs
+grep -n "tcp_stream\|tcp_bind_inapp\|tcp_bind_os" -A20 src/app.rs
+grep -n "fn start_connect\|fn poll_connects\|fn try_read\|fn dispatch" -A25 src/app.rs
+grep -n "impl StreamBackend for RouterContext" -A60 src/app.rs
+grep -n "StreamingDestination::" -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp
+grep -n "m_LocalPort\|Accept" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp | head -20
+grep -rn "RouterConfigBuilder\|ListenEndpoint\|RouterConfig::builder" src examples src/bin
+grep -n "struct Ssu2Pool\|fn start_connect\|by_endpoint" src/ssu2_pool.rs
 ```

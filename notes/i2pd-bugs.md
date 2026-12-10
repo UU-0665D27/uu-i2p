@@ -87,10 +87,13 @@ ECIES-сессию закрыт в `b8936035`; сам off-by-one в
   SSU2_RESEND_ATTEMPT_MIN_INTERVAL` → `return 0`.
 - Последствие: `Resend` можно вызвать сколько угодно часто; сам лимит
   задумывался против шторма переотправок. Не security, но логическая ошибка.
-- Статус: в локальном клоне (`7ab983ac`) не исправлено.
-- У нас: решение вынесено в `Ssu2Policy::can_attempt_resend`
-  (`src/ssu2_policy.rs`), дефолт воспроизводит фактическое поведение i2pd
-  (троттлинга нет); исправленный вариант — своя реализация трейта. Тик
+- Статус: **исправлено апстримом** `b14a4eb9` (PR #2693, 2026-12-09):
+  ```cpp
+  if (ts < m_LastResendAttemptTime + SSU2_RESEND_ATTEMPT_MIN_INTERVAL) return 0;
+  ```
+- У нас: `Ssu2Policy::can_attempt_resend` (`src/ssu2_policy.rs`) повторяет
+  исправленное условие (`now >= last + MIN`), тест —
+  `tests/ssu2_policy.rs::can_attempt_resend_throttles_min_interval`. Тик
   переотправки — `SessionTimers::resend_step` (`src/ssu2_timers.rs`).
 
 ## 4. `std::string_view`: assert при подсчёте длины — точка DoS

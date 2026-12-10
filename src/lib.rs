@@ -1,3 +1,4 @@
+pub mod app;
 pub mod base32;
 pub mod base64;
 pub mod config;
@@ -83,6 +84,10 @@ pub mod tunnel_pool;
 pub mod tunnel_reassembly;
 pub mod variable_tunnel_build;
 
+pub use app::{
+    APP_CONNECT_TIMEOUT_MS, APP_DEFAULT_PORT, APP_MAX_PENDING_READS, AppConfig, AppState, Client,
+    Command, Control, Listener, Reader, RouterApp, Session, StreamBackend, Writer, parse_b32_local,
+};
 pub use config::{
     DEFAULT_NET_ID, DEFAULT_VERSION, ListenEndpoint, RouterConfig, RouterConfigBuilder, Transport,
 };
