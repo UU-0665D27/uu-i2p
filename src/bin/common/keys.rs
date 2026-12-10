@@ -5,19 +5,24 @@
 //!
 //! | файл          | размер | поля                                                   |
 //! |---------------|--------|--------------------------------------------------------|
-//! | `router.keys` | 455    | identity (391) + crypto private (32) + signing private (32) |
-//! | `ntcp2.keys`  | 80     | static public (32), static private (32), `iv` (16)     |
-//! | `ssu2.keys`   | 96     | static public (32), static private (32), `intro` (32)  |
+//! | `router.keys`      | 455 | identity (391) + crypto private (32) + signing private (32) |
+//! | `ntcp2.keys`       | 80  | static public (32), static private (32), `iv` (16)          |
+//! | `ssu2.keys`        | 96  | static public (32), static private (32), `intro` (32)       |
+//! | `destination.keys` | 455 | identity (391) + crypto private (32) + signing private (32) |
 //!
-//! `router.keys` — это формат [`uu_i2p::I2PPrivateKeys`] (тот же, что у
-//! `.dat` destination'ов), поэтому отдельный парсер не нужен.
+//! `router.keys`/`destination.keys` — это формат
+//! [`uu_i2p::I2PPrivateKeys`] (тот же, что у `.dat` destination'ов),
+//! поэтому отдельный парсер не нужен. `destination.keys` хранит
+//! идентичность destination'а приложения, чтобы b32 не менялся после
+//! перезапуска; i2pd для клиентских туннелей берёт ключи из файла
+//! `keys` рядом с конфигом, у нас — один файл в `datadir`.
 //!
 //! ## Поведение при битом файле
 //!
 //! `ntcp2.keys`/`ssu2.keys` неверной длины i2pd молча игнорирует и
-//! создаёт новые — здесь так же, только с `warn!`. `router.keys` —
-//! идентичность роутера: при ошибке разбора запуск падает, чтобы не
-//! затереть личность новым b32.
+//! создаёт новые — здесь так же, только с `warn!`. `router.keys` и
+//! `destination.keys` — идентичности: при ошибке разбора запуск падает,
+//! чтобы не затереть личность новым b32.
 //!
 //! ## Раздельные статические ключи
 //!
@@ -42,6 +47,8 @@ pub const ROUTER_KEYS: &str = "router.keys";
 pub const NTCP2_KEYS: &str = "ntcp2.keys";
 /// Имя файла static-ключа и intro-ключа SSU2.
 pub const SSU2_KEYS: &str = "ssu2.keys";
+/// Имя файла идентичности destination'а приложения.
+pub const DESTINATION_KEYS: &str = "destination.keys";
 
 /// Длина `ntcp2.keys` (`sizeof(NTCP2PrivateKeys)`).
 pub const NTCP2_KEYS_LEN: usize = 80;
@@ -62,8 +69,13 @@ pub enum Error {
         /// Фактическая длина.
         got: usize,
     },
-    /// `router.keys` не разобрался.
-    Keys(I2PError),
+    /// Файл идентичности не разобрался.
+    Identity {
+        /// Имя файла.
+        file: &'static str,
+        /// Ошибка [`uu_i2p::I2PPrivateKeys::from_buffer`].
+        error: I2PError,
+    },
 }
 
 impl fmt::Display for Error {
@@ -75,7 +87,7 @@ impl fmt::Display for Error {
                 expected,
                 got,
             } => write!(f, "keys: {file}: ожидалось {expected} байт, получено {got}"),
-            Self::Keys(error) => write!(f, "keys: router.keys: {error}"),
+            Self::Identity { file, error } => write!(f, "keys: {file}: {error}"),
         }
     }
 }
@@ -84,7 +96,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::Keys(error) => Some(error),
+            Self::Identity { error, .. } => Some(error),
             Self::Length { .. } => None,
         }
     }
@@ -93,12 +105,6 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
-    }
-}
-
-impl From<I2PError> for Error {
-    fn from(error: I2PError) -> Self {
-        Self::Keys(error)
     }
 }
 
@@ -278,19 +284,60 @@ impl Ssu2Keys {
 /// # Errors
 ///
 /// [`Error::Io`] — файл есть, но не читается/не пишется;
-/// [`Error::Keys`] — `router.keys` не разобрался (личность не
+/// [`Error::Identity`] — `router.keys` не разобрался (личность не
 /// перезаписываем).
 pub fn load_or_create_router(datadir: &Path) -> Result<I2PPrivateKeys, Error> {
     let path = datadir.join(ROUTER_KEYS);
     match fs::read(&path) {
-        Ok(buf) => Ok(I2PPrivateKeys::from_buffer(&buf)?),
+        Ok(buf) => parse_identity(&buf, ROUTER_KEYS),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let keys = I2PPrivateKeys::generate_default()?;
-            write_private(&path, &keys.to_buffer()?)?;
+            let keys = generate_identity(ROUTER_KEYS)?;
+            write_private(&path, &serialize_identity(&keys, ROUTER_KEYS)?)?;
             Ok(keys)
         }
         Err(error) => Err(Error::Io(error)),
     }
+}
+
+/// Читает `destination.keys` или создаёт новую идентичность
+/// destination'а.
+///
+/// Файл отличается от `router.keys` только назначением: формат тот же
+/// [`uu_i2p::I2PPrivateKeys`], поэтому b32 destination'а сохраняется
+/// между запусками.
+///
+/// # Errors
+///
+/// [`Error::Io`] — файл есть, но не читается/не пишется;
+/// [`Error::Identity`] — `destination.keys` не разобрался (личность не
+/// перезаписываем).
+pub fn load_or_create_destination(datadir: &Path) -> Result<I2PPrivateKeys, Error> {
+    let path = datadir.join(DESTINATION_KEYS);
+    match fs::read(&path) {
+        Ok(buf) => parse_identity(&buf, DESTINATION_KEYS),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let keys = generate_identity(DESTINATION_KEYS)?;
+            write_private(&path, &serialize_identity(&keys, DESTINATION_KEYS)?)?;
+            Ok(keys)
+        }
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+/// Разбирает файл идентичности, подставляя имя файла в ошибку.
+fn parse_identity(buf: &[u8], file: &'static str) -> Result<I2PPrivateKeys, Error> {
+    I2PPrivateKeys::from_buffer(buf).map_err(|error| Error::Identity { file, error })
+}
+
+/// Генерирует новую идентичность, подставляя имя файла в ошибку.
+fn generate_identity(file: &'static str) -> Result<I2PPrivateKeys, Error> {
+    I2PPrivateKeys::generate_default().map_err(|error| Error::Identity { file, error })
+}
+
+/// Сериализует идентичность, подставляя имя файла в ошибку.
+fn serialize_identity(keys: &I2PPrivateKeys, file: &'static str) -> Result<Vec<u8>, Error> {
+    keys.to_buffer()
+        .map_err(|error| Error::Identity { file, error })
 }
 
 /// Читает `ntcp2.keys` или создаёт новый (битый файл — как i2pd,

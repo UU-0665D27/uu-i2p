@@ -2523,6 +2523,33 @@ stored без CRC, `report.added <= files`, очистка обнуляет `add
 live-проверка скачивания с настоящего reseed-сервера, истечение RI в
 netDb.
 
+36. **Постоянная идентичность destination'а (`destination.keys`).**
+
+Раньше ключи destination'а генерировались на процесс, и b32 менялся
+после перезапуска (`// TODO(destination-keys)`). Теперь `common` держит
+их в `datadir/destination.keys` рядом с `router.keys`: формат тот же
+[`uu_i2p::I2PPrivateKeys`] (identity 391 + crypto private 32 + signing
+private 32, 455 байт), отдельный парсер не нужен.
+
+`keys::load_or_create_destination` повторяет поведение
+`load_or_create_router`: файла нет — генерируем `EdDSA` + `ECIES-X25519`
+и пишем с правами `0600`; файл битый — запуск падает с
+`Error::Identity { file, error }`, личность не перезаписывается
+(в i2pd клиентские destination'ы лежат в `destinations/<ident>.<keyType>.dat`,
+`Destination.cpp:1542`; ключ не перегенерируется молча).
+
+`Error::Keys` заменён на `Error::Identity { file, error }`, чтобы
+ошибка называла конкретный файл (`router.keys`/`destination.keys`).
+
+Тесты `tests/keys.rs` (+3): b32 переживает повторную загрузку, битый
+`destination.keys` не перезаписывается, сообщение об ошибке содержит
+имя файла; проверка прав `0600` расширена на новый файл. Фаззер `Keys`
+покрывает общий формат `I2PPrivateKeys` (комментарий обновлён). Оба
+файла — один и тот же wire-формат, поэтому отдельная цель не нужна.
+
+Не сделано: `router.info` при старте не переиспользуется, истечение RI
+в netDb.
+
 ## Грепы следующей итерации
 
 ```sh

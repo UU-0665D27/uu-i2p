@@ -13,8 +13,8 @@ use std::{
 };
 
 use keys::{
-    Error, NTCP2_KEYS_LEN, Ntcp2Keys, ROUTER_KEYS, SSU2_KEYS_LEN, Ssu2Keys, load_or_create_ntcp2,
-    load_or_create_router, load_or_create_ssu2,
+    DESTINATION_KEYS, Error, NTCP2_KEYS_LEN, Ntcp2Keys, ROUTER_KEYS, SSU2_KEYS_LEN, Ssu2Keys,
+    load_or_create_destination, load_or_create_ntcp2, load_or_create_router, load_or_create_ssu2,
 };
 
 /// Временный каталог, удаляемый при выходе.
@@ -170,9 +170,70 @@ fn corrupt_router_identity_is_not_overwritten() {
     let path = dir.path().join(ROUTER_KEYS);
     fs::write(&path, b"not a router.keys").expect("пишем битый файл");
     let error = load_or_create_router(dir.path()).expect_err("разбор падает");
-    assert!(matches!(error, Error::Keys(_)));
+    assert!(matches!(
+        error,
+        Error::Identity {
+            file: "router.keys",
+            ..
+        }
+    ));
     // Файл не перезаписан: личность роутера не теряется.
     assert_eq!(fs::read(&path).expect("файл есть"), b"not a router.keys");
+}
+
+#[test]
+fn destination_identity_is_persistent_and_keeps_b32() {
+    let dir = TempDir::new("destination-keys");
+    let first = load_or_create_destination(dir.path()).expect("создаётся");
+    let second = load_or_create_destination(dir.path()).expect("читается");
+    assert_eq!(
+        first.to_buffer().expect("сериализуется"),
+        second.to_buffer().expect("сериализуется")
+    );
+    assert_eq!(
+        first.public().ident_hash().to_base32(),
+        second.public().ident_hash().to_base32(),
+        "b32 destination'а должен переживать перезапуск"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(DESTINATION_KEYS))
+            .expect("файл есть")
+            .len(),
+        first.to_buffer().expect("сериализуется").len()
+    );
+}
+
+#[test]
+fn corrupt_destination_identity_is_not_overwritten() {
+    let dir = TempDir::new("destination-corrupt");
+    let path = dir.path().join(DESTINATION_KEYS);
+    fs::write(&path, b"not a destination.keys").expect("пишем битый файл");
+    let error = load_or_create_destination(dir.path()).expect_err("разбор падает");
+    assert!(matches!(
+        error,
+        Error::Identity {
+            file: "destination.keys",
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read(&path).expect("файл есть"),
+        b"not a destination.keys"
+    );
+}
+
+#[test]
+fn identity_errors_name_the_file() {
+    let error = keys::Error::Identity {
+        file: "destination.keys",
+        error: uu_i2p::I2PError::Unsupported("test"),
+    };
+    assert!(
+        error
+            .to_string()
+            .starts_with("keys: destination.keys: unsupported"),
+        "{error}"
+    );
 }
 
 #[cfg(unix)]
@@ -184,7 +245,8 @@ fn secrets_are_created_with_0600() {
     load_or_create_ntcp2(dir.path()).expect("создаётся");
     load_or_create_ssu2(dir.path()).expect("создаётся");
     load_or_create_router(dir.path()).expect("создаётся");
-    for name in ["ntcp2.keys", "ssu2.keys", ROUTER_KEYS] {
+    load_or_create_destination(dir.path()).expect("создаётся");
+    for name in ["ntcp2.keys", "ssu2.keys", ROUTER_KEYS, DESTINATION_KEYS] {
         let mode = fs::metadata(dir.path().join(name))
             .expect("файл есть")
             .permissions()

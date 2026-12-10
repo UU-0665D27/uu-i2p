@@ -6,9 +6,9 @@
 //! Без `--conf` читается `src/bin/common/i2pd.conf` (относительно
 //! текущего каталога); если файла нет — работают дефолты [`conf`],
 //! совпадающие с i2pd. Секции `[ssu2]`/`[ntcp2]` включают транспорты;
-//! из `datadir` читаются ключи (`router.keys`, `ntcp2.keys`,
-//! `ssu2.keys`, см. [`keys`]) и netDb (`netDb/r*/routerInfo-*.dat`,
-//! см. [`uu_i2p::NetDbStore`]).
+//! из `datadir` читаются ключи (`router.keys`, `destination.keys`,
+//! `ntcp2.keys`, `ssu2.keys`, см. [`keys`]) и netDb
+//! (`netDb/r*/routerInfo-*.dat`, см. [`uu_i2p::NetDbStore`]).
 //!
 //! Сборка повторяет `i2pd` (`daemon/Daemon.cpp`,
 //! `RouterContext::Load`): идентичность из `router.keys`, ключи
@@ -21,7 +21,6 @@
 //!
 //! ## Ограничения текущей итерации
 //!
-//! - ключи destination'а эфемерные: `b32` меняется после перезапуска;
 //! - `router.info` не переиспользуется: caps/floodfill берутся из
 //!   конфигурации, а не из прошлого запуска;
 //! - `reseed.proxy` и `meshnets.yggdrasil` не поддержаны (конфиг
@@ -45,8 +44,8 @@ use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use uu_i2p::{
-    AppConfig, BanList, I2PPrivateKeys, I2PX25519Keys, NetDbStore, Ntcp2Local, Ntcp2Transport,
-    Router, RouterApp, RouterConfig, RouterContext, Ssu2Local, Ssu2Pool, TunnelPoolConfig,
+    AppConfig, BanList, I2PX25519Keys, NetDbStore, Ntcp2Local, Ntcp2Transport, Router, RouterApp,
+    RouterConfig, RouterContext, Ssu2Local, Ssu2Pool, TunnelPoolConfig,
     reseed::{self, HttpsReseedSource},
     router::SystemClock,
 };
@@ -183,6 +182,11 @@ fn init_logging(config: &conf::Config) -> Result<(), BoxError> {
 /// Поднимает сокеты, собирает конфиг роутера и отдаёт его приложению.
 async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp, BoxError> {
     let router_keys = keys::load_or_create_router(datadir)?;
+    let destination_keys = keys::load_or_create_destination(datadir)?;
+    info!(
+        b32 = %destination_keys.public().ident_hash().to_base32(),
+        "common: destination загружен"
+    );
     let ntcp2_keys = keys::load_or_create_ntcp2(datadir)?;
     let ssu2_keys = if config.ssu2.enabled {
         Some(keys::load_or_create_ssu2(datadir)?)
@@ -276,11 +280,6 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
         router.attach(transport)?;
     }
 
-    // Ключи destination'а пока эфемерные: b32 меняется после
-    // перезапуска. `// TODO(destination-keys)`: файл в `datadir`, как
-    // `*.dat` у i2pd-клиентов.
-    warn!("common: ключи destination'а эфемерные, b32 изменится после перезапуска");
-    let destination_keys = I2PPrivateKeys::generate_default()?;
     let router = router.with_netdb_store(netdb_store, config.netdb_interval);
     Ok(router.serve(&AppConfig::new(destination_keys))?)
 }
