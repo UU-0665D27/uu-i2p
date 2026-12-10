@@ -5,10 +5,10 @@
 //!
 //! Без `--conf` читается `src/bin/common/i2pd.conf` (относительно
 //! текущего каталога); если файла нет — работают дефолты [`conf`],
-//! совпадающие с i2pd. Секции `[ssu2]`/`[ntcp2]` включают транспорты,
-//! `router.info` и netDb между запусками пока не сохраняются — из
-//! `datadir` читаются только ключи (`router.keys`, `ntcp2.keys`,
-//! `ssu2.keys`, см. [`keys`]).
+//! совпадающие с i2pd. Секции `[ssu2]`/`[ntcp2]` включают транспорты;
+//! из `datadir` читаются ключи (`router.keys`, `ntcp2.keys`,
+//! `ssu2.keys`, см. [`keys`]) и netDb (`netDb/r*/routerInfo-*.dat`,
+//! см. [`uu_i2p::NetDbStore`]).
 //!
 //! Сборка повторяет `i2pd` (`daemon/Daemon.cpp`,
 //! `RouterContext::Load`): идентичность из `router.keys`, ключи
@@ -24,6 +24,8 @@
 //! - ключи destination'а эфемерные: `b32` меняется после перезапуска;
 //! - `router.info` не переиспользуется: caps/floodfill берутся из
 //!   конфигурации, а не из прошлого запуска;
+//! - reseed не реализован: пустой `netDb` не пополняется сам, пока
+//!   роутер ни с кем не соединился;
 //! - постквантовые версии транспортов не поддерживаются.
 
 mod conf;
@@ -43,8 +45,8 @@ use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use uu_i2p::{
-    AppConfig, BanList, I2PPrivateKeys, I2PX25519Keys, Ntcp2Local, Ntcp2Transport, Router,
-    RouterApp, RouterConfig, RouterContext, Ssu2Local, Ssu2Pool,
+    AppConfig, BanList, I2PPrivateKeys, I2PX25519Keys, NetDbStore, Ntcp2Local, Ntcp2Transport,
+    Router, RouterApp, RouterConfig, RouterContext, Ssu2Local, Ssu2Pool,
 };
 
 /// Корень ошибок бинарника: всё, что умеет `Display`.
@@ -52,6 +54,9 @@ type BoxError = Box<dyn StdError + Send + Sync>;
 
 /// Конфиг по умолчанию — рядом с исходниками бинарника.
 const DEFAULT_CONF: &str = "src/bin/common/i2pd.conf";
+
+/// Свой `RouterInfo` в `datadir` (`ROUTER_INFO`, `RouterContext.h:30`).
+const ROUTER_INFO: &str = "router.info";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -226,10 +231,14 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
     }
     let router_config = builder.build()?;
 
-    let mut router = Router::new(RouterContext::new(router_config)?);
-    let own = *router.context().own_ident_hash();
-    let own_ri = router.context().own_ri().to_buffer()?;
+    let mut context = RouterContext::new(router_config)?;
+    let own = *context.own_ident_hash();
+    let own_ri = context.own_ri().to_buffer()?;
     info!(ident = %own.to_base64(), "common: собран RouterInfo");
+    save_router_info(datadir, &own_ri);
+    let netdb_store = load_netdb(&mut context, datadir, i32::from(config.net_id));
+
+    let mut router = Router::new(context);
 
     // Один список банов на SSU2 и NTCP2, как `Transports::m_BanList`.
     let ban = Arc::new(BanList::new());
@@ -255,5 +264,49 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
     // `*.dat` у i2pd-клиентов.
     warn!("common: ключи destination'а эфемерные, b32 изменится после перезапуска");
     let destination_keys = I2PPrivateKeys::generate_default()?;
+    let router = router.with_netdb_store(netdb_store, config.netdb_interval);
     Ok(router.serve(&AppConfig::new(destination_keys))?)
+}
+
+/// Пишет собранный `RouterInfo` в `datadir/router.info`.
+///
+/// `RouterContext::UpdateRouterInfo` (`RouterContext.cpp:262-295`)
+/// сохраняет RI в `datadir/router.info` после каждой сборки. Ошибка
+/// записи не фатальна: роутер работает и без файла.
+fn save_router_info(datadir: &Path, own_ri: &[u8]) {
+    let path = datadir.join(ROUTER_INFO);
+    match fs::write(&path, own_ri) {
+        Ok(()) => info!(path = %path.display(), "common: router.info сохранён"),
+        Err(error) => warn!(path = %path.display(), %error, "common: router.info не сохранён"),
+    }
+}
+
+/// Загружает netDb с диска до запуска транспортов (`NetDb::Load`,
+/// `NetDb.cpp:625`).
+///
+/// Свой RI в хранилище не лежит — его отсекает
+/// [`NetDbStore::load_into`]. Сеть без единого RI бесполезна: reseed
+/// пока не реализован, о чём пишем `warn!`.
+fn load_netdb(context: &mut RouterContext, datadir: &Path, net_id: i32) -> NetDbStore {
+    let own = *context.own_ident_hash();
+    let mut store = NetDbStore::new(datadir);
+    let loaded = store.load_into(
+        context.netdb_mut(),
+        &own,
+        uu_i2p::timestamp::now_ms(),
+        net_id,
+    );
+    info!(
+        loaded = loaded.routers.len(),
+        rejected = loaded.rejected,
+        malformed = loaded.malformed,
+        unreadable = loaded.unreadable,
+        "common: netDb загружен"
+    );
+    if loaded.routers.is_empty() {
+        warn!(
+            "common: netDb пуст — роутер не с кем говорить (reseed не реализован, см. notes/todo)"
+        );
+    }
+    store
 }

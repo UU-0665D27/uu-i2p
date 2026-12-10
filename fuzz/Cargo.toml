@@ -54,3 +54,10 @@ path = "fuzz_targets/Keys.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "NetDbStore"
+path = "fuzz_targets/NetDbStore.rs"
+test = false
+doc = false
+bench = false

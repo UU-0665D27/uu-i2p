@@ -34,6 +34,7 @@ pub mod local_destination;
 pub mod lsdb;
 pub mod netdb;
 pub mod netdb_requests;
+pub mod netdb_store;
 pub mod ntcp2;
 pub mod ntcp2_pool;
 pub mod outbound_tunnel;
@@ -128,6 +129,7 @@ pub use lsdb::{
     LEASE_ENDDATE_THRESHOLD_MS, Lsdb, LsdbEntry, LsdbOutcome, MAX_LS_BUFFER_SIZE, MAX_LSDB_BYTES,
 };
 pub use netdb::{AcceptAllReachability, I2pdReachability, InsertOutcome, NetDb, Reachability};
+pub use netdb_store::{LoadResult, NETDB_DIR, RejectReason, Store as NetDbStore, SyncReport};
 pub use ntcp2::Ntcp2Local;
 pub use ntcp2_pool::{Ntcp2Pool, Ntcp2Timers, PoolEvent};
 pub use outbound_tunnel::OutboundTunnel;

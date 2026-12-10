@@ -136,6 +136,21 @@ pub const NETDB_EXPIRATION_TIMEOUT_THRESHOLD: Duration = Duration::from_mins(2);
 /// может принадлежать давно ушедшему роутеру.
 pub const NETDB_MAX_EXPIRATION_TIMEOUT: Duration = Duration::from_hours(27);
 
+/// Максимальный возраст RI на диске
+/// (`NETDB_MAX_OFFLINE_EXPIRATION_TIMEOUT`, 180 суток, `NetDb.hpp:52`).
+///
+/// `NetDb::LoadRouterInfo` (`NetDb.cpp:535`) не загружает RI старше
+/// этого срока и удаляет файл.
+pub const NETDB_MAX_OFFLINE_EXPIRATION_TIMEOUT: Duration = Duration::from_hours(180 * 24);
+
+/// Минимальный интервал сохранения netDb
+/// (`NETDB_MIN_PERSIST_INTERVAL`, 15 с, `NetDb.hpp:64`).
+pub const NETDB_MIN_PERSIST_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Максимальный интервал сохранения netDb
+/// (`NETDB_MAX_PERSIST_INTERVAL`, 30 минут, `NetDb.hpp:65`).
+pub const NETDB_MAX_PERSIST_INTERVAL: Duration = Duration::from_mins(30);
+
 /// Минимальная версия роутера (`NETDB_MIN_ALLOWED_VERSION`, 0.9.57).
 ///
 /// Как и в i2pd, версия — это склейка цифр из property `router.version`

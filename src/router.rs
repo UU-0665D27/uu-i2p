@@ -102,7 +102,8 @@ use crate::{
     i2np::I2npMessageType,
     i2np_message::{I2npBody, I2npMessage},
     lease_set_requests::RequestOutcome,
-    netdb::NETDB_MIN_ALLOWED_VERSION,
+    netdb::{NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_PERSIST_INTERVAL},
+    netdb_store::Store as NetDbStore,
     ntcp2::Ntcp2Local,
     ntcp2_pool::{Ntcp2Pool, PoolEvent},
     router_context::{
@@ -902,6 +903,14 @@ pub struct Router {
     /// (`NetDbRequests::ScheduleExploratory`, `NetDbRequests.cpp:522`).
     /// Срок пересчитывается после каждой пачки (свежий разброс).
     next_exploratory_ms: u64,
+    /// Хранилище netDb на диске (`persist.netdbinterval` в i2pd).
+    ///
+    /// `None` — не сохраняем (тесты и роутер без `datadir`).
+    netdb_store: Option<Box<NetDbStore>>,
+    /// Как часто [`NetDbStore::sync`] (`persist.netdbinterval`).
+    netdb_persist_interval: Duration,
+    /// Когда следующий [`NetDbStore::sync`].
+    next_netdb_persist_ms: u64,
 }
 
 impl Router {
@@ -932,7 +941,25 @@ impl Router {
             publish_deadline_ms: None,
             publish_excluded: HashSet::new(),
             next_exploratory_ms,
+            netdb_store: None,
+            netdb_persist_interval: NETDB_MIN_PERSIST_INTERVAL,
+            next_netdb_persist_ms: 0,
         }
+    }
+
+    /// Включает сохранение netDb на диск.
+    ///
+    /// Загрузка — до [`Self::new`] ([`NetDbStore::load_into`] в
+    /// [`crate::RouterContext::netdb_mut`]); здесь только запись по
+    /// тику раз в `interval` (`persist.netdbinterval`, 15..1800 с —
+    /// clamp в конфиге, как `NetDb::Start`) и финальная
+    /// синхронизация при остановке.
+    #[must_use]
+    pub fn with_netdb_store(mut self, store: NetDbStore, interval: Duration) -> Self {
+        self.netdb_store = Some(Box::new(store));
+        self.netdb_persist_interval = interval;
+        self.next_netdb_persist_ms = self.clock.now_ms();
+        self
     }
 
     /// Заменяет часы (для тестов).
@@ -1233,6 +1260,8 @@ impl Router {
             }
         };
         self.events_rx = Some(events);
+        // Финальная запись: цикл мог остановиться раньше тика.
+        self.flush_netdb();
         result
     }
 
@@ -1283,6 +1312,12 @@ impl Router {
         let expired = self.context.expire_lease_sets(now_ms);
         if expired != 0 {
             debug!(expired, "router: просроченные LeaseSet удалены");
+        }
+
+        // `NetDb::SaveUpdated` по `persist.netdbinterval`
+        // (`NetDb.cpp:630`): не чаще `NETDB_MIN_PERSIST_INTERVAL`.
+        if now_ms >= self.next_netdb_persist_ms {
+            self.sync_netdb(now_ms);
         }
 
         // i2pd `TransitTunnels::ManageTunnels` (`TransitTunnel.cpp:531`).
@@ -1706,6 +1741,33 @@ impl Router {
             msg_id,
             "router: DeliveryStatus без нашего ожидания (destination-подтверждение?)"
         );
+    }
+
+    /// Синхронизирует netDb с диском, если хранилище включено.
+    ///
+    /// `now_ms` = [`u64::MAX`] — принудительная синхронизация, следующий
+    /// срок не сдвигается.
+    fn sync_netdb(&mut self, now_ms: u64) {
+        let interval_ms =
+            u64::try_from(self.netdb_persist_interval.as_millis()).unwrap_or(u64::MAX);
+        self.next_netdb_persist_ms = now_ms.saturating_add(interval_ms);
+        self.flush_netdb();
+    }
+
+    /// Пишет netDb на диск, если хранилище включено.
+    fn flush_netdb(&mut self) {
+        let Some(store) = self.netdb_store.as_mut() else {
+            return;
+        };
+        let own = *self.context.own_ident_hash();
+        let report = store.sync(self.context.netdb(), &own);
+        if report.saved != 0 || report.removed != 0 {
+            debug!(
+                saved = report.saved,
+                removed = report.removed,
+                "router: netDb сохранён"
+            );
+        }
     }
 
     /// Обрабатывает событие одного транспорта.

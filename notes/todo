@@ -2399,15 +2399,55 @@ roundtrip, длины, права 0600, пересоздание битых кл
 `SelectRandomPort` (сейчас ОС), `ntcp2.keys` не создаётся, если NTCP2
 выключен (сейчас создаётся всегда).
 
+33. **Хранилище netDb на диске (`netDb/r*/routerInfo-*.dat`).**
+
+Раскладка i2pd (`fs::HashedStorage`, `FS.cpp:275-360`): 64 подкаталога
+`r<символ base64>`, файл `routerInfo-<ident base64>.dat`; base64 —
+i2p-алфавит с padding (`Base.cpp:77-138`). `src/netdb_store.rs`:
+`path_for`/`subdir_for`/`file_name_for` — чистые, их гоняет фаззер;
+`reject_reason` повторяет `NetDb::LoadRouterInfo` (`NetDb.cpp:532-557`):
+недостижимый (нет адресов/чужой `netId`/нет `router.version`), старше
+180 суток (`NETDB_MAX_OFFLINE_EXPIRATION_TIMEOUT`) или версия < 0.9.57
+без `OPX` — файл удаляется. `Store::load_into` не кладёт свой RI в
+netDb; `Store::sync` пишет изменившиеся RI и удаляет пропавшие, но не
+трогает `own` — как `SaveUpdated`, где свой RI пропускается
+(`r == own`, `NetDb.cpp:676`).
+
+`Router::with_netdb_store(store, interval)` + запись по тику раз в
+`persist.netdbinterval` (clamp 15..1800 с, дефолт 60 — `Config.cpp:387`,
+`NetDb::Start`) и финальная синхронизация при остановке.
+Бинарник загружает netDb до запуска транспортов (`NetDb::Load` ->
+`NetDb::Start`, `NetDb.cpp:57-62`) и пишет `datadir/router.info`
+(`RouterContext::UpdateRouterInfo`, `RouterContext.cpp:262-295`).
+Переиспользование `router.info` при старте (caps/family, как
+`RouterContext.cpp:1196-1215`) — не сделано.
+
+Тесты: `tests/netdb_store.rs` (14: раскладка, фильтры, удаление
+битых/старых, `load_into`, `sync`), `tests/conf.rs` — clamp
+`persist.netdbinterval` (15..1800 с, дефолт 60). Фаззер
+`fuzz/fuzz_targets/NetDbStore.rs`: путь не выходит за корень, фильтр
+детерминирован и монотонен по времени, `TooOld` невозможен при
+`now_ms = 0`, `OldVersion` — ровно «старая версия без high-bandwidth»,
+чужой `netId` всегда `Unreachable`. Прогон: `NetDbStore` — 1 828 235
+исполнений (5041 новых пути), `Conf` после добавления `[persist]` —
+203 005; артефактов нет. Smoke: `--datadir` с одним чужим RI —
+`loaded = 1`, `router.info` записан.
+
+Не сделано: reseed (`reseed.file`/`reseed.zipfile`/`reseed.urls`,
+SU3-подпись), поэтому пустой netDb сам не пополняется; роутер не
+инициирует соединения с известными пирами сам — нет аналога
+`Transports::ConnectToRandomRouters`, так что загруженный netDb пока
+используется только для выбора флудфилла/туннельных пиров; истечение
+RI в netDb (`SaveUpdated` expiration) не реализовано — файлы
+вычищаются только при следующей загрузке по возрасту (180 суток).
+
 ## Грепы следующей итерации
 
 ```sh
-grep -n "mod conf\|mod keys\|load_config\|start_router" src/bin/common/main.rs
-grep -n "struct Settings\|struct Config\|fn resolve\|fn advertise\|fn bind_addr" -A25 src/bin/common/conf.rs
-grep -n "struct Ntcp2Keys\|struct Ssu2Keys\|load_or_create" -A20 src/bin/common/keys.rs
-grep -n "ntcp2_static\|ssu2_intro_key\|fn ntcp2_keys" -A10 src/config.rs
-grep -n "NewNTCP2Keys\|NewSSU2Keys\|LoadPrivateKeys\|router.keys" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
-grep -n "SelectRandomPort" -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
-grep -n "ssu2_static\|fn ssu2_keys" -A10 src/config.rs src/ssu2_pool.rs
-grep -rn "TODO(destination-keys)\|TODO(keys)" src
+grep -n "Reseed::Bootstrap\|LoadSU3File\|ReseedFromFile\|reseed\." -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Reseed.cpp
+grep -n "reseed\." -A3 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Config.cpp
+grep -n "NetDb::Reseed\|ReseedFromFloodfill\|LoadRouterInfo" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "struct Store\|fn load_into\|fn sync\|fn reject_reason" -A15 src/netdb_store.rs
+grep -n "with_netdb_store\|sync_netdb\|NETDB_MIN_PERSIST_INTERVAL" -A10 src/router.rs
+grep -n "load_netdb\|save_router_info\|ROUTER_INFO" -A10 src/bin/common/main.rs
 ```

@@ -12,6 +12,8 @@
 //! - общие: `datadir`, `netid`, `floodfill`, `reservedrange`, `nat`,
 //!   `ipv4`, `ipv6`, `host`, `address4`, `address6`, `port`, `log`,
 //!   `logfile`, `loglevel`;
+//! - `[persist]`: `netdbinterval` (секунды, clamp 15..1800 —
+//!   `NetDb::Start`, `NetDb.cpp:87-91`);
 //! - `[ssu2]`/`[ntcp2]`: `enabled`, `published`, `port`, `version`.
 //!
 //! Правила публикации адресов повторяют `RouterContext::NewRouterInfo`
@@ -38,6 +40,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
+    time::Duration,
 };
 
 use serde::Deserialize;
@@ -56,6 +59,18 @@ pub const DEFAULT_LOG_LEVEL: &str = "warn";
 /// Постквантовые варианты (SSU2 v3/4, NTCP2 v3/4/5, ML-KEM) — отдельная
 /// итерация; здесь они отвергаются, а не «упрощаются».
 pub const SUPPORTED_PROTOCOL_VERSION: u8 = 2;
+
+/// Интервал сохранения netDb по умолчанию, с
+/// (`persist.netdbinterval`, `Config.cpp:387`).
+pub const DEFAULT_NETDB_INTERVAL_SECS: u64 = 60;
+
+/// Нижняя граница `persist.netdbinterval`
+/// (`NETDB_MIN_PERSIST_INTERVAL`, `NetDb.hpp:64`), с.
+pub const MIN_NETDB_INTERVAL_SECS: u64 = 15;
+
+/// Верхняя граница `persist.netdbinterval`
+/// (`NETDB_MAX_PERSIST_INTERVAL`, `NetDb.hpp:65`), с.
+pub const MAX_NETDB_INTERVAL_SECS: u64 = 30 * 60;
 
 /// Ошибка конфигурации.
 #[derive(Debug)]
@@ -162,6 +177,8 @@ pub struct Settings {
     pub logfile: String,
     /// Минимальный уровень: `debug`, `info`, `warn`, `error`, `none`.
     pub loglevel: String,
+    /// Секция `[persist]`.
+    pub persist: Persist,
     /// Секция `[ssu2]`.
     pub ssu2: Transport,
     /// Секция `[ntcp2]`.
@@ -185,6 +202,7 @@ impl Default for Settings {
             log: String::new(),
             logfile: String::new(),
             loglevel: DEFAULT_LOG_LEVEL.to_owned(),
+            persist: Persist::default(),
             ssu2: Transport::default(),
             ntcp2: Transport::default(),
         }
@@ -267,6 +285,14 @@ impl Settings {
 
         self.ssu2.check("ssu2")?;
         self.ntcp2.check("ntcp2")?;
+
+        // `NetDb::Start` (`NetDb.cpp:87-91`): clamp, а не ошибка —
+        // i2pd молча чинит неверный интервал.
+        // Отрицательное значение тоже упирается в минимум, как в i2pd.
+        let min = i32::try_from(MIN_NETDB_INTERVAL_SECS).unwrap_or(i32::MIN);
+        let max = i32::try_from(MAX_NETDB_INTERVAL_SECS).unwrap_or(i32::MAX);
+        let netdb_secs = u64::try_from(self.persist.netdbinterval.clamp(min, max))
+            .unwrap_or(MIN_NETDB_INTERVAL_SECS);
         if !self.ssu2.enabled && !self.ntcp2.enabled {
             return Err(Error::invalid(
                 "ssu2.enabled",
@@ -290,6 +316,7 @@ impl Settings {
             log,
             logfile,
             log_level,
+            netdb_interval: Duration::from_secs(netdb_secs),
             ssu2: TransportConfig {
                 enabled: self.ssu2.enabled,
                 published: self.ssu2.published,
@@ -301,6 +328,23 @@ impl Settings {
                 port: self.ntcp2.port,
             },
         })
+    }
+}
+
+/// Секция `[persist]`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct Persist {
+    /// Интервал сохранения netDb, с; i2pd берёт `int`
+    /// (`Config.cpp:387`), диапазон чинит `NetDb::Start`.
+    pub netdbinterval: i32,
+}
+
+impl Default for Persist {
+    fn default() -> Self {
+        Self {
+            netdbinterval: i32::try_from(DEFAULT_NETDB_INTERVAL_SECS).unwrap_or(60),
+        }
     }
 }
 
@@ -380,6 +424,9 @@ pub struct Config {
     pub logfile: Option<PathBuf>,
     /// Минимальный уровень лога.
     pub log_level: LogLevel,
+    /// Как часто сохранять netDb на диск (clamp 15..1800 с,
+    /// `persist.netdbinterval`).
+    pub netdb_interval: Duration,
     /// SSU2.
     pub ssu2: TransportConfig,
     /// NTCP2.

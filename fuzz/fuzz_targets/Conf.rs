@@ -14,11 +14,15 @@
 //!   одно семейство адресов (`ipv4 || ipv6`);
 //! - порт транспорта — свой, иначе общий (`transport_port`);
 //! - рекламируемый адрес всегда того семейства, которое включено;
+//! - `persist.netdbinterval` всегда в 15..1800 с и равен clamp'у
+//!   исходного значения (`NetDb::Start`);
 //! - повторный разбор того же текста даёт тот же результат
 //!   (детерминизм, нет скрытого глобального состояния).
 
 #[path = "../../src/bin/common/conf.rs"]
 mod conf;
+
+use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 
@@ -28,6 +32,7 @@ fn check(text: &str) {
     };
     let ssu2_version = settings.ssu2.version;
     let ntcp2_version = settings.ntcp2.version;
+    let raw_interval = settings.persist.netdbinterval;
     let Ok(config) = settings.resolve() else {
         return;
     };
@@ -36,6 +41,14 @@ fn check(text: &str) {
     assert_eq!(ntcp2_version, conf::SUPPORTED_PROTOCOL_VERSION);
     assert!(config.ipv4 || config.ipv6);
     assert!(config.ssu2.enabled || config.ntcp2.enabled);
+
+    // `NetDb::Start` (`NetDb.cpp:87-91`): clamp 15..1800 с.
+    let min = i32::try_from(conf::MIN_NETDB_INTERVAL_SECS).expect("минимум в i32");
+    let max = i32::try_from(conf::MAX_NETDB_INTERVAL_SECS).expect("максимум в i32");
+    let expected = u64::try_from(raw_interval.clamp(min, max)).expect("clamp неотрицателен");
+    assert_eq!(config.netdb_interval, Duration::from_secs(expected));
+    assert!(config.netdb_interval >= Duration::from_secs(conf::MIN_NETDB_INTERVAL_SECS));
+    assert!(config.netdb_interval <= Duration::from_secs(conf::MAX_NETDB_INTERVAL_SECS));
 
     assert_eq!(
         config.transport_port(config.ssu2),

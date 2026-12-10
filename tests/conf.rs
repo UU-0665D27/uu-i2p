@@ -9,6 +9,7 @@ mod conf;
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    time::Duration,
 };
 
 use conf::{Error, LogLevel, LogTarget, Settings, expand_tilde};
@@ -66,6 +67,8 @@ fn empty_conf_matches_i2pd_defaults() {
     assert!(config.ntcp2.enabled && config.ntcp2.published);
     assert_eq!(config.ssu2.port, 0);
     assert_eq!(config.ntcp2.port, 0);
+    // `persist.netdbinterval` в i2pd по умолчанию 60 с.
+    assert_eq!(config.netdb_interval, Duration::from_secs(60));
     // У i2pd по умолчанию reservedrange = true, значит loopback не
     // публикуем.
     assert!(!config.allow_reserved_advertise());
@@ -351,4 +354,27 @@ fn log_levels_map_to_filters() {
             .expect("валидно");
         assert_eq!(config.log_level.filter(), filter);
     }
+}
+
+#[test]
+fn netdb_interval_is_clamped_like_netdb_start() {
+    // `NetDb::Start` (`NetDb.cpp:87-91`): меньше 15 с -> 15, больше
+    // 30 минут -> 30 минут.
+    for (raw, secs) in [("5", 15), ("15", 15), ("120", 120), ("5000", 1800)] {
+        let config = Settings::load(&format!("[persist]\nnetdbinterval = {raw}\n"), &[])
+            .expect("разбор")
+            .resolve()
+            .expect("валидно");
+        assert_eq!(
+            config.netdb_interval,
+            Duration::from_secs(secs),
+            "netdbinterval = {raw}"
+        );
+    }
+    // Отрицательное значение упирается в минимум, как и в i2pd.
+    let config = Settings::load("[persist]\nnetdbinterval = -1\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(config.netdb_interval, Duration::from_secs(15));
 }
