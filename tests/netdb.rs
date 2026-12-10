@@ -1,11 +1,15 @@
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::time::Duration;
 
     use uu_i2p::{
         I2PAddress, I2PTag, IdentHash, NetDb,
         ident_metrics::create_routing_key,
-        netdb::{InsertOutcome, xor_distance},
+        netdb::{
+            ExpirationFacts, InsertOutcome, NETDB_CHECK_FOR_EXPIRATION_UPTIME,
+            NETDB_EXPIRATION_UPTIME, NETDB_MIN_ROUTERS, xor_distance,
+        },
         private_keys::I2PPrivateKeys,
         router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
         timestamp::date_string,
@@ -700,5 +704,239 @@ mod tests {
 
         let limited = db.exploratory_non_floodfills_at(&target, 1, &HashSet::new(), now);
         assert_eq!(limited.len(), 1);
+    }
+    // ---- истечение RI (`NetDb::SaveUpdated`) -------------------------
+
+    /// RI с заданной версией: версия ниже 0.9.57 без `O`/`P`/`X`
+    /// считается недостижимой (`NetDb.cpp:719`).
+    fn make_ri_version(timestamp: u64, version: u32, floodfill: bool) -> FullRouterInfo {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let caps = if floodfill {
+            RouterInfoCaps::parse(b"fR")
+        } else {
+            RouterInfoCaps::parse(b"R")
+        };
+        let body = RouterInfo::builder()
+            .timestamp(timestamp)
+            .caps(caps)
+            .version(version)
+            .net_id(2)
+            .add_address(I2PAddress::ntcp2_published(
+                "127.0.0.1".parse().unwrap(),
+                9000,
+                I2PTag::from_array([0x11; 32]),
+                [0x22; 16],
+            ))
+            .build();
+        FullRouterInfo::from_keys(&keys, body).unwrap()
+    }
+
+    /// `NETDB_MIN_ROUTERS` записей + своя: ровно столько, чтобы
+    /// `checkForExpiration` включился (`total > 90`).
+    fn db_over_threshold(timestamp: u64) -> NetDb {
+        let mut db = NetDb::new();
+        for _ in 0..NETDB_MIN_ROUTERS {
+            db.insert(make_ri(0, timestamp, false));
+        }
+        assert_eq!(db.len(), NETDB_MIN_ROUTERS);
+        db
+    }
+
+    fn facts<'a>(
+        now_ms: u64,
+        uptime: Duration,
+        own: &'a IdentHash,
+        connected: &'a HashSet<IdentHash>,
+    ) -> ExpirationFacts<'a> {
+        ExpirationFacts {
+            now_ms,
+            uptime,
+            own,
+            is_floodfill: false,
+            num_peers: 0,
+            is_low_rate: false,
+            connected,
+            trusted: &EMPTY,
+        }
+    }
+
+    static EMPTY: std::sync::LazyLock<HashSet<IdentHash>> = std::sync::LazyLock::new(HashSet::new);
+
+    #[test]
+    fn expiration_is_skipped_before_ten_minutes() {
+        let now = 1_700_000_000_000u64;
+        let mut db = db_over_threshold(now - 26 * 60 * 60 * 1000);
+        let own = ident(0);
+        let connected = HashSet::new();
+        let report = db.expire_router_infos(&facts(
+            now,
+            NETDB_CHECK_FOR_EXPIRATION_UPTIME
+                .checked_sub(Duration::from_secs(1))
+                .expect("10 мин - 1 с"),
+            &own,
+            &connected,
+        ));
+        assert!(!report.checked, "uptime меньше 10 минут");
+        assert_eq!(report.expired, 0, "без проверки никто не истекает");
+        assert!(
+            db.iter().all(|(_, ri)| db.is_reachable(ri)),
+            "флаги не тронуты"
+        );
+    }
+
+    #[test]
+    fn expired_router_is_marked_and_revived_by_connection() {
+        let now = 1_700_000_000_000u64;
+        // 27 ч — больше сокращённого срока при total = 91
+        // (90 мин + (27 ч - 90 мин) * 90 / 91 ≈ 26.7 ч).
+        let mut db = db_over_threshold(now - 27 * 60 * 60 * 1000);
+        let own = ident(0);
+        let connected = HashSet::new();
+        let report = db.expire_router_infos(&facts(
+            now,
+            NETDB_EXPIRATION_UPTIME + Duration::from_secs(1),
+            &own,
+            &connected,
+        ));
+        assert!(report.checked);
+        // i2pd останавливает проверку, как только `total - deleted`
+        // опускается до 90 (`NetDb.cpp:733`), поэтому при 91 записи
+        // истекают ровно две.
+        assert_eq!(report.expired, 2);
+        assert_eq!(report.unreachable, 2);
+        assert_eq!(
+            db.iter().filter(|(_, ri)| db.is_reachable(ri)).count(),
+            db.len() - 2
+        );
+
+        // Подключение к одному из помеченных снимает флаг
+        // (`NetDb.cpp:724`), второй остаётся недостижимым.
+        let first = *db
+            .iter()
+            .find(|(_, ri)| !db.is_reachable(ri))
+            .map(|(ident, _)| ident)
+            .unwrap();
+        let connected: HashSet<IdentHash> = std::iter::once(first).collect();
+        let report = db.expire_router_infos(&facts(
+            now,
+            NETDB_EXPIRATION_UPTIME + Duration::from_secs(1),
+            &own,
+            &connected,
+        ));
+        assert_eq!(report.revived, 1);
+        assert_eq!(db.unreachable(&first), Some(false));
+        // Второй ранее помеченный остаётся, и на его место истекает
+        // ещё одна старая запись (проверка останавливается на 90).
+        assert_eq!(report.unreachable, 2);
+        assert_eq!(db.iter().filter(|(_, ri)| !db.is_reachable(ri)).count(), 2);
+    }
+
+    #[test]
+    fn floodfill_router_uses_one_hour_timeout() {
+        let now = 1_700_000_000_000u64;
+        let mut db = db_over_threshold(now - 2 * 60 * 60 * 1000);
+        let own = ident(0);
+        let connected = HashSet::new();
+        let mut facts = facts(
+            now,
+            NETDB_EXPIRATION_UPTIME + Duration::from_secs(1),
+            &own,
+            &connected,
+        );
+        facts.is_floodfill = true;
+        let report = db.expire_router_infos(&facts);
+        assert_eq!(
+            report.expired, 2,
+            "флудфилл-роутер истекает через час; проверка останавливается на 90"
+        );
+    }
+
+    #[test]
+    fn too_few_routers_revives_expired() {
+        let now = 1_700_000_000_000u64;
+        let mut ri = make_ri(1, now - 27 * 60 * 60 * 1000, false);
+        let ident_ri = *ri.ident_hash();
+        ri.set_unreachable(true);
+        let mut db = NetDb::new();
+        db.insert(ri);
+
+        let own = ident(0);
+        let connected = HashSet::new();
+        let report = db.expire_router_infos(&facts(
+            now,
+            NETDB_EXPIRATION_UPTIME + Duration::from_secs(1),
+            &own,
+            &connected,
+        ));
+        assert!(report.revived >= 1, "меньше 90 роутеров — оживляем");
+        assert_eq!(db.unreachable(&ident_ri), Some(false));
+    }
+
+    #[test]
+    fn future_and_old_version_are_unreachable() {
+        let now = 1_700_000_000_000u64;
+        let mut db = NetDb::new();
+        let future = make_ri(1, now + 60 * 60 * 1000, false);
+        let future_ident = *future.ident_hash();
+        let old = make_ri_version(now, 950, false);
+        let old_ident = *old.ident_hash();
+        let current = make_ri(2, now, false);
+        let current_ident = *current.ident_hash();
+        db.insert(future);
+        db.insert(old);
+        db.insert(current);
+
+        let own = ident(0);
+        let connected = HashSet::new();
+        // uptime ещё не дорос до проверки истечения: правила про
+        // будущее и версию действуют всегда.
+        let report = db.expire_router_infos(&facts(
+            now,
+            NETDB_CHECK_FOR_EXPIRATION_UPTIME
+                .checked_sub(Duration::from_secs(1))
+                .expect("10 мин - 1 с"),
+            &own,
+            &connected,
+        ));
+        assert!(!report.checked);
+        assert_eq!(report.expired, 2);
+        assert_eq!(db.unreachable(&future_ident), Some(true));
+        assert_eq!(db.unreachable(&old_ident), Some(true));
+        assert_eq!(db.unreachable(&current_ident), Some(false));
+    }
+
+    #[test]
+    fn fresh_ri_clears_the_dynamic_flag() {
+        let now = 1_700_000_000_000u64;
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let build = |timestamp| {
+            let body = RouterInfo::builder()
+                .timestamp(timestamp)
+                .caps(RouterInfoCaps::parse(b"R"))
+                .version(970)
+                .net_id(2)
+                .add_address(I2PAddress::ntcp2_published(
+                    "127.0.0.1".parse().unwrap(),
+                    9000,
+                    I2PTag::from_array([0x11; 32]),
+                    [0x22; 16],
+                ))
+                .build();
+            FullRouterInfo::from_keys(&keys, body).unwrap()
+        };
+        let mut db = NetDb::new();
+        let ri = build(now);
+        let ident_ri = *ri.ident_hash();
+        db.insert(ri);
+        assert!(db.set_unreachable(&ident_ri, true));
+        assert_eq!(db.unreachable(&ident_ri), Some(true));
+        assert!(!db.set_unreachable(&ident_ri, true), "повтор идемпотентен");
+
+        assert!(db.insert(build(now + 1_000)));
+        assert_eq!(
+            db.unreachable(&ident_ri),
+            Some(false),
+            "новый RI приходит с unreachable = false"
+        );
     }
 }

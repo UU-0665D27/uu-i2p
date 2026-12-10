@@ -89,3 +89,10 @@ path = "fuzz_targets/ReseedHttp.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "NetDb"
+path = "fuzz_targets/NetDb.rs"
+test = false
+doc = false
+bench = false

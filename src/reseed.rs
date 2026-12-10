@@ -74,8 +74,9 @@ pub const RESEED_GIVEUP_TIMEOUT: Duration = Duration::from_secs(180);
 pub const RESEED_MAX_NUM_REDIRECTS: usize = 5;
 
 /// Минимум флудфиллов, при котором reseed не нужен
-/// (`NETDB_MIN_FLOODFILLS`, `NetDb.hpp:50`).
-pub const NETDB_MIN_FLOODFILLS: usize = 5;
+/// (`NETDB_MIN_FLOODFILLS`, `NetDb.hpp:50`); определение — в
+/// [`crate::netdb`].
+pub use crate::netdb::NETDB_MIN_FLOODFILLS;
 
 /// Возраст RI, после которого он считается «устаревшим» при reseed'е:
 /// 10 × [`NETDB_MAX_EXPIRATION_TIMEOUT`] = 270 часов

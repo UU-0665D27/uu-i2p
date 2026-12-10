@@ -2550,17 +2550,78 @@ private 32, 455 байт), отдельный парсер не нужен.
 Не сделано: `router.info` при старте не переиспользуется, истечение RI
 в netDb.
 
+37. **Истечение RI в netDb (`NetDb::SaveUpdated`).**
+
+До этого netDb только пополнялся: старые/недостижимые RI оставались
+в выборе навсегда. Теперь у [`FullRouterInfo`] есть динамический флаг
+`unreachable` (`RouterInfo::m_IsUnreachable` в i2pd): он не входит в
+wire-формат, при разборе `false`, новый RI снимает его при вставке.
+[`NetDb::is_reachable`] учитывает флаг поверх статических правил
+[`Reachability`], [`NetDb::set_unreachable`] его меняет.
+
+`NetDb::expire_router_infos` повторяет `NetDb::SaveUpdated`
+(`NetDb.cpp:639-741`), без I/O и без глобального времени: все факты
+приходят в `ExpirationFacts` (сейчас, uptime, свой ident, флудфилл ли
+мы, число соединений, `is_low_rate`, подключённые/доверенные пиры).
+
+- `checkForExpiration` = `total > NETDB_MIN_ROUTERS (90)` и uptime
+  больше `NETDB_CHECK_FOR_EXPIRATION_UPTIME` (10 мин);
+- после часа uptime срок для не-флудфилла
+  `90 мин + (27 ч - 90 мин) * 90 / total`, для флудфилла — 1 час
+  (`NETDB_FLOODFILL_EXPIRATION_TIMEOUT`), иначе 27 часов;
+- `isOffline` = проверка включена и соединений меньше
+  `NETDB_MIN_TRANSPORTS (10)`; ниже 90 роутеров/5 флудфиллов,
+  при `is_low_rate` и `isOffline` ранее помеченные «оживают»;
+- недостижимы: нет `reachable_transports`, версия ниже 0.9.57 без
+  high-bandwidth, timestamp из будущего больше 2 минут, возраст больше
+  срока, «полу-истечение» при `total > 8000` (первый байт XOR
+  routing key с нашим ident ≥ 2, если мы флудфилл);
+- подключённый/доверенный пир снимает флаг (`NetDb.cpp:724`).
+
+`total`/`total_floodfills` считаются как в i2pd, где свой RI лежит в
+`m_RouterInfos` (+1 к длине хранилища). Как только `total - deleted`
+опускается до 90, проверка возраста выключается — за проход истекает
+не больше `total - 90` записей.
+
+`Router::tick` перед `sync_netdb` вызывает `expire_netdb`: `now_ms` —
+системные часы (как `GetMillisecondsSinceEpoch`), uptime — по часам
+роутера (в тестах `FakeClock`). `Router::handle_event` на
+`Established` снимает флаг немедленно. `NetDbStore::sync` не пишет
+недостижимые RI и удаляет их файлы (`NetDb.cpp:727-731`), а после
+«оживления» пишет заново.
+
+Не реализовано и помечено `TODO`: профили пиров
+(`TODO(profiles)`), точная доля успешных сборок туннелей
+(`TODO(tunnels)`, поэтому `is_low_rate = false`), доверенные роутеры
+(`TODO(transports)`).
+
+Тесты: `tests/netdb.rs` (+6: до 10 минут проверки нет; сокращённый срок
+и остановка на 90; часовой срок у флудфилла; «оживление» при малом
+netDb; будущее/старая версия; новый RI снимает флаг),
+`tests/netdb_store.rs` (+1: файл недостижимого RI удаляется и
+возвращается после «оживления»), `tests/router.rs` (+1: `tick`
+помечает истёкшие RI). Фаззер `fuzz/fuzz_targets/NetDb.rs` — state
+machine: вставка/`add_router_info`/`expire`/`set_unreachable`/`retain`/
+`clear`; инварианты — согласованность `unreachable` и `is_reachable`,
+`expired + revived <= len`, `checked` по формуле, `retain` —
+подмножество, `expire` не добавляет/не удаляет записи. Прогон:
+`NetDb` — 55 421 исполнение (1397 новых путей, 60 с), артефактов нет;
+первый прогон нашёл ошибку в самом фаззере (сравнивал `unreachable` с
+`Some(false)` для статически недостижимого RI) — поправлен assert.
+
+Не сделано: профили, `limits.zombies`, доверенные роутеры,
+`reseed.proxy`, Yggdrasil.
+
 ## Грепы следующей итерации
 
 ```sh
-# reseed: что сверять при доработках и live-проверке
-grep -n "ProcessSU3Stream\|ProcessZIPStream\|FindZipDataDescriptor\|LoadCertificate\|HttpsRequest\|ReseedRequest" -A30 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Reseed.cpp
-grep -n "reseed\.\|meshnets\." -A3 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Config.cpp
-grep -n "fn parse\|fn verify_rsa_sha512\|MAX_RESEED" -A20 src/su3.rs
-grep -n "fn parse_zip_stream\|fn process_entry\|data_descriptor" -A20 src/reseed_zip.rs
-grep -n "fn bootstrap\|fn process_zip\|fn process_su3\|fn maybe_clear" -A25 src/reseed.rs
-grep -n "fn feed\|fn finish\|decode_chunked" -A20 src/reseed_http.rs
-grep -n "reseed_if_needed\|needs_reseed" -A15 src/bin/common/main.rs src/reseed.rs
-# истечение RI в netDb (следующий шаг)
-grep -n "SaveUpdated\|NETDB_MAX_EXPIRATION_TIMEOUT\|expire" -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+# истечение RI: что сверять при доработках
+grep -n "SaveUpdated\|checkForExpiration\|expirationTimeout\|SetUnreachable" -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "NETDB_MIN_ROUTERS\|NETDB_FLOODFILL_EXPIRATION_TIMEOUT\|NETDB_NUM_ROUTERS_THRESHOLD" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.hpp
+grep -n "fn expire_router_infos\|fn set_unreachable\|ExpirationFacts" -A40 src/netdb.rs
+grep -n "fn expire_netdb\|started_ms\|Established" -A20 src/router.rs
+grep -n "is_reachable" -A15 src/netdb_store.rs
+# profiles/limits.zombies/trusted (следующие шаги)
+grep -n "HasProfile\|IsUnreachable\|limits.zombies\|IsTrustedRouter" -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -rn "profile\|is_low_rate\|trusted" src/router_context.rs src/router.rs src/profiling.rs | head -40
 ```

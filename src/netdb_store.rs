@@ -297,6 +297,18 @@ impl Store {
     pub fn sync(&mut self, netdb: &NetDb, own: &IdentHash) -> SyncReport {
         let mut report = SyncReport::default();
         for (ident, ri) in netdb.iter() {
+            // Недостижимый RI (истёк, старая версия, будущий timestamp)
+            // i2pd удаляет с диска, но оставляет в памяти
+            // (`NetDb.cpp:727-731`). Если он позже «оживёт», `saved`
+            // уже пуст и файл запишется заново.
+            if !netdb.is_reachable(ri) {
+                if self.saved.remove(ident).is_some() {
+                    let path = path_for(&self.root, ident);
+                    remove_file(&path);
+                    report.removed += 1;
+                }
+                continue;
+            }
             if self.saved.get(ident) == Some(&ri.body().timestamp) {
                 continue;
             }

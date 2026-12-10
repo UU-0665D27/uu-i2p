@@ -323,4 +323,32 @@ mod tests {
         assert_eq!(store.saved_len(), 0);
         assert!(!path_for(store.root(), &ident).exists());
     }
+    #[test]
+    fn sync_removes_file_of_unreachable_ri_and_restores_it_on_revival() {
+        let dir = TempDir::new("unreachable");
+        let mut store = NetDbStore::new(dir.path());
+        let now = 1_700_000_000_000;
+        let ri = make_ri(now, 970, b"R");
+        let ident = *ri.ident_hash();
+
+        let mut db = NetDb::new();
+        db.insert(ri);
+        assert_eq!(store.sync(&db, &zeros_ident()).saved, 1);
+        assert!(path_for(store.root(), &ident).exists());
+
+        // Истёкший RI остаётся в памяти, но файл удаляется
+        // (`NetDb.cpp:727-731`).
+        assert!(db.set_unreachable(&ident, true));
+        let report = store.sync(&db, &zeros_ident());
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.saved, 0);
+        assert_eq!(store.saved_len(), 0);
+        assert!(!path_for(store.root(), &ident).exists());
+        assert!(db.contains(&ident), "запись в памяти не удаляется");
+
+        // «Оживший» RI пишется заново.
+        assert!(db.set_unreachable(&ident, false));
+        assert_eq!(store.sync(&db, &zeros_ident()).saved, 1);
+        assert!(path_for(store.root(), &ident).exists());
+    }
 }

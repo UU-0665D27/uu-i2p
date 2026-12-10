@@ -18,19 +18,18 @@
 //!
 //! ## Что НЕ реализовано
 //!
-//! - **Persist на диск**: i2pd хранит netDb в `netDb/r*/routerInfo-*.dat`
-//!   и перезагружает при старте. У нас — только память, caller сам
-//!   решает, что сохранять.
-//! - **Лимит размера и автоэвикция**: у i2pd есть `MAX_NUM_ROUTERS` и
-//!   периодическая очистка `ExpireRouterInfos`. У нас — без лимита, но
-//!   есть [`NetDb::retain`], чтобы caller мог чистить вручную по своему
-//!   критерию.
+//! - **Лимит размера**: у i2pd есть `MAX_NUM_ROUTERS` и отдельная
+//!   очистка `ExpireRouterInfos`. У нас — без лимита, но есть
+//!   [`NetDb::retain`] и [`NetDb::expire_router_infos`] (истечение по
+//!   `NetDb::SaveUpdated`).
 //! - **Недостижимость по профилю пира**: i2pd помечает RI недостижимым,
 //!   если профиль пира это говорит (`NetDb::SetUnreachable`,
-//!   `NetDb.cpp:704`), и снимает флаг на обновлении RI. У нас профилей
-//!   нет, поэтому признак считается из самого RI
-//!   ([`RouterInfo::is_unreachable`]); см. [`Reachability`]. Проверка
-//!   на вставке из сети — [`NetDb::add_router_info`].
+//!   `NetDb.cpp:704`). Профилей у нас пока нет (`TODO(profiles)` в
+//!   [`NetDb::expire_router_infos`]), остальные причины — истечение,
+//!   версия, будущий timestamp — реализованы динамическим флагом
+//!   [`FullRouterInfo::is_unreachable_flag`] поверх статических правил
+//!   [`Reachability`]. Проверка на вставке из сети —
+//!   [`NetDb::add_router_info`].
 //! - **Floodfill-подмножество**: отдельного индекса нет, `floodfills()`
 //!   фильтрует по `is_floodfill()`. Когда floodfill'ов станет много,
 //!   можно добавить отдельный `HashSet` — сейчас преждевременно.
@@ -119,6 +118,46 @@ impl Reachability for AcceptAllReachability {
         false
     }
 }
+
+/// Минимальное число роутеров в netDb (`NETDB_MIN_ROUTERS`).
+///
+/// Ниже этого порога i2pd не проверяет истечение и «оживляет» ранее
+/// помеченные недостижимыми RI (`NetDb.cpp:660-707`).
+pub const NETDB_MIN_ROUTERS: usize = 90;
+
+/// Минимальное число флудфиллов (`NETDB_MIN_FLOODFILLS`, `NetDb.hpp:50`).
+///
+/// Ниже этого порога i2pd делает reseed (`NetDb::Start`) и «оживляет»
+/// недостижимые флудфиллы в `SaveUpdated`.
+pub const NETDB_MIN_FLOODFILLS: usize = 5;
+
+/// Минимальное число подключений, чтобы считать сеть живой
+/// (`NETDB_MIN_TRANSPORTS`).
+///
+/// Если после [`NETDB_CHECK_FOR_EXPIRATION_UPTIME`] подключений меньше,
+/// `SaveUpdated` не удаляет RI по возрасту (`isOffline`,
+/// `NetDb.cpp:663`).
+pub const NETDB_MIN_TRANSPORTS: usize = 10;
+
+/// Порог числа роутеров для «полу-истечения» (`NETDB_NUM_ROUTERS_THRESHOLD`).
+///
+/// i2pd: `4 * NETDB_NUM_FLOODFILLS_THRESHOLD` (`NetDb.cpp:46`).
+pub const NETDB_NUM_ROUTERS_THRESHOLD: usize = 4 * NETDB_NUM_FLOODFILLS_THRESHOLD;
+
+/// Порог числа флудфиллов (`NETDB_NUM_FLOODFILLS_THRESHOLD`).
+pub const NETDB_NUM_FLOODFILLS_THRESHOLD: usize = 2000;
+
+/// Сколько секунд после старта не проверять истечение
+/// (`NETDB_CHECK_FOR_EXPIRATION_UPTIME`).
+pub const NETDB_CHECK_FOR_EXPIRATION_UPTIME: Duration = Duration::from_mins(10);
+
+/// С какого uptime включается сокращённый срок для не-флудфиллов
+/// (`SSU2_TO_INTRODUCER_SESSION_DURATION`, 1 час).
+pub const NETDB_EXPIRATION_UPTIME: Duration = Duration::from_hours(1);
+
+/// Срок годности RI-флудфилла при истечении
+/// (`NETDB_FLOODFILL_EXPIRATION_TIMEOUT`, 1 час).
+pub const NETDB_FLOODFILL_EXPIRATION_TIMEOUT: Duration = Duration::from_hours(1);
 
 /// Минимальный срок годности `RouterInfo` (`NETDB_MIN_EXPIRATION_TIMEOUT`):
 /// RI старше этого с момента `timestamp` не принимается.
@@ -225,6 +264,47 @@ impl InsertOutcome {
     }
 }
 
+/// Вход [`NetDb::expire_router_infos`] — состояние роутера, которого в
+/// самом netDb нет.
+///
+/// Поля повторяют то, что `NetDb::SaveUpdated` (`NetDb.cpp:639-741`)
+/// берёт из `i2p::context` и `transports`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpirationFacts<'a> {
+    /// Текущее время, мс с epoch.
+    pub now_ms: u64,
+    /// Uptime роутера (`RouterContext::GetUptime`).
+    pub uptime: Duration,
+    /// Наш `IdentHash`.
+    pub own: &'a IdentHash,
+    /// Мы объявлены флудфиллом (`RouterContext::IsFloodfill`).
+    pub is_floodfill: bool,
+    /// Число установленных соединений (`transports.GetNumPeers`).
+    pub num_peers: usize,
+    /// Точная доля успешных сборок туннелей ниже `limits.zombies`
+    /// (`GetPreciseTunnelCreationSuccessRate`).
+    pub is_low_rate: bool,
+    /// Пиры, с которыми есть соединение (`transports.IsConnected`).
+    pub connected: &'a HashSet<IdentHash>,
+    /// Доверенные пиры (`transports.IsTrustedRouter`).
+    pub trusted: &'a HashSet<IdentHash>,
+}
+
+/// Итог [`NetDb::expire_router_infos`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExpirationReport {
+    /// Проверялось ли истечение: `total > NETDB_MIN_ROUTERS` и uptime
+    /// больше [`NETDB_CHECK_FOR_EXPIRATION_UPTIME`].
+    pub checked: bool,
+    /// Сколько RI помечено недостижимыми на этом проходе.
+    pub expired: usize,
+    /// Сколько ранее недостижимых RI «оживлено» (соединение, доверие
+    /// или слишком мало роутеров).
+    pub revived: usize,
+    /// Сколько RI осталось недостижимыми после прохода.
+    pub unreachable: usize,
+}
+
 /// Хранилище `RouterInfo` других роутеров.
 ///
 /// ## Инварианты
@@ -277,10 +357,26 @@ impl NetDb {
         Self::with_reachability(I2pdReachability::new(net_id))
     }
 
-    /// Достижим ли RI: `!reachability.is_unreachable (ri)`.
+    /// Достижим ли RI: нет динамического флага и
+    /// `!reachability.is_unreachable (ri)`.
+    ///
+    /// Динамический флаг — это `RouterInfo::m_IsUnreachable` в i2pd:
+    /// его выставляет [`Self::expire_router_infos`], снимает
+    /// подключение к пиру и обновление RI (новый RI приходит с
+    /// `unreachable = false`).
     #[must_use]
     pub fn is_reachable(&self, ri: &FullRouterInfo) -> bool {
-        !self.reachability.is_unreachable(ri)
+        !ri.is_unreachable_flag() && !self.reachability.is_unreachable(ri)
+    }
+
+    /// Ставит/снимает динамический флаг недостижимости
+    /// (`RouterInfo::SetUnreachable`).
+    ///
+    /// Возвращает `true`, если запись есть и состояние изменилось.
+    pub fn set_unreachable(&mut self, ident: &IdentHash, unreachable: bool) -> bool {
+        self.entries
+            .get_mut(ident)
+            .is_some_and(|ri| ri.set_unreachable(unreachable))
     }
 
     /// Есть ли в хранилище RI с таким `IdentHash`, и если есть —
@@ -289,9 +385,7 @@ impl NetDb {
     /// `None` — записи нет.
     #[must_use]
     pub fn unreachable(&self, ident: &IdentHash) -> Option<bool> {
-        self.entries
-            .get(ident)
-            .map(|ri| self.reachability.is_unreachable(ri))
+        self.entries.get(ident).map(|ri| !self.is_reachable(ri))
     }
 
     /// Количество роутеров в хранилище.
@@ -429,6 +523,127 @@ impl NetDb {
         self.entries
             .iter()
             .filter(|(_, ri)| ri.body().caps.is_floodfill())
+    }
+
+    /// Проставляет динамический флаг недостижимости по правилам
+    /// `NetDb::SaveUpdated` (`NetDb.cpp:639-741`).
+    ///
+    /// Записи **не** удаляются: как и в i2pd, RI помечается
+    /// недостижимым и перестаёт выбираться, а файл на диске удаляет
+    /// [`crate::netdb_store::Store::sync`]. Новый RI с тем же
+    /// `IdentHash` снимает флаг при вставке (у нового RI он `false`).
+    ///
+    /// Отличия от i2pd, помеченные `TODO`:
+    ///
+    /// - профилей пиров нет, поэтому `HasProfile && IsUnreachable`
+    ///   пропускается (`TODO(profiles)`);
+    /// - `limits.zombies`/`GetPreciseTunnelCreationSuccessRate` пока не
+    ///   считаются, caller передаёт [`ExpirationFacts::is_low_rate`]
+    ///   (`TODO(tunnels)`);
+    /// - `transports.IsTrustedRouter` не реализован — множество
+    ///   [`ExpirationFacts::trusted`] пустое (`TODO(transports)`).
+    ///
+    /// `total`/`total_floodfills` считаются как в i2pd, где в
+    /// `m_RouterInfos` всегда лежит свой RI (`NetDb::Start`,
+    /// `NetDb.cpp:77-88`): к длине хранилища прибавляется единица.
+    pub fn expire_router_infos(&mut self, facts: &ExpirationFacts<'_>) -> ExpirationReport {
+        let total = self.entries.len() + 1; // + свой RI, как в i2pd
+        let total_floodfills = self.floodfills().count() + usize::from(facts.is_floodfill);
+        let mut check_for_expiration =
+            total > NETDB_MIN_ROUTERS && facts.uptime > NETDB_CHECK_FOR_EXPIRATION_UPTIME;
+        let max_ms = duration_ms(NETDB_MAX_EXPIRATION_TIMEOUT);
+        let timeout_ms = if check_for_expiration && facts.uptime > NETDB_EXPIRATION_UPTIME {
+            if facts.is_floodfill {
+                duration_ms(NETDB_FLOODFILL_EXPIRATION_TIMEOUT)
+            } else {
+                let min = duration_ms(NETDB_MIN_EXPIRATION_TIMEOUT);
+                let extra = (max_ms - min) * NETDB_MIN_ROUTERS as u64 / total as u64;
+                min + extra
+            }
+        } else {
+            max_ms
+        };
+        let is_offline = check_for_expiration && facts.num_peers < NETDB_MIN_TRANSPORTS;
+        let date = date_string(facts.now_ms / 1000);
+        let threshold_ms = duration_ms(NETDB_EXPIRATION_TIMEOUT_THRESHOLD);
+
+        let mut report = ExpirationReport {
+            checked: check_for_expiration,
+            ..ExpirationReport::default()
+        };
+        let mut deleted = 0usize;
+        let mut deleted_floodfills = 0usize;
+        let mut plans = Vec::with_capacity(self.entries.len());
+
+        for (ident, ri) in &self.entries {
+            let body = ri.body();
+            let is_floodfill = body.is_floodfill();
+            let was_unreachable = ri.is_unreachable_flag();
+            let mut unreachable = was_unreachable;
+
+            // TODO(profiles): `r->HasProfile () && r->GetProfile ()->IsUnreachable ()`.
+            // Снимаем флаг, если роутеров/флудфиллов мало или сеть офлайн.
+            if unreachable
+                && (total - deleted < NETDB_MIN_ROUTERS
+                    || facts.is_low_rate
+                    || is_offline
+                    || (is_floodfill
+                        && total_floodfills - deleted_floodfills < NETDB_MIN_FLOODFILLS))
+            {
+                unreachable = false;
+            }
+
+            if !unreachable
+                && (body.reachable_transports().is_empty()
+                    || (body.version.unwrap_or(0) < NETDB_MIN_ALLOWED_VERSION
+                        && !body.is_high_bandwidth())
+                    || facts.now_ms.saturating_add(threshold_ms) < body.timestamp
+                    || (check_for_expiration
+                        && facts.now_ms > body.timestamp.saturating_add(timeout_ms))
+                    || (check_for_expiration
+                        && facts.now_ms > body.timestamp.saturating_add(timeout_ms / 2)
+                        && total > NETDB_NUM_ROUTERS_THRESHOLD
+                        && !body.is_high_bandwidth()
+                        && !is_floodfill
+                        && (!facts.is_floodfill
+                            || xor_distance(&create_routing_key(ident, &date), facts.own)[0]
+                                >= 0x02)))
+            {
+                unreachable = true;
+            }
+
+            // Подключённый или доверенный роутер всегда достижим.
+            if unreachable && (facts.connected.contains(ident) || facts.trusted.contains(ident)) {
+                unreachable = false;
+            }
+
+            if unreachable {
+                if is_floodfill && deleted_floodfills < total_floodfills {
+                    deleted_floodfills += 1;
+                }
+                if deleted < total {
+                    deleted += 1;
+                }
+                if total - deleted < NETDB_MIN_ROUTERS {
+                    check_for_expiration = false;
+                }
+            }
+            if was_unreachable && !unreachable {
+                report.revived += 1;
+            }
+            if !was_unreachable && unreachable {
+                report.expired += 1;
+            }
+            if unreachable {
+                report.unreachable += 1;
+            }
+            plans.push((*ident, unreachable));
+        }
+
+        for (ident, unreachable) in plans {
+            self.set_unreachable(&ident, unreachable);
+        }
+        report
     }
 
     /// Удаляет записи, для которых `keep` вернул `false`.
@@ -610,6 +825,12 @@ impl NetDb {
 ///
 /// Публичный, потому что полезен и вне netDb — например, для
 /// `CreateRoutingKey` и сравнения маршрутов.
+#[must_use]
+/// `Duration` в миллисекундах, насыщенно.
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 #[must_use]
 pub fn xor_distance(a: &IdentHash, b: &IdentHash) -> [u8; 32] {
     let mut d = [0u8; 32];

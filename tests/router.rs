@@ -32,6 +32,7 @@ use uu_i2p::{
     OutboundTunnel, RI_PUBLISH_MAX_EXCLUDED, ReplyInstruction, Result, Router, RouterConfig,
     RouterContext, RouterObserver, RouterPolicy, StoreHandling, TransportEvent, TransportPool,
     config::Transport,
+    netdb::NETDB_MIN_ROUTERS,
     parse_blocks,
     private_keys::I2PPrivateKeys,
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
@@ -2242,4 +2243,44 @@ async fn outbound_endpoint_delivers_router_and_tunnel() {
     let gateway = TunnelGatewayBody::from_buffer(sent[1].1.payload()).expect("gateway");
     assert_eq!(gateway.tunnel_id, GATEWAY_TUNNEL_ID);
     assert_eq!(gateway.data, to_tunnel);
+}
+
+#[tokio::test]
+async fn tick_marks_expired_router_infos_unreachable() {
+    // `NetDb::SaveUpdated` (`NetDb.cpp:639-741`): после 10 минут uptime
+    // и при >90 роутерах старые RI помечаются недостижимыми.
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let stale_ts = NOW_MS - 27 * 60 * 60 * 1000;
+    for _ in 0..NETDB_MIN_ROUTERS {
+        let keys = I2PPrivateKeys::generate_default().expect("keys");
+        let body = RouterInfo::builder()
+            .timestamp(stale_ts)
+            .caps(RouterInfoCaps::parse(b"R"))
+            .version(970)
+            .net_id(2)
+            .add_address(I2PAddress::ssu2_published(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                1234,
+                I2PTag::from_array([0x11; 32]),
+                I2PTag::from_array([0x22; 32]),
+            ))
+            .build();
+        ctx.netdb_mut()
+            .insert(FullRouterInfo::from_keys(&keys, body).expect("ri"));
+    }
+
+    let mut router = Router::new(ctx).with_clock(Box::new(clock.clone()));
+    clock.advance(2 * 60 * 60 * 1000);
+    router.tick().await.expect("tick");
+
+    let netdb = router.context().netdb();
+    assert_eq!(
+        netdb
+            .iter()
+            .filter(|(_, ri)| !netdb.is_reachable(ri))
+            .count(),
+        2,
+        "при 91 роутере i2pd истекает два и останавливается на 90"
+    );
 }

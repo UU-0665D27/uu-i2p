@@ -102,7 +102,7 @@ use crate::{
     i2np::I2npMessageType,
     i2np_message::{I2npBody, I2npMessage},
     lease_set_requests::RequestOutcome,
-    netdb::{NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_PERSIST_INTERVAL},
+    netdb::{ExpirationFacts, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_PERSIST_INTERVAL},
     netdb_store::Store as NetDbStore,
     ntcp2::Ntcp2Local,
     ntcp2_pool::{Ntcp2Pool, PoolEvent},
@@ -911,6 +911,11 @@ pub struct Router {
     netdb_persist_interval: Duration,
     /// Когда следующий [`NetDbStore::sync`].
     next_netdb_persist_ms: u64,
+    /// Момент создания роутера для `RouterContext::GetUptime`.
+    ///
+    /// i2pd считает uptime от `m_StartupTime` до истечения RI
+    /// (`NetDb.cpp:655`).
+    started_ms: u64,
 }
 
 impl Router {
@@ -944,6 +949,7 @@ impl Router {
             netdb_store: None,
             netdb_persist_interval: NETDB_MIN_PERSIST_INTERVAL,
             next_netdb_persist_ms: 0,
+            started_ms: last_ri_publish_ms,
         }
     }
 
@@ -972,6 +978,7 @@ impl Router {
             .now_ms()
             .saturating_add(duration_ms(self.policy.exploratory_interval()));
         self.clock = clock;
+        self.started_ms = self.clock.now_ms();
         self
     }
 
@@ -1317,6 +1324,7 @@ impl Router {
         // `NetDb::SaveUpdated` по `persist.netdbinterval`
         // (`NetDb.cpp:630`): не чаще `NETDB_MIN_PERSIST_INTERVAL`.
         if now_ms >= self.next_netdb_persist_ms {
+            self.expire_netdb();
             self.sync_netdb(now_ms);
         }
 
@@ -1743,6 +1751,52 @@ impl Router {
         );
     }
 
+    /// Помечает истёкшие/недостижимые RI по `NetDb::SaveUpdated`
+    /// (`NetDb.cpp:639-741`).
+    ///
+    /// Записи остаются в памяти (как `m_RouterInfos` в i2pd), но
+    /// перестают выбираться; [`Self::flush_netdb`] в том же тике
+    /// удалит их файлы.
+    ///
+    /// `is_low_rate` пока всегда `false` (`TODO(tunnels)`): точная
+    /// доля успешных сборок туннелей ниже `limits.zombies` появится
+    /// вместе со статистикой пулов. Доверенных роутеров нет
+    /// (`TODO(transports)`), поэтому множество пустое.
+    fn expire_netdb(&mut self) {
+        // Timestamp RI сравнивается с системными часами
+        // (`GetMillisecondsSinceEpoch` в `SaveUpdated`), а uptime — с
+        // таймером роутера (`RouterContext::GetUptime`, монотонные
+        // секунды). В тестах [`Clock`] подменяет монотонный таймер,
+        // поэтому `now_ms` берём отдельно.
+        let now_ms = crate::timestamp::now_ms();
+        let uptime_ms = self.clock.now_ms().saturating_sub(self.started_ms);
+        let own = *self.context.own_ident_hash();
+        let connected: HashSet<IdentHash> = self.sessions.keys().copied().collect();
+        let trusted = HashSet::new();
+        let is_floodfill = self.context.own_ri().body().is_floodfill();
+        let num_peers = connected.len();
+        let facts = ExpirationFacts {
+            now_ms,
+            uptime: Duration::from_millis(uptime_ms),
+            own: &own,
+            is_floodfill,
+            num_peers,
+            is_low_rate: false,
+            connected: &connected,
+            trusted: &trusted,
+        };
+        let report = self.context.netdb_mut().expire_router_infos(&facts);
+        if report.expired != 0 || report.revived != 0 {
+            debug!(
+                expired = report.expired,
+                revived = report.revived,
+                unreachable = report.unreachable,
+                checked = report.checked,
+                "router: netDb: недостижимые RI обновлены"
+            );
+        }
+    }
+
     /// Синхронизирует netDb с диском, если хранилище включено.
     ///
     /// `now_ms` = [`u64::MAX`] — принудительная синхронизация, следующий
@@ -1782,6 +1836,9 @@ impl Router {
         match event {
             TransportEvent::Established { ident } => {
                 self.sessions.insert(ident, kind);
+                // `transports.IsConnected` снимает `m_IsUnreachable`
+                // (`NetDb.cpp:724`); ждать `SaveUpdated` незачем.
+                self.context.netdb_mut().set_unreachable(&ident, false);
                 info!(transport = %kind, peer = %ident.to_base64(), "router: соединение установлено");
             }
             TransportEvent::Disconnected { ident } => {

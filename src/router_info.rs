@@ -1299,6 +1299,13 @@ pub struct FullRouterInfo {
     identity: IdentityEx,
     body: RouterInfo,
     signature: Vec<u8>,
+    /// Динамический флаг `RouterInfo::m_IsUnreachable` в i2pd.
+    ///
+    /// Отдельно от статических правил [`RouterInfo::is_unreachable`]:
+    /// этот флаг выставляет [`crate::netdb::NetDb::expire_router_infos`]
+    /// (истечение, версия, будущий timestamp) и снимает подключение к
+    /// пиру. В wire-формат не входит и при разборе всегда `false`.
+    unreachable: bool,
 }
 
 impl FullRouterInfo {
@@ -1328,6 +1335,7 @@ impl FullRouterInfo {
             identity,
             body,
             signature,
+            unreachable: false,
         })
     }
 
@@ -1449,8 +1457,25 @@ impl FullRouterInfo {
             identity,
             body,
             signature,
+            unreachable: false,
         })
     }
+
+    /// Динамический флаг недостижимости (`RouterInfo::IsUnreachable`).
+    #[must_use]
+    pub const fn is_unreachable_flag(&self) -> bool {
+        self.unreachable
+    }
+
+    /// Ставит/снимает динамический флаг недостижимости.
+    ///
+    /// Возвращает `true`, если состояние изменилось.
+    pub const fn set_unreachable(&mut self, unreachable: bool) -> bool {
+        let changed = self.unreachable != unreachable;
+        self.unreachable = unreachable;
+        changed
+    }
+
     /// Проверяет, является ли `buf` более новым RI того же роутера.
     ///
     /// Сравнивает **timestamp**, а не подпись. Соответствует
