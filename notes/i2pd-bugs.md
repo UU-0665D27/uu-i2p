@@ -1411,6 +1411,41 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   `std::min (..., SSU2_MAX_NUM_ACNT)`; у нас это
   `ssu2_ack::clamp_u8`, и это не баг.
 
+## 31. `URL::parse`: CTL/`\0` в host → подмена DNS и инъекция в `CONNECT` (категория: безопасность / логика)
+
+- Файлы: `libi2pd/HTTP.cpp:104-200` (`i2p::http::URL::parse`),
+  `libi2pd/Reseed.cpp:665-677` (`resolver.resolve (proxyUrl.host, ...)`,
+  `boost::beast::http::request(verb::connect, url.host + ":" + port)`),
+  `libi2pd/HTTP.cpp:662` (`CreateBasicAuthorizationString`).
+- Что не так: `host` — просто подстрока URL, без проверки символов.
+  Последствия для `reseed.proxy` и `reseed.urls`:
+  - `\0` в хосте: boost передаёт `std::string` в `getaddrinfo` как
+    C-строку, поэтому `http://evil.example\0.attacker:80` резолвится
+    как `evil.example` — хост после NUL отбрасывается молча;
+  - `\r`/`\n`/пробел в хосте цели: beast пишет `target` в строку
+    запроса без проверки, т.е. `CONNECT` можно разорвать и подмешать
+    свои заголовки; цель берётся из `reseed.urls`, а они приходят из
+    подписанного SU3-списка — не только из локального конфига;
+  - пустой хост (`http://:80`) принимается и даёт нерабочий запрос.
+- Триггер: `reseed.proxy = http://host\0junk:80` (или URL хоста
+  reseed'а с `\r\n`). На нормальном конфиге не видно; фаззинг
+  `ReseedProxy` находит сразу.
+- Последствие: bypass ожидаемого прокси/DNS и инъекция заголовков в
+  HTTP CONNECT. OOB нет, но доверять разбору нельзя.
+- Фикс в i2pd: нет, `URL::parse` намеренно лоялен (см. п. 29).
+- Наш фикс (осознанное отличие, как с `NumericRange`): `validate_host`
+  в `src/reseed_proxy.rs` отвергает пустой хост и байты `<= ' '`/`0x7f`;
+  `parse_proxy` возвращает [`ProxyError::BadHost`], а
+  `http_connect_request` — `Result` (в i2pd-стиле он был
+  infallible). Лояльность к `[`/`]`/`@`/висящему `:` сохранена — это
+  не CTL и строку запроса не рвёт (`http://[.1:]` → host `.1:`, как в
+  i2pd).
+- Разбор/репро: `tests/reseed_proxy.rs::{http_connect_rejects_host_that_breaks_the_request_line,
+  proxy_rejects_host_that_breaks_dns_or_connect}`; фаззер
+  `ReseedProxy` проверяет CTL-свободу хоста и точную структуру
+  `CONNECT` (одна пустая строка в конце, без инъекций). Прогон:
+  766 997 исполнений, артефактов нет.
+
 ## Шаблон новой записи
 
 ```markdown

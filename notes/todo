@@ -2146,6 +2146,27 @@ to_i2np_message_payload_overflow_is_numeric_range}`;
 `tests/ssu2_pool.rs::peer_test_between_three_pools` теперь поднимает
 узлы с `with_check_reserved(false)` (loopback — reserved).
 
+40. **`reseed.proxy`: валидация хоста (CTL/`\0`/пустой).**
+
+`URL::parse` в i2pd хост не проверяет (`notes/i2pd-bugs.md`, п. 31):
+`\0` обрывает C-строку `getaddrinfo` (резолвится префикс), `\r\n`
+рвёт строку `CONNECT` (инъекция заголовков в `Reseed.cpp:677`),
+пустой хост даёт нерабочий запрос. В `src/reseed_proxy.rs` добавлен
+`validate_host`: отказ на пустой хост и байты `<= ' '`/`0x7f`.
+`parse_proxy` → `ProxyError::BadHost`, `http_connect_request` теперь
+`Result` (внутри `http_connect` — `HandshakeError::Malformed`).
+Лояльность к `[`/`]`/`@`/висящему `:` оставлена — `http://[.1:]`
+даёт host `.1:`, как в i2pd.
+
+Фаззер `ReseedProxy` переписан под этот баг: вместо ложных
+утверждений «в хосте нет скобок/порта» он проверяет, что хост —
+подстрока входа, CTL-свободен, а собранный `CONNECT` совпадает с
+i2pd-форматом байт в байт (одна пустая строка в конце, без
+инъекции), плюс отказ на CTL/пустом хосте цели. Старые артефакты
+(1474 файла от прежней версии цели) перепроверены новым бинарником:
+все проходят, каталог очищен; прогон — 766 997 исполнений,
+артефактов нет.
+
 ## Грепы следующей итерации
 
 ```sh
@@ -2709,6 +2730,10 @@ Basic-авторизация; разбор ответов; успех/отказ
 # NumericRange: где ещё остались насыщающие конверсии
 grep -rn "unwrap_or(u16::MAX)\|unwrap_or(u32::MAX)\|unwrap_or(u8::MAX)\|unwrap_or(usize::MAX)" src | head -40
 grep -rn "narrow_usize\|numeric::narrow" src | head -40
+# reseed.proxy: валидация хоста (итерация 40)
+grep -n "URL::parse" -A80 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/HTTP.cpp | head -100
+grep -n "resolver.resolve (proxyUrl.host\|verb::connect" -B4 -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Reseed.cpp
+grep -n "fn validate_host\|BadHost\|fn http_connect_request" -A12 src/reseed_proxy.rs
 # PeerTest на reserved-адрес (5d082222)
 grep -n "IsInReservedRange" -B4 -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
 grep -n "check_reserved\|ReservedCheck" -A6 src/ssu2_pool.rs

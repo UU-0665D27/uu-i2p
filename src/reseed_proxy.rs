@@ -19,6 +19,13 @@
 //! - путь/query игнорируются;
 //! - схемы кроме `http`/`socks` — ошибка.
 //!
+//! Одно намеренное отличие: `URL::parse` не проверяет хост, поэтому в
+//! i2pd `reseed.proxy` с `\0`/`\r`/`\n`/пробелом в хосте уходит в
+//! `getaddrinfo` (C-строка обрывается на `\0`) или в строку
+//! `CONNECT ...` (`Reseed.cpp:665-677`). Мы такие хосты отвергаем
+//! ([`ProxyError::BadHost`], [`http_connect_request`] возвращает
+//! ошибку), а не повторяем баг: см. `notes/i2pd-bugs.md`, п. 31.
+//!
 //! HTTP CONNECT шлёт `HTTP/1.1` с `Host` и `Proxy-Authorization:
 //! Basic ...` (только если задан пользователь или пароль) — как
 //! `CreateBasicAuthorizationString` (`HTTP.cpp:662`). SOCKS5 — без
@@ -84,6 +91,10 @@ pub enum ProxyError {
     BadPort(String),
     /// Незакрытая `[` у IPv6.
     BadIpv6,
+    /// Хост пуст или содержит CTL/пробел: такое имя нельзя ни резолвить,
+    /// ни положить в строку `CONNECT` (i2pd этого не проверяет, см.
+    /// `notes/i2pd-bugs.md`, п. 31).
+    BadHost(String),
     /// Доменное имя в SOCKS5 длиннее 255 байт.
     NameTooLong,
 }
@@ -100,6 +111,7 @@ impl fmt::Display for ProxyError {
             }
             Self::BadPort(port) => write!(f, "bad proxy port {port:?}"),
             Self::BadIpv6 => f.write_str("bad IPv6 proxy host"),
+            Self::BadHost(host) => write!(f, "bad proxy host {host:?}"),
             Self::NameTooLong => f.write_str("proxy target name is too long for SOCKS5"),
         }
     }
@@ -148,6 +160,7 @@ pub fn parse_proxy(raw: &str) -> Result<ProxyUrl, ProxyError> {
     }
 
     let (host, port) = split_host_port(rest, scheme)?;
+    validate_host(&host)?;
     Ok(ProxyUrl {
         scheme,
         host,
@@ -155,6 +168,25 @@ pub fn parse_proxy(raw: &str) -> Result<ProxyUrl, ProxyError> {
         user,
         pass,
     })
+}
+
+/// Проверяет хост, который пойдёт в DNS и/или в строку запроса.
+///
+/// Отличие от i2pd: `i2p::http::URL::parse` хост не проверяет, поэтому
+/// `reseed.proxy` с `\0` обрывает C-строку в `getaddrinfo` (резолвится
+/// не тот хост), а `\r\n`/пробел ломают строку `CONNECT` в
+/// `HttpsRequest` (`Reseed.cpp:665-677`). Пустой хост тоже отвергаем:
+/// с ним запрос заведомо нерабочий. См. `notes/i2pd-bugs.md`, п. 31.
+///
+/// # Errors
+///
+/// [`ProxyError::BadHost`], если хост пуст или содержит байт `<= ' '`
+/// либо `DEL` (0x7f).
+fn validate_host(host: &str) -> Result<(), ProxyError> {
+    if host.is_empty() || host.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+        return Err(ProxyError::BadHost(host.to_owned()));
+    }
+    Ok(())
 }
 
 /// Делит `host[:port][/path]`, повторяя `URL::parse`.
@@ -210,13 +242,19 @@ fn parse_port(raw: &str, default_port: u16) -> Result<u16, ProxyError> {
 ///
 /// `target_host` — уже без скобок; IPv6 оборачивается в `[]`
 /// (`Reseed.cpp:677`).
-#[must_use]
+///
+/// # Errors
+///
+/// [`ProxyError::BadHost`], если `target_host` пуст или содержит
+/// CTL/пробел: такой хост разрывает строку запроса (инъекция заголовков
+/// в i2pd, см. `notes/i2pd-bugs.md`, п. 31).
 pub fn http_connect_request(
     target_host: &str,
     target_port: u16,
     user: &str,
     pass: &str,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ProxyError> {
+    validate_host(target_host)?;
     let authority = if target_host.contains(':') {
         format!("[{target_host}]:{target_port}")
     } else {
@@ -229,7 +267,7 @@ pub fn http_connect_request(
         request.push_str("\r\n");
     }
     request.push_str("\r\n");
-    request.into_bytes()
+    Ok(request.into_bytes())
 }
 
 /// `Basic <base64(user:pass)>` или `None`, если оба пусты.
@@ -461,7 +499,8 @@ impl From<io::Error> for HandshakeError {
 /// # Errors
 ///
 /// [`HandshakeError::Rejected`] — прокси ответил не 200;
-/// [`HandshakeError::Malformed`] — ответ не разобрался.
+/// [`HandshakeError::Malformed`] — ответ не разобрался или хост цели
+/// нельзя положить в строку `CONNECT`.
 pub async fn http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     host: &str,
@@ -470,12 +509,9 @@ pub async fn http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     pass: &str,
     timeout: Duration,
 ) -> Result<(), HandshakeError> {
-    write_exchange(
-        stream,
-        &http_connect_request(host, port, user, pass),
-        timeout,
-    )
-    .await?;
+    let request = http_connect_request(host, port, user, pass)
+        .map_err(|_| HandshakeError::Malformed("http proxy: bad CONNECT target host"))?;
+    write_exchange(stream, &request, timeout).await?;
     let headers = read_headers(stream, timeout).await?;
     let status = http_connect_status(&headers).map_err(HandshakeError::Malformed)?;
     if status != 200 {

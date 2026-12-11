@@ -130,19 +130,74 @@ fn proxy_rejects_bad_scheme_and_port() {
 #[test]
 fn http_connect_request_matches_i2pd() {
     assert_eq!(
-        http_connect_request("reseed.example", 443, "", ""),
+        http_connect_request("reseed.example", 443, "", "").expect("request"),
         b"CONNECT reseed.example:443 HTTP/1.1\r\nHost: reseed.example:443\r\n\r\n"
     );
     // IPv6 оборачивается в скобки (`Reseed.cpp:677`).
     assert_eq!(
-        http_connect_request("::1", 443, "", ""),
+        http_connect_request("::1", 443, "", "").expect("request"),
         b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n"
     );
     // Basic-авторизация — стандартный base64 (`CreateBasicAuthorizationString`).
     assert_eq!(
-        http_connect_request("h", 1, "user", "pass"),
+        http_connect_request("h", 1, "user", "pass").expect("request"),
         b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
     );
+}
+
+#[test]
+fn http_connect_rejects_host_that_breaks_the_request_line() {
+    // i2pd не проверяет хост и подставляет его в строку `CONNECT`
+    // (`Reseed.cpp:677`): `\r\n` даёт инъекцию заголовков. Мы такие
+    // хосты отвергаем (notes/i2pd-bugs.md, п. 31).
+    for bad in [
+        "",
+        "a b",
+        "a\tb",
+        "a\rb",
+        "a\nb",
+        "a\r\nX-Injected: 1",
+        "a\0b",
+        "a\x7fb",
+    ] {
+        assert!(
+            matches!(
+                http_connect_request(bad, 443, "", ""),
+                Err(ProxyError::BadHost(host)) if host == bad
+            ),
+            "{bad:?} должен быть отвергнут"
+        );
+    }
+    // Лояльность `URL::parse` к `[`/`]`/`@` остаётся: это не CTL,
+    // строку запроса они не разрывают. `[.1:]` — как в i2pd: хост
+    // получается `.1:` (висящее `:`) и отвергать его не за что.
+    let lax = parse_proxy("http://[.1:]....").expect("proxy как в i2pd");
+    assert_eq!(lax.host, ".1:");
+    assert!(http_connect_request(&lax.host, lax.port, "", "").is_ok());
+    assert!(http_connect_request("a]b", 1, "", "").is_ok());
+    assert!(http_connect_request("a@b", 1, "", "").is_ok());
+}
+
+#[test]
+fn proxy_rejects_host_that_breaks_dns_or_connect() {
+    // `\0` в i2pd обрывает C-строку `getaddrinfo`, `\r\n` — строку
+    // `CONNECT`; пустой хост заведомо нерабочий (notes/i2pd-bugs.md,
+    // п. 31).
+    for bad in [
+        "http://:80",
+        "http:// host:80",
+        "http://ho st:80",
+        "http://ho\tst:80",
+        "http://ho\rst:80",
+        "http://ho\nst:80",
+        "http://ho\0st:80",
+        "http://ho\x7fst:80",
+    ] {
+        assert!(
+            matches!(parse_proxy(bad), Err(ProxyError::BadHost(_))),
+            "{bad:?} должен быть отвергнут"
+        );
+    }
 }
 
 #[test]
