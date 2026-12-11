@@ -16,11 +16,10 @@ cargo test --test router -- database_store     # один файл / фильт�
 cargo clippy --all-targets                     # линты в Cargo.toml, см. ниже
 ```
 
-- Нельзя `cargo fmt -- <file>`: путь уходит в rustfmt как аргумент, и cargo
-  форматирует всё дерево. Только `rustfmt` напрямую.
-- `cargo fmt --check` уже грязен в `tests/{base32,router_info_address,
-  ssu2_ack,ssu2_block,ssu2_crypto,ssu2_header}.rs`; это старые diff'ы — не
-  переформатировать чужие файлы.
+- Форматирование — просто `cargo fmt`: он приводит к общему виду весь проект.
+  Нельзя `cargo fmt -- <file>`: путь уходит в rustfmt как аргумент, и cargo
+  всё равно форматирует всё дерево. Проверка — `cargo fmt --check`; точечно —
+  `rustfmt --edition 2024 <файлы>`.
 - `all`/`pedantic`/`nursery`/`perf` = `deny` в `Cargo.toml` и действуют на
   тесты и примеры тоже. Чинить код, а не глушить линты общим `#[allow]`.
 - `tests/timestamp.rs::adjust_time_offset_is_cumulative` изредка падает при
