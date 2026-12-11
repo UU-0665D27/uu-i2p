@@ -210,6 +210,23 @@ mod tests {
     }
 
     #[test]
+    fn x25519_public_key_with_high_bit_rejected() {
+        // `X25519Keys::Agree`: `if (!pub || (pub[31] & 0x80)) return false`
+        // (`Crypto.cpp:320`, коммит `e83c2b92`).
+        let alice = I2PX25519Keys::generate();
+        let mut bad = *alice.public_key();
+        bad[31] |= 0x80;
+        assert!(
+            alice.agree(&bad).is_none(),
+            "X25519-ключ со старшим битом не принимается"
+        );
+        // Остальные байты те же — проверка именно на старший бит.
+        let mut good = *alice.public_key();
+        good[31] &= 0x7f;
+        assert!(alice.agree(&good).is_some());
+    }
+
+    #[test]
     fn x25519_is_valid_public_key() {
         assert!(!I2PX25519Keys::is_valid_public_key(&[0u8; 32]));
         assert!(I2PX25519Keys::is_valid_public_key(&[1u8; 32]));

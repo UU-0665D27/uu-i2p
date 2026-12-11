@@ -379,10 +379,18 @@ impl I2PX25519Keys {
 
     /// Вычисляет общий секрет с `peer_public`.
     ///
-    /// Возвращает `None`, если `peer_public` — низкого порядка
-    /// (all-zero shared secret), что означает атаку или битый ключ.
+    /// Возвращает `None`, если `peer_public` — не X25519-ключ (старший
+    /// бит последнего байта выставлен, `X25519Keys::Agree` в
+    /// `Crypto.cpp:320`) или точка низкого порядка (all-zero shared
+    /// secret, `e83c2b92`): и то и другое означает атаку или битый ключ.
     #[must_use]
     pub fn agree(&self, peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+        // i2pd: `if (!pub || (pub[31] & 0x80)) return false; // not x25519 key`.
+        // RFC 7748 разрешает маскировать старший бит, но зеркалим i2pd:
+        // такой ключ он не принимает.
+        if peer_public[31] & 0x80 != 0 {
+            return None;
+        }
         let peer = PublicKey::from(*peer_public);
         let shared = self.secret.diffie_hellman(&peer);
         if shared.as_bytes().iter().all(|&b| b == 0) {
