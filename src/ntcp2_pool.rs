@@ -82,6 +82,7 @@ use crate::{
     IdentHash,
     error::{I2PError, Result},
     i2np_message::I2npMessage,
+    net_util::is_reserved_range,
     netdb::{
         NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_EXPIRATION_TIMEOUT,
     },
@@ -97,7 +98,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex as StdMutex, RwLock as StdRwLock,
         atomic::{AtomicU64, Ordering},
@@ -1075,91 +1076,6 @@ fn find_ntcp2_address(ri: &FullRouterInfo) -> Result<&crate::router_info_address
         .ok_or(I2PError::Malformed(
             "ntcp2 pool: no published NTCP2 address in remote RI",
         ))
-}
-
-/// Адрес из reserved-диапазона (i2pd `i2p::util::net::IsInReservedRange`).
-///
-/// Отличие от i2pd одно: у него опечатка в границе диапазона
-/// `198.18.0.0/15` — верхняя граница `192.19.255.255` меньше нижней, из-за
-/// чего диапазон не срабатывает никогда (см. `notes/i2pd-bugs.md`). Здесь
-/// граница правильная (`198.19.255.255`).
-fn is_reserved_range(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_reserved_v4(v4),
-        IpAddr::V6(v6) => is_reserved_v6(v6),
-    }
-}
-
-/// IPv4-диапазоны, которые i2pd считает reserved.
-fn is_reserved_v4(ip: Ipv4Addr) -> bool {
-    const RANGES: &[(&[u8; 4], &[u8; 4])] = &[
-        (b"\x00\x00\x00\x00", b"\x00\xff\xff\xff"),
-        (b"\x0a\x00\x00\x00", b"\x0a\xff\xff\xff"),
-        (b"\x64\x40\x00\x00", b"\x64\x7f\xff\xff"),
-        (b"\x7f\x00\x00\x00", b"\x7f\xff\xff\xff"),
-        (b"\xa9\xfe\x00\x00", b"\xa9\xfe\xff\xff"),
-        (b"\xac\x10\x00\x00", b"\xac\x1f\xff\xff"),
-        (b"\xc0\x00\x00\x00", b"\xc0\x00\x00\xff"),
-        (b"\xc0\x00\x02\x00", b"\xc0\x00\x02\xff"),
-        (b"\xc0\x58\x63\x00", b"\xc0\x58\x63\xff"),
-        (b"\xc0\xa8\x00\x00", b"\xc0\xa8\xff\xff"),
-        (b"\xc6\x12\x00\x00", b"\xc6\x13\xff\xff"),
-        (b"\xc6\x33\x64\x00", b"\xc6\x33\x64\xff"),
-        (b"\xcb\x00\x71\x00", b"\xcb\x00\x71\xff"),
-        (b"\xe0\x00\x00\x00", b"\xff\xff\xff\xff"),
-    ];
-    if ip.is_unspecified() {
-        return false;
-    }
-    let bytes = ip.octets();
-    RANGES.iter().any(|(lo, hi)| bytes >= **lo && bytes <= **hi)
-}
-
-/// IPv6-диапазоны, которые i2pd считает reserved.
-fn is_reserved_v6(ip: Ipv6Addr) -> bool {
-    const RANGES: &[(&[u8; 16], &[u8; 16])] = &[
-        // NAT64
-        (
-            b"\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            b"\x00\x64\xff\x9b\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        ),
-        // документация
-        (
-            b"\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            b"\x20\x01\x0d\xb8\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        ),
-        // unique local
-        (
-            b"\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            b"\xfd\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        ),
-        // link-local
-        (
-            b"\xfe\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            b"\xfe\xbf\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        ),
-        // multicast
-        (
-            b"\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        ),
-        // unspecified и loopback
-        (
-            b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-        ),
-        (
-            b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01",
-            b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01",
-        ),
-        // IPv4-mapped
-        (
-            b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00\x00\x00",
-            b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff",
-        ),
-    ];
-    let bytes = ip.octets();
-    RANGES.iter().any(|(lo, hi)| bytes >= **lo && bytes <= **hi)
 }
 
 /// Миллисекунды с epoch.

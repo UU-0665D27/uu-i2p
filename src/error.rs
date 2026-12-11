@@ -24,6 +24,25 @@ pub enum I2PError {
     UnknownSigningKeyType(u16),
     /// Неизвестный crypto key type.
     UnknownCryptoKeyType(u16),
+    /// Число не помещается в целевой тип — там, где C++-код i2pd молча
+    /// усекал его или менял знак при неявном преобразовании.
+    ///
+    /// Это не «битый формат»: `Malformed` означает, что вход не подходит
+    /// протоколу, а `NumericRange` — что вход как раз подходит, но
+    /// i2pd-зеркало попало в C++-конверсию, которая по стандарту является
+    /// UB/implementation-defined (`uint16_t mtu = int`, `htobe32(uint64_t)`,
+    /// `uint8_t count`, отрицательный `size_t`). Фаззинг-цели считают этот
+    /// вариант находкой, а не ожидаемым отказом парсера.
+    NumericRange {
+        /// Что конвертировали (имя поля/величины из C++ или наше).
+        what: &'static str,
+        /// Исходное значение.
+        value: i128,
+        /// Нижняя граница целевого типа.
+        min: i128,
+        /// Верхняя граница целевого типа.
+        max: i128,
+    },
     /// Формат данных нарушен (байтовая последовательность не соответствует
     /// ожидаемой структуре).
     Malformed(&'static str),
@@ -64,6 +83,16 @@ impl fmt::Display for I2PError {
             Self::UnknownCryptoKeyType(v) => {
                 write!(f, "unknown crypto key type: {v}")
             }
+            Self::NumericRange {
+                what,
+                value,
+                min,
+                max,
+            } => write!(
+                f,
+                "numeric range: {what} = {value} does not fit {min}..={max} \
+                 (C++ would truncate/change sign)"
+            ),
             Self::Malformed(msg) => write!(f, "malformed data: {msg}"),
             Self::Io(msg) => write!(f, "io error: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
