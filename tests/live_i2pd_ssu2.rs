@@ -144,7 +144,7 @@ async fn connect_to_live_i2pd_ssu2_and_receive_router_info() {
             .expect("timeout waiting for i2pd's RouterInfo")
             .expect("pool event");
         match event {
-            Ssu2Event::Established { ident } => {
+            Ssu2Event::Established { ident, .. } => {
                 info!("SSU2 established with {}", ident.to_base64());
                 assert_eq!(ident, remote_ident);
                 established = true;

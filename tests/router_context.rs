@@ -2053,6 +2053,54 @@ fn establish_in_context(
     );
 }
 
+/// Ответы хопов на build применяются к их профилям
+/// (`Tunnel::HandleTunnelBuildResponse`, `Tunnel.cpp:198-206`): пул
+/// копит [`PeerProfileEvent`], а [`RouterContext`] пишет их в netDb.
+#[test]
+fn tunnel_build_reply_updates_hop_profiles() {
+    const NOW_S: u64 = 1_700_000_000;
+    let mut ctx = published_ssu2_ctx();
+    let mut hops_state = Vec::new();
+    for _ in 0..2 {
+        let (ri, hop) = foreign_hop();
+        ctx.netdb_mut().insert(ri);
+        hops_state.push(hop);
+    }
+    ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
+
+    let result = ctx.manage_tunnels(NOW_S, NOW_S * 1000);
+    assert_eq!(result.builds.len(), 1);
+    let request = &result.builds[0];
+    let hops = match request.key.direction {
+        uu_i2p::TunnelDirection::Inbound => ctx
+            .tunnel_pool()
+            .expect("pool")
+            .inbound(request.key)
+            .expect("inbound")
+            .config()
+            .hops()
+            .to_vec(),
+        uu_i2p::TunnelDirection::Outbound => ctx
+            .tunnel_pool()
+            .expect("pool")
+            .outbound(request.key)
+            .expect("outbound")
+            .config()
+            .hops()
+            .to_vec(),
+    };
+    establish_in_context(&mut ctx, &mut hops_state, request, NOW_S);
+
+    let now_s = uu_i2p::timestamp::now_s();
+    for hop in &hops {
+        assert!(ctx.netdb().has_profile(&hop.ident), "хоп без профиля");
+        assert!(
+            ctx.netdb().profile_is_real(&hop.ident, now_s),
+            "согласие на build делает профиль реальным"
+        );
+    }
+}
+
 /// `manage_tunnels` заворачивает `TunnelTest` в одноразовый garlic и
 /// отдаёт готовый `TunnelData` через свой исходящий туннель
 /// (`TunnelPool.cpp:455-477`); принимающая сторона снимает garlic по

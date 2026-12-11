@@ -362,6 +362,14 @@ pub enum Ssu2Event {
     Established {
         /// Собеседник.
         ident: IdentHash,
+        /// Сессию приняли мы (`true`), а не набирали сами.
+        ///
+        /// Нужно профилю пира: i2pd зовёт `RouterProfile::Connected`
+        /// для входящей сессии любого транспорта и для исходящей
+        /// только NTCP2 (`Transports.cpp:965-1010`). Успешное
+        /// исходящее SSU2-соединение может идти через introducer'ы и
+        /// прямой достижимости не доказывает.
+        incoming: bool,
     },
     /// Принято I2NP-сообщение.
     Message {
@@ -1763,7 +1771,10 @@ impl PoolState {
         // раньше.
         if let Some(ident) = ident {
             debug!(ident = %ident.to_base64(), conn_id = ?key, "on_established: established");
-            self.emit(Ssu2Event::Established { ident });
+            self.emit(Ssu2Event::Established {
+                ident,
+                incoming: !outgoing,
+            });
         }
         let Some(session) = self.sessions.get_mut(&key) else {
             return;

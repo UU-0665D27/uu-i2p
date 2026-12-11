@@ -338,7 +338,7 @@ mod tests {
 
         // Истёкший RI остаётся в памяти, но файл удаляется
         // (`NetDb.cpp:727-731`).
-        assert!(db.set_unreachable(&ident, true));
+        assert!(db.set_unreachable(&ident, true, now / 1000));
         let report = store.sync(&db, &zeros_ident());
         assert_eq!(report.removed, 1);
         assert_eq!(report.saved, 0);
@@ -347,7 +347,7 @@ mod tests {
         assert!(db.contains(&ident), "запись в памяти не удаляется");
 
         // «Оживший» RI пишется заново.
-        assert!(db.set_unreachable(&ident, false));
+        assert!(db.set_unreachable(&ident, false, now / 1000));
         assert_eq!(store.sync(&db, &zeros_ident()).saved, 1);
         assert!(path_for(store.root(), &ident).exists());
     }

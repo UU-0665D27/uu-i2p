@@ -22,28 +22,48 @@
 //!   очистка `ExpireRouterInfos`. У нас — без лимита, но есть
 //!   [`NetDb::retain`] и [`NetDb::expire_router_infos`] (истечение по
 //!   `NetDb::SaveUpdated`).
-//! - **Недостижимость по профилю пира**: i2pd помечает RI недостижимым,
-//!   если профиль пира это говорит (`NetDb::SetUnreachable`,
-//!   `NetDb.cpp:704`). Профилей у нас пока нет (`TODO(profiles)` в
-//!   [`NetDb::expire_router_infos`]), остальные причины — истечение,
-//!   версия, будущий timestamp — реализованы динамическим флагом
-//!   [`FullRouterInfo::is_unreachable_flag`] поверх статических правил
-//!   [`Reachability`]. Проверка на вставке из сети —
-//!   [`NetDb::add_router_info`].
+//! - **Файловая персистентность профилей**: [`crate::profiling::RouterProfile`]
+//!   живут в памяти (`peerProfiles/`, `Save`/`Load` в i2pd) и
+//!   теряются при перезапуске.
 //! - **Floodfill-подмножество**: отдельного индекса нет, `floodfills()`
 //!   фильтрует по `is_floodfill()`. Когда floodfill'ов станет много,
 //!   можно добавить отдельный `HashSet` — сейчас преждевременно.
 //! - **Запросы** (`DatabaseLookup` / `DatabaseSearchReply`): netDb — это
 //!   только хранилище; логика поиска — в `RouterContext` (шаг 3a-3).
+//!
+//! ## Профили пиров
+//!
+//! Хранилище профилей — [`NetDb::update_profile`] и соседние методы,
+//! шов на [`crate::profiling::RouterProfile`]. i2pd держит профиль
+//! внутри `RouterInfo` (`m_Profile`, `RouterInfo::GetProfile`), но у нас
+//! RI неизменяем, поэтому профили лежат в отдельной мапе за `Mutex`:
+//! их создаёт и меняет чтение (`&self`), как `GetProfile()` в i2pd.
+//!
+//! Профили влияют на поведение ровно там же, где в i2pd:
+//!
+//! - [`NetDb::expire_router_infos`] — профиль с неистёкшей пометкой
+//!   unreachable помечает RI (`NetDb.cpp:703-704`);
+//! - [`NetDb::set_unreachable`] — `NetDb::SetUnreachable` обновляет и
+//!   профиль (`NetDb.cpp:465-477`);
+//! - выбор хопов — `checkIsReal`/`IsBad`
+//!   ([`crate::tunnel_peer_selector::NetDbPeerSelector`]);
+//! - exploratory-ответ — `checkIsReal`
+//!   ([`NetDb::exploratory_non_floodfills_at_with_rate`]).
+//!
+//! Ре-включение ранее выключенного флудфилла (`NetDb::SetUnreachable`
+//! там же) — `// TODO(floodfill)`: у нас нет отдельного признака
+//! «объявлен флудфиллом, но выключен».
 
 use crate::IdentHash;
 use crate::config::DEFAULT_NET_ID;
 use crate::ident_metrics::create_routing_key;
+use crate::profiling::{PEER_PROFILE_EXPIRATION_TIMEOUT, RouterProfile};
 use crate::router_info::FullRouterInfo;
 use crate::timestamp::{date_string, now_ms};
+use rand::Rng;
 use rand::seq::SliceRandom;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Политика «этот RI недостижим» для выбора из netDb.
@@ -124,6 +144,15 @@ impl Reachability for AcceptAllReachability {
 /// Ниже этого порога i2pd не проверяет истечение и «оживляет» ранее
 /// помеченные недостижимыми RI (`NetDb.cpp:660-707`).
 pub const NETDB_MIN_ROUTERS: usize = 90;
+
+/// Порог доли успешных сборок для `checkIsReal`
+/// (`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`, `NetDb.hpp:47`), в процентах.
+///
+/// Пока точная доля ниже порога, i2pd при выборе хопов клиентских
+/// туннелей оставляет только роутеров с «реальной» историей
+/// (`GetRandomRouter`/`GetHighBandwidthRandomRouter`,
+/// `NetDb.cpp:1182-1183,1227-1228`).
+pub const NETDB_TUNNEL_CREATION_RATE_THRESHOLD: f64 = 10.0;
 
 /// Минимальное число флудфиллов (`NETDB_MIN_FLOODFILLS`, `NetDb.hpp:50`).
 ///
@@ -325,6 +354,13 @@ pub struct NetDb {
     /// с `mutable`-полем), а `NetDb` живёт в `RouterContext` без
     /// `&mut` на пути ответа на `DatabaseLookup`.
     exploratory: Mutex<ExploratorySelection>,
+    /// Профили пиров (`g_Profiles` / `RouterInfo::m_Profile` в i2pd).
+    ///
+    /// Отдельная мапа, а не поле `RouterInfo`: наш RI неизменяем.
+    /// `Mutex` — по той же причине, что и у `exploratory`: профиль
+    /// создаётся и меняется на пути выбора пира, где у нас только
+    /// `&self` (в i2pd это `GetProfile()` с `mutable`-полем).
+    profiles: Mutex<HashMap<IdentHash, RouterProfile>>,
 }
 
 impl Default for NetDb {
@@ -348,6 +384,7 @@ impl NetDb {
             entries: HashMap::new(),
             reachability: Box::new(reachability),
             exploratory: Mutex::new(ExploratorySelection::default()),
+            profiles: Mutex::new(HashMap::new()),
         }
     }
 
@@ -369,11 +406,35 @@ impl NetDb {
         !ri.is_unreachable_flag() && !self.reachability.is_unreachable(ri)
     }
 
-    /// Ставит/снимает динамический флаг недостижимости
-    /// (`RouterInfo::SetUnreachable`).
+    /// Ставит/снимает динамический флаг недостижимости и синхронизирует
+    /// профиль пира.
     ///
-    /// Возвращает `true`, если запись есть и состояние изменилось.
-    pub fn set_unreachable(&mut self, ident: &IdentHash, unreachable: bool) -> bool {
+    /// Соответствует `NetDb::SetUnreachable` (`NetDb.cpp:464-478`):
+    /// `RouterInfo::SetUnreachable` + `RouterProfile::Unreachable`.
+    /// Возвращает `true`, если запись есть и флаг RI изменился.
+    ///
+    /// Профиль обновляется только для известного RI — как в i2pd, где
+    /// `FindRouter` возвращает `nullptr` для неизвестного ident'а.
+    ///
+    /// Ре-включение ранее выключенного флудфилла
+    /// (`r->SetFloodfill ()`) не реализовано: `// TODO(floodfill)`,
+    /// у нас нет отдельного признака «объявлен, но выключен».
+    pub fn set_unreachable(&mut self, ident: &IdentHash, unreachable: bool, now_s: u64) -> bool {
+        if !self.entries.contains_key(ident) {
+            return false;
+        }
+        let changed = self.set_unreachable_flag(ident, unreachable);
+        self.update_profile(ident, now_s, |profile| {
+            profile.set_unreachable(unreachable, now_s);
+        });
+        changed
+    }
+
+    /// Только флаг `RouterInfo::m_IsUnreachable`, без профиля.
+    ///
+    /// i2pd `RouterInfo::SetUnreachable`: так [`Self::expire_router_infos`]
+    /// помечает RI (`NetDb.cpp:704`), не трогая профиль.
+    fn set_unreachable_flag(&mut self, ident: &IdentHash, unreachable: bool) -> bool {
         self.entries
             .get_mut(ident)
             .is_some_and(|ri| ri.set_unreachable(unreachable))
@@ -386,6 +447,102 @@ impl NetDb {
     #[must_use]
     pub fn unreachable(&self, ident: &IdentHash) -> Option<bool> {
         self.entries.get(ident).map(|ri| !self.is_reachable(ri))
+    }
+
+    /// Захватывает мапу профилей, переживая отравление мьютекса.
+    ///
+    /// Профиль — статистика: после паники в другом потоке худшее, что
+    /// может случиться, — неточные счётчики. Ронять из-за этого роутер
+    /// (или фаззер) не нужно, поэтому `PoisonError` игнорируется, как и
+    /// у [`Self::exploratory`].
+    fn lock_profiles(&self) -> MutexGuard<'_, HashMap<IdentHash, RouterProfile>> {
+        self.profiles.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Есть ли профиль для этого пира (`RouterInfo::HasProfile`).
+    #[must_use]
+    pub fn has_profile(&self, ident: &IdentHash) -> bool {
+        self.lock_profiles().contains_key(ident)
+    }
+
+    /// Применяет обновление к профилю пира, создавая его при
+    /// необходимости.
+    ///
+    /// Соответствует `UpdateRouterProfile` (`Profiling.cpp:424-452`) с
+    /// немедленным применением: `GetRouterProfile` создаёт профиль и
+    /// выставляет `last_access_time`, затем вызывается `update`.
+    /// Возвращает результат `update`.
+    pub fn update_profile<R>(
+        &self,
+        ident: &IdentHash,
+        now_s: u64,
+        update: impl FnOnce(&mut RouterProfile) -> R,
+    ) -> R {
+        let mut profiles = self.lock_profiles();
+        let profile = profiles
+            .entry(*ident)
+            .or_insert_with(|| RouterProfile::new(now_s));
+        profile.set_last_access_time(now_s);
+        let result = update(profile);
+        // Явно отпускаем мьютекс до возврата: вызывающий под ним ничего
+        // не ждёт, а класть результат `drop` мьютекса на конец scope
+        // (`clippy::significant_drop_tightening`) незачем.
+        drop(profiles);
+        result
+    }
+
+    /// «Реальная» ли история пира (`RouterProfile::IsReal`).
+    ///
+    /// Профиль создаётся при необходимости, как `GetProfile()` в i2pd:
+    /// у нового пира история пуста и `is_real` вернёт `false`.
+    #[must_use]
+    pub fn profile_is_real(&self, ident: &IdentHash, now_s: u64) -> bool {
+        self.update_profile(ident, now_s, |profile| profile.is_real())
+    }
+
+    /// Неистёкшая пометка unreachable в профиле?
+    ///
+    /// Только для существующего профиля — i2pd проверяет
+    /// `HasProfile () && GetProfile ()->IsUnreachable ()`
+    /// (`NetDb.cpp:703`). Побочно сбрасывает устаревшую пометку.
+    #[must_use]
+    pub fn profile_is_unreachable(&self, ident: &IdentHash, now_s: u64) -> bool {
+        self.lock_profiles()
+            .get_mut(ident)
+            .is_some_and(|profile| profile.is_unreachable(now_s))
+    }
+
+    /// Стоит ли пропустить пира по профилю (`RouterProfile::IsBad`).
+    ///
+    /// Нет профиля — не плохой (`!HasProfile () || !GetProfile ()->IsBad ()`
+    /// в `TunnelPool::SelectNextHop`, `TunnelPool.cpp:590`). Профиль **не
+    /// создаётся**: `IsBad` меняет счётчики и потребляет `rng`, и делать
+    /// это для пира без истории незачем.
+    pub fn profile_is_bad(
+        &self,
+        ident: &IdentHash,
+        now_s: u64,
+        tunnel_creation_success_rate: f64,
+        rng: &mut dyn Rng,
+    ) -> bool {
+        self.lock_profiles()
+            .get_mut(ident)
+            .is_some_and(|profile| profile.is_bad(now_s, tunnel_creation_success_rate, rng))
+    }
+
+    /// Удаляет профили, не обновлявшиеся
+    /// [`PEER_PROFILE_EXPIRATION_TIMEOUT`] (`DeleteObsoleteProfiles`,
+    /// `Profiling.cpp:407-422`).
+    ///
+    /// Возвращает число удалённых профилей. `now_s` — секунды с epoch,
+    /// как у `last_update_time` профиля.
+    pub fn delete_obsolete_profiles(&mut self, now_s: u64) -> usize {
+        let mut profiles = self.lock_profiles();
+        let before = profiles.len();
+        profiles.retain(|_, profile| {
+            now_s.saturating_sub(profile.last_update_time()) < PEER_PROFILE_EXPIRATION_TIMEOUT
+        });
+        before - profiles.len()
     }
 
     /// Количество роутеров в хранилище.
@@ -535,10 +692,13 @@ impl NetDb {
     ///
     /// Отличия от i2pd, помеченные `TODO`:
     ///
-    /// - профилей пиров нет, поэтому `HasProfile && IsUnreachable`
-    ///   пропускается (`TODO(profiles)`);
     /// - `transports.IsTrustedRouter` не реализован — множество
     ///   [`ExpirationFacts::trusted`] пустое (`TODO(transports)`).
+    ///
+    /// Пометка unreachable из профиля ([`Self::profile_is_unreachable`],
+    /// `NetDb.cpp:703-704`) учитывается наравне с уже стоящим флагом RI:
+    /// если профиль говорит «недостижим» и пометка ещё не истекла
+    /// (`PEER_PROFILE_UNREACHABLE_INTERVAL`), RI помечается здесь же.
     ///
     /// `limits.zombies` считается на стороне вызывающего
     /// ([`crate::Router`]) из [`crate::tunnel_pool::TunnelCreationStats`]
@@ -566,6 +726,7 @@ impl NetDb {
         };
         let is_offline = check_for_expiration && facts.num_peers < NETDB_MIN_TRANSPORTS;
         let date = date_string(facts.now_ms / 1000);
+        let now_s = facts.now_ms / 1000;
         let threshold_ms = duration_ms(NETDB_EXPIRATION_TIMEOUT_THRESHOLD);
 
         let mut report = ExpirationReport {
@@ -580,9 +741,9 @@ impl NetDb {
             let body = ri.body();
             let is_floodfill = body.is_floodfill();
             let was_unreachable = ri.is_unreachable_flag();
-            let mut unreachable = was_unreachable;
+            // `NetDb.cpp:703-704`: неистёкшая пометка профиля помечает RI.
+            let mut unreachable = was_unreachable || self.profile_is_unreachable(ident, now_s);
 
-            // TODO(profiles): `r->HasProfile () && r->GetProfile ()->IsUnreachable ()`.
             // Снимаем флаг, если роутеров/флудфиллов мало или сеть офлайн.
             if unreachable
                 && (total - deleted < NETDB_MIN_ROUTERS
@@ -642,7 +803,7 @@ impl NetDb {
         }
 
         for (ident, unreachable) in plans {
-            self.set_unreachable(&ident, unreachable);
+            self.set_unreachable_flag(&ident, unreachable);
         }
         report
     }
@@ -777,6 +938,29 @@ impl NetDb {
         excluded: &HashSet<IdentHash>,
         now_ms: u64,
     ) -> Vec<IdentHash> {
+        self.exploratory_non_floodfills_at_with_rate(target, n, excluded, now_ms, false)
+    }
+
+    /// То же, но с `checkIsReal` (`NetDb.cpp:1383-1387`).
+    ///
+    /// `check_is_real` — решение вызывающего: «точная доля успешных
+    /// сборок ниже [`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`]». i2pd
+    /// читает глобальную долю прямо в `GetExploratoryNonFloodfill`; у
+    /// нас её знает [`crate::RouterContext`], поэтому она приходит
+    /// флагом, а не глобальным состоянием.
+    ///
+    /// При включённом флаге в выборку попадают только роутеры с
+    /// «реальной» историей (`HasProfile && IsReal`), чтобы при плохой
+    /// сети не раздавать пирам хеши случайных роутеров.
+    #[must_use]
+    pub fn exploratory_non_floodfills_at_with_rate(
+        &self,
+        target: &IdentHash,
+        n: usize,
+        excluded: &HashSet<IdentHash>,
+        now_ms: u64,
+        check_is_real: bool,
+    ) -> Vec<IdentHash> {
         if n == 0 || self.entries.is_empty() {
             return Vec::new();
         }
@@ -790,10 +974,15 @@ impl NetDb {
             .updated_ms
             .is_none_or(|updated| now_ms > updated.saturating_add(interval_ms));
         if stale {
+            let now_secs = now_ms / 1000;
             let mut eligible: Vec<IdentHash> = self
                 .entries
                 .values()
-                .filter(|ri| !ri.body().caps.is_floodfill() && self.is_reachable(ri))
+                .filter(|ri| {
+                    !ri.body().caps.is_floodfill()
+                        && self.is_reachable(ri)
+                        && (!check_is_real || self.profile_is_real(ri.ident_hash(), now_secs))
+                })
                 .map(|ri| *ri.ident_hash())
                 .collect();
             if eligible.len() > NETDB_MAX_EXPLORATORY_SELECTION_SIZE {

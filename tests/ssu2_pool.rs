@@ -185,7 +185,10 @@ async fn two_pools_handshake_router_info_and_i2np() {
     .await;
     assert_eq!(
         established,
-        Ssu2Event::Established { ident: bob_ident },
+        Ssu2Event::Established {
+            ident: bob_ident,
+            incoming: false,
+        },
         "alice sees bob"
     );
     let established = wait_event(&bob.pool, &mut bob_events, "bob Established", |e| {
@@ -194,7 +197,10 @@ async fn two_pools_handshake_router_info_and_i2np() {
     .await;
     assert_eq!(
         established,
-        Ssu2Event::Established { ident: alice_ident },
+        Ssu2Event::Established {
+            ident: alice_ident,
+            incoming: true,
+        },
         "bob sees alice"
     );
 
@@ -433,7 +439,13 @@ async fn connect_to_explicit_address() {
         matches!(e, Ssu2Event::Established { .. })
     })
     .await;
-    assert_eq!(established, Ssu2Event::Established { ident: bob_ident });
+    assert_eq!(
+        established,
+        Ssu2Event::Established {
+            ident: bob_ident,
+            incoming: false,
+        }
+    );
 
     // Блок `Address` приходит и в `Retry`, и в `SessionCreated`: пул сообщает,
     // каким видит нас собеседник (i2pd `HandleAddress` →
@@ -503,7 +515,8 @@ async fn banned_address_gets_no_incoming_session() {
     assert_eq!(
         established,
         Ssu2Event::Established {
-            ident: *bob.pool.ident()
+            ident: *bob.pool.ident(),
+            incoming: false,
         }
     );
     assert_eq!(
@@ -950,7 +963,7 @@ async fn peer_test_between_three_pools() {
         &alice.pool,
         &mut alice_events,
         "alice Established",
-        |e| matches!(e, Ssu2Event::Established { ident } if *ident == bob_ident),
+        |e| matches!(e, Ssu2Event::Established { ident, .. } if *ident == bob_ident),
     )
     .await;
     // Боб должен знать RI Алисы: msg 2 несёт его Charlie.
@@ -973,7 +986,7 @@ async fn peer_test_between_three_pools() {
         &charlie.pool,
         &mut charlie_events,
         "charlie Established",
-        |e| matches!(e, Ssu2Event::Established { ident } if *ident == bob_ident),
+        |e| matches!(e, Ssu2Event::Established { ident, .. } if *ident == bob_ident),
     )
     .await;
     wait_event(
@@ -987,7 +1000,7 @@ async fn peer_test_between_three_pools() {
         &bob.pool,
         &mut bob_events,
         "bob Established with charlie",
-        |e| matches!(e, Ssu2Event::Established { ident } if *ident == charlie_ident),
+        |e| matches!(e, Ssu2Event::Established { ident, .. } if *ident == charlie_ident),
     )
     .await;
 

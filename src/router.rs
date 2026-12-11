@@ -117,7 +117,7 @@ use crate::{
     tunnel_fragments::Delivery,
     tunnel_messages::{TunnelDataBody, TunnelGatewayBody, TunnelTestBody},
     tunnel_participating::{BuildHandling, BuildNext, TunnelGatewayAction, build_request_message},
-    tunnel_pool::{TCSR_START_VALUE, TunnelBuildRequest, TunnelReplyOutcome},
+    tunnel_pool::{TunnelBuildRequest, TunnelReplyOutcome},
 };
 
 // --- константы (значения — из i2pd) --------------------------------------
@@ -254,6 +254,12 @@ pub enum TransportEvent {
     Established {
         /// Собеседник.
         ident: IdentHash,
+        /// Сессию приняли мы (`true`), а не набирали сами.
+        ///
+        /// Используется профилем пира: `RouterProfile::Connected`
+        /// зовётся для входящей сессии любого транспорта и для
+        /// исходящей только NTCP2 (`Transports.cpp:965-1010`).
+        incoming: bool,
     },
     /// Принято I2NP-сообщение.
     Message {
@@ -392,7 +398,9 @@ impl TransportPool for Ssu2Pool {
         Box::pin(async move {
             let event = Ssu2Pool::next_event(self).await?;
             Ok(match event {
-                Ssu2Event::Established { ident } => TransportEvent::Established { ident },
+                Ssu2Event::Established { ident, incoming } => {
+                    TransportEvent::Established { ident, incoming }
+                }
                 Ssu2Event::Message { from, message } => TransportEvent::Message { from, message },
                 Ssu2Event::RouterInfo { from, ri_bytes } => {
                     TransportEvent::RouterInfo { from, ri_bytes }
@@ -541,7 +549,9 @@ impl TransportPool for Ntcp2Transport {
         Box::pin(async move {
             let event = Ntcp2Pool::next_event(&self.pool).await?;
             Ok(match event {
-                PoolEvent::Established { ident } => TransportEvent::Established { ident },
+                PoolEvent::Established { ident, incoming } => {
+                    TransportEvent::Established { ident, incoming }
+                }
                 PoolEvent::Message { from, message } => TransportEvent::Message { from, message },
                 PoolEvent::RouterInfo { from, ri_bytes } => {
                     TransportEvent::RouterInfo { from, ri_bytes }
@@ -979,6 +989,9 @@ impl Router {
             .saturating_add(duration_ms(self.policy.exploratory_interval()));
         self.clock = clock;
         self.started_ms = self.clock.now_ms();
+        // `RouterContext::GetUptime` должен считать от тех же часов:
+        // от него зависит `checkIsReal` при выборе хопов.
+        self.context.set_started_ms(self.started_ms);
         self
     }
 
@@ -1779,10 +1792,7 @@ impl Router {
         // точная доля успешных сборок ниже `limits.zombies`. Без пула
         // доля равна начальной `TCSR_START_VALUE` (10%), как у i2pd до
         // первой сборки.
-        let success_rate = self.context.tunnel_pool().map_or(
-            TCSR_START_VALUE * 100.0,
-            crate::tunnel_pool::TunnelPool::precise_tunnel_creation_success_rate,
-        );
+        let success_rate = self.context.tunnel_creation_success_rate();
         let is_low_rate = success_rate < self.context.config().zombies();
         let facts = ExpirationFacts {
             now_ms,
@@ -1795,6 +1805,19 @@ impl Router {
             trusted: &trusted,
         };
         let report = self.context.netdb_mut().expire_router_infos(&facts);
+        // `DeleteObsoleteProfiles` (`Profiling.cpp:407-422`): профили,
+        // не обновлявшиеся 1.5 суток, больше не нужны. Заодно чистятся
+        // профили роутеров, давно ушедших из сети.
+        let removed_profiles = self
+            .context
+            .netdb_mut()
+            .delete_obsolete_profiles(now_ms / 1000);
+        if removed_profiles != 0 {
+            debug!(
+                removed = removed_profiles,
+                "router: устаревшие профили пиров удалены"
+            );
+        }
         if report.expired != 0 || report.revived != 0 {
             debug!(
                 expired = report.expired,
@@ -1843,11 +1866,28 @@ impl Router {
         trace!(transport = %kind, ?event, "router: событие транспорта");
         self.observer.on_transport_event(kind, &event);
         match event {
-            TransportEvent::Established { ident } => {
+            TransportEvent::Established { ident, incoming } => {
                 self.sessions.insert(ident, kind);
                 // `transports.IsConnected` снимает `m_IsUnreachable`
                 // (`NetDb.cpp:724`); ждать `SaveUpdated` незачем.
-                self.context.netdb_mut().set_unreachable(&ident, false);
+                // `NetDb::SetUnreachable` заодно обнуляет пометку в
+                // профиле (`NetDb.cpp:468-471`).
+                let now_s = crate::timestamp::now_s();
+                self.context
+                    .netdb_mut()
+                    .set_unreachable(&ident, false, now_s);
+                // `Transports.cpp:965-1010`: `RouterProfile::Connected`
+                // зовётся для входящей сессии любого транспорта и для
+                // исходящей только NTCP2. Успешное исходящее SSU2-соединение
+                // может идти через introducer'ы и прямой достижимости не
+                // доказывает.
+                if incoming || kind == TransportKind::Ntcp2 {
+                    self.context
+                        .netdb()
+                        .update_profile(&ident, now_s, |profile| {
+                            profile.connected(now_s);
+                        });
+                }
                 info!(transport = %kind, peer = %ident.to_base64(), "router: соединение установлено");
             }
             TransportEvent::Disconnected { ident } => {

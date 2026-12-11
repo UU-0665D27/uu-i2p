@@ -237,7 +237,7 @@ struct DemoObserver {
 impl RouterObserver for DemoObserver {
     fn on_transport_event(&mut self, kind: Transport, event: &TransportEvent) {
         match event {
-            TransportEvent::Established { ident } => {
+            TransportEvent::Established { ident, .. } => {
                 let nth = self.counters.established.fetch_add(1, Ordering::Relaxed) + 1;
                 info!(transport = %kind, peer = %ident.to_base64(), nth, "demo: соединение установлено");
                 let sender = {

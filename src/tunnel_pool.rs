@@ -32,14 +32,17 @@
 //!   «исходящий + входящий», `TestFailed` при неподтверждённом тесте,
 //!   EMA-оценка задержки (`AddLatencySample`). Тело теста заворачивает
 //!   в garlic и отправляет через исходящий туннель
-//!   [`RouterContext::manage_tunnels`](crate::RouterContext::manage_tunnels).
+//!   [`RouterContext::manage_tunnels`](crate::RouterContext::manage_tunnels);
+//! - события профилей хопов (`UpdateRouterProfile` из
+//!   `Tunnel.cpp:201-205,861-865`): ответ на build и молчание
+//!   pending-туннеля складываются в [`PeerProfileEvent`], а применяет
+//!   их [`crate::RouterContext`] — сам пул про netDb не знает.
 //!
 //! ## Чего здесь нет
 //!
 //! - `ProcessGarlicMessage`/`ProcessDeliveryStatus` destination'ов;
 //! - `IsSlow` и фильтрация дальнего конца по транспортам —
-//!   соответствующие поля [`TunnelReplyOutcome`] и выбор в i2pd
-//!   завязаны на профили роутеров, которых у нас пока нет;
+//!   в i2pd они опираются на транспортные метрики, а не на профиль;
 //!   реальный выбор хопов из netDb — в
 //!   [`crate::tunnel_peer_selector::NetDbPeerSelector`];
 //! - нулевых туннелей (`ZeroHopsTunnelConfig`): сейчас `hops == 0`
@@ -68,6 +71,7 @@ use crate::outbound_tunnel::OutboundTunnel;
 use crate::short_tunnel_build::ShortTunnelBuildBody;
 use crate::tag::IdentHash;
 use crate::tunnel_build_crypto::GarlicReplyKeys;
+use crate::tunnel_build_message::BuildReplyResult;
 use crate::tunnel_build_record::NUM_TUNNEL_BUILD_RECORDS;
 use crate::tunnel_config::{TunnelConfig, TunnelHopConfig};
 use crate::tunnel_fragments::TunnelMessageBlock;
@@ -447,6 +451,31 @@ pub enum TunnelReplyOutcome {
     Unknown,
 }
 
+/// Событие поведения хопа, которое надо записать в его профиль.
+///
+/// Пул не знает про [`crate::netdb::NetDb`]; события копятся в
+/// [`TunnelPool::peer_events`], а применяет их
+/// [`crate::RouterContext`] — как i2pd через глобальный
+/// `UpdateRouterProfile` (`Tunnel.cpp:201-205,861-865`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerProfileEvent {
+    /// Ответ хопа на build-запрос (`RouterProfile::TunnelBuildResponse`).
+    BuildResponse {
+        /// Хоп.
+        hop: IdentHash,
+        /// Код ответа; `0` — согласие.
+        ret: u8,
+    },
+    /// Хоп не ответил на build-запрос
+    /// (`RouterProfile::TunnelNonReplied`).
+    NonReplied {
+        /// Хоп.
+        hop: IdentHash,
+        /// Длина туннеля в хопах: вклад хопа — `1 / tunnel_length`.
+        tunnel_length: usize,
+    },
+}
+
 /// Лиз для `LeaseSet`: куда слать, чтобы попасть во входящий туннель.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InboundLease {
@@ -654,6 +683,8 @@ pub struct TunnelPool {
     tests: HashMap<u32, (TunnelKey, TunnelKey)>,
     /// Доля успешных сборок (`Tunnels::m_TunnelCreationSuccessRate`).
     creation_stats: TunnelCreationStats,
+    /// События для профилей хопов, ещё не забранные вызывающим.
+    peer_events: Vec<PeerProfileEvent>,
 }
 
 impl TunnelPool {
@@ -673,6 +704,7 @@ impl TunnelPool {
             next_manage_at: 0,
             tests: HashMap::new(),
             creation_stats: TunnelCreationStats::default(),
+            peer_events: Vec::new(),
         }
     }
 
@@ -1124,11 +1156,16 @@ impl TunnelPool {
         else {
             return Ok(TunnelReplyOutcome::Unknown);
         };
-        let outcome = finish_reply(
-            &mut tunnel.state,
-            tunnel.key,
-            tunnel.tunnel.process_reply(body),
+        let result = tunnel.tunnel.process_reply(body);
+        // `Tunnel::HandleTunnelBuildResponse` (`Tunnel.cpp:198-206`):
+        // профиль обновляется по каждому хопу только после успешного
+        // разбора ответа; ошибка разбора до цикла не доходит.
+        let events = result.as_ref().map_or_else(
+            |_| Vec::new(),
+            |reply| build_response_events(tunnel.tunnel.config(), reply),
         );
+        let outcome = finish_reply(&mut tunnel.state, tunnel.key, result);
+        self.peer_events.extend(events);
         self.record_creation_outcome(outcome);
         Ok(outcome)
     }
@@ -1151,13 +1188,25 @@ impl TunnelPool {
         else {
             return Ok(TunnelReplyOutcome::Unknown);
         };
-        let outcome = finish_reply(
-            &mut tunnel.state,
-            tunnel.key,
-            tunnel.tunnel.process_reply(body),
+        let result = tunnel.tunnel.process_reply(body);
+        let events = result.as_ref().map_or_else(
+            |_| Vec::new(),
+            |reply| build_response_events(tunnel.tunnel.config(), reply),
         );
+        let outcome = finish_reply(&mut tunnel.state, tunnel.key, result);
+        self.peer_events.extend(events);
         self.record_creation_outcome(outcome);
         Ok(outcome)
+    }
+
+    /// Забирает накопленные события для профилей пиров.
+    ///
+    /// Соответствует вызовам `UpdateRouterProfile` из `Tunnel.cpp`
+    /// (`TunnelBuildResponse`/`TunnelNonReplied`): сам пул ничего не
+    /// знает про netDb, поэтому события забирает
+    /// [`crate::RouterContext`] и применяет к профилям.
+    pub fn take_peer_events(&mut self) -> Vec<PeerProfileEvent> {
+        std::mem::take(&mut self.peer_events)
     }
 
     /// Учитывает итог построения в доле успеха.
@@ -1177,6 +1226,7 @@ impl TunnelPool {
     /// осталось меньше [`TUNNEL_EXPIRATION_THRESHOLD`].
     pub fn expire(&mut self, now_secs: u64) -> Vec<TunnelKey> {
         let mut expired = Vec::new();
+        let mut events = Vec::new();
         let stats = &mut self.creation_stats;
         self.inbound.retain_mut(|t| {
             if is_dead(t.state, t.created_at, now_secs) {
@@ -1186,6 +1236,7 @@ impl TunnelPool {
                 // `record_creation_outcome`.
                 if t.state == TunnelState::Pending {
                     stats.record_failure();
+                    events.extend(non_replied_events(t.tunnel.config()));
                 }
                 expired.push(t.key);
                 false
@@ -1198,6 +1249,7 @@ impl TunnelPool {
             if is_dead(t.state, t.created_at, now_secs) {
                 if t.state == TunnelState::Pending {
                     stats.record_failure();
+                    events.extend(non_replied_events(t.tunnel.config()));
                 }
                 expired.push(t.key);
                 false
@@ -1206,6 +1258,7 @@ impl TunnelPool {
                 true
             }
         });
+        self.peer_events.extend(events);
         expired
     }
 
@@ -1597,6 +1650,40 @@ fn finish_reply(
             TunnelReplyOutcome::Failed(key)
         }
     }
+}
+
+/// События профилей по разобранному ответу.
+///
+/// `Tunnel::HandleTunnelBuildResponse` (`Tunnel.cpp:198-206`) идёт по
+/// хопам от первого к последнему и зовёт `TunnelBuildResponse(ret)` для
+/// каждого. Порядок `BuildReplyResult::responses` — тот же, что у
+/// `TunnelConfig::hops` (ответы расшифровываются по хопам).
+fn build_response_events(config: &TunnelConfig, reply: &BuildReplyResult) -> Vec<PeerProfileEvent> {
+    config
+        .hops()
+        .iter()
+        .zip(&reply.responses)
+        .map(|(hop, response)| PeerProfileEvent::BuildResponse {
+            hop: hop.ident,
+            ret: response.ret.to_u8(),
+        })
+        .collect()
+}
+
+/// События профилей для не ответившего pending-туннеля.
+///
+/// `Tunnels::ManagePendingTunnels` (`Tunnel.cpp:854-867`): каждому хопу
+/// `TunnelNonReplied(numHops)`.
+fn non_replied_events(config: &TunnelConfig) -> Vec<PeerProfileEvent> {
+    let tunnel_length = config.num_hops();
+    config
+        .hops()
+        .iter()
+        .map(|hop| PeerProfileEvent::NonReplied {
+            hop: hop.ident,
+            tunnel_length,
+        })
+        .collect()
 }
 
 fn split_peers(peers: &[RouterPeer]) -> (Vec<IdentHash>, Vec<[u8; 32]>) {

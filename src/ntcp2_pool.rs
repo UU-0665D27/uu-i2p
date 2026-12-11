@@ -212,6 +212,12 @@ pub enum PoolEvent {
     Established {
         /// С кем.
         ident: IdentHash,
+        /// Сессию приняли мы (`true`), а не набирали сами.
+        ///
+        /// Нужно профилю пира: `RouterProfile::Connected` i2pd зовёт
+        /// и для входящих, и для исходящих NTCP2
+        /// (`Transports.cpp:965-973,1000-1010`).
+        incoming: bool,
     },
     /// Принято I2NP-сообщение.
     Message {
@@ -442,7 +448,7 @@ impl Ntcp2Pool {
         debug!(peer = %ident.to_base64(), %addr, "ntcp2 pool: сессия установлена (Alice)");
 
         self.ensure_maintenance();
-        Ok(install_session(&self.shared, self.timers, session).await)
+        Ok(install_session(&self.shared, self.timers, session, false).await)
     }
 
     /// Отправляет I2NP-сообщение пиру. Требует существующей сессии.
@@ -661,7 +667,7 @@ async fn run_listener(
                         }
                     };
                     debug!(%peer, ident = %ident.to_base64(), "ntcp2 pool: входящая сессия установлена (Bob)");
-                    install_session(&shared, timers, session).await;
+                    install_session(&shared, timers, session, true).await;
                 }
                 Ok(Err(error)) => {
                     debug!(%peer, %error, "ntcp2 pool: handshake входящей сессии не сошёлся");
@@ -814,6 +820,7 @@ async fn install_session(
     shared: &Arc<Shared>,
     timers: Ntcp2Timers,
     session: Ntcp2Session,
+    incoming: bool,
 ) -> IdentHash {
     let ident = IdentHash::from_array(*session.remote_ident_hash());
     let previous = shared.sessions.write().await.remove(&ident);
@@ -858,7 +865,10 @@ async fn install_session(
             termination_timeout_ms,
         },
     );
-    let _ = shared.events.send(PoolEvent::Established { ident }).await;
+    let _ = shared
+        .events
+        .send(PoolEvent::Established { ident, incoming })
+        .await;
     let _ = start_tx.send(());
     ident
 }

@@ -8,16 +8,30 @@
 //! Соответствует `RouterProfile` из `Profiling.cpp` / `Profiling.h`.
 //! Портирована только **логика**: структура полей, инкременты, пороги
 //! и `IsBad`. Файловая персистентность (`Save`/`Load` через INI,
-//! каталог `peerProfiles/`) и глобальный пул профилей
-//! (`g_Profiles`, `GetRouterProfile`, `PersistProfiles`,
-//! `DeleteObsoleteProfiles`) — отдельный слой, который появится
-//! вместе с `fs`.
+//! каталог `peerProfiles/`) — отдельный слой, который появится вместе
+//! с `fs`.
+//!
+//! ## Где живут профили
+//!
+//! i2pd держит профиль внутри `RouterInfo` (`m_Profile`) и в глобальной
+//! мапе `g_Profiles` с отложенными обновлениями (`UpdateRouterProfile`).
+//! У нас RI неизменяем, поэтому профили лежат в
+//! [`crate::netdb::NetDb`] за `Mutex`:
+//!
+//! - [`crate::netdb::NetDb::update_profile`] — создаёт профиль
+//!   (`GetRouterProfile`) и применяет обновление немедленно; события
+//!   копит [`crate::tunnel_pool::TunnelPool`] (`PeerProfileEvent`),
+//!   применяет [`crate::router_context::RouterContext`];
+//! - [`crate::netdb::NetDb::delete_obsolete_profiles`] —
+//!   `DeleteObsoleteProfiles`, вызывается из тика роутера.
+//!
+//! `PersistProfiles` (запись на диск) не реализован: `// TODO(fs)`.
 //!
 //! ## Что НЕ портировано
 //!
 //! - `m_LastEndpoint` (SSU2) — вернётся вместе с SSU2.
-//! - `UpdateRouterProfile` (postponed updates) — глобальный стейт,
-//!   ему не место в этом модуле.
+//! - `UpdateRouterProfile` (postponed updates) — глобальный стейт;
+//!   у нас обновление применяется сразу, а не через очередь на тике.
 
 use rand::Rng;
 
@@ -169,7 +183,11 @@ impl RouterProfile {
     /// тем меньше вероятность, что «молчание» — именно на этом хопе.
     ///
     /// Соответствует `RouterProfile::TunnelNonReplied`.
-    pub fn tunnel_non_replied(&mut self, tunnel_length: u32, now_s: u64) {
+    ///
+    /// `tunnel_length` — `usize`, как число хопов в
+    /// [`crate::tunnel_config::TunnelConfig`], чтобы не делать
+    /// молчаливых сужений на вызывающей стороне.
+    pub fn tunnel_non_replied(&mut self, tunnel_length: usize, now_s: u64) {
         if tunnel_length == 0 {
             return;
         }
@@ -347,7 +365,7 @@ impl RouterProfile {
         &mut self,
         now_s: u64,
         tunnel_creation_success_rate: f64,
-        rng: &mut impl Rng,
+        rng: &mut dyn Rng,
     ) -> bool {
         if self.is_unreachable(now_s) || self.is_duplicated {
             return true;

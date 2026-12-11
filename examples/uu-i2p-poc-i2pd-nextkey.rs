@@ -249,7 +249,7 @@ async fn wait_established(pool: &Ssu2Pool) -> IdentHash {
             .expect("timeout waiting for Established")
             .expect("pool event")
         {
-            Ssu2Event::Established { ident } => {
+            Ssu2Event::Established { ident, .. } => {
                 println!("SSU2: Established с {}", ident.to_base64());
                 return ident;
             }

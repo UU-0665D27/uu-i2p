@@ -8,7 +8,7 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
     use uu_i2p::{
         BuildHandling, BuildNext, HopRequest, I2PX25519Keys, I2npMessage, I2npMessageType,
-        IdentHash, RouterPeer, ShortTunnelBuildBody, TCSR_SMOOTHING_CONSTANT,
+        IdentHash, PeerProfileEvent, RouterPeer, ShortTunnelBuildBody, TCSR_SMOOTHING_CONSTANT,
         TUNNEL_CREATION_TIMEOUT, TunnelBuildRequest, TunnelCreationStats, TunnelDirection,
         TunnelKey, TunnelParticipation, TunnelPeerSelector, TunnelPool, TunnelPoolConfig,
         TunnelReplyOutcome, TunnelState,
@@ -471,6 +471,92 @@ mod tests {
         );
         assert_eq!(pool.state(key), Some(TunnelState::Failed));
         assert_eq!(pool.expire(NOW + 31), vec![key]);
+    }
+
+    /// `Tunnel::HandleTunnelBuildResponse` (`Tunnel.cpp:198-206`): по
+    /// событию профиля на каждый хоп, `ret == 0` — согласие.
+    #[test]
+    fn build_reply_records_peer_events_per_hop() {
+        let config = TunnelPoolConfig::new(1, 1, 1, 1, 0, 0);
+        let mut pool = pool(config, 7);
+        let mut fakes = Fakes::new(4, NOW);
+        let selector = fakes.selector();
+
+        let requests = pool.create_tunnels(NOW, &selector);
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        let hops = hops_of(&pool, request.key);
+        let mut body = fakes.run(request, &hops);
+        assert!(matches!(
+            pool.handle_reply(request.reply_msg_id, &mut body).unwrap(),
+            TunnelReplyOutcome::Established(_)
+        ));
+
+        let expected: Vec<PeerProfileEvent> = hops
+            .iter()
+            .map(|hop| PeerProfileEvent::BuildResponse {
+                hop: hop.ident,
+                ret: 0,
+            })
+            .collect();
+        assert_eq!(pool.take_peer_events(), expected);
+        assert!(
+            pool.take_peer_events().is_empty(),
+            "события забираются один раз"
+        );
+    }
+
+    /// Отказ хопа приходит как `BuildResponse` с ненулевым `ret`
+    /// (`BuildRetCode::Reject`).
+    #[test]
+    fn rejected_hop_reports_nonzero_ret() {
+        let config = TunnelPoolConfig::new(1, 1, 1, 1, 0, 0);
+        let mut pool = pool(config, 8);
+        let mut fakes = Fakes::new(4, NOW);
+        let selector = fakes.selector();
+
+        let requests = pool.create_tunnels(NOW, &selector);
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        let hops = hops_of(&pool, request.key);
+        fakes.reject(&hops[0].ident);
+        let mut body = fakes.run(request, &hops);
+        assert!(matches!(
+            pool.handle_reply(request.reply_msg_id, &mut body).unwrap(),
+            TunnelReplyOutcome::Failed(_)
+        ));
+
+        let events = pool.take_peer_events();
+        assert_eq!(events.len(), hops.len(), "ответ есть на каждый хоп");
+        let PeerProfileEvent::BuildResponse { hop, ret } = events[0] else {
+            panic!("ожидался BuildResponse");
+        };
+        assert_eq!(hop, hops[0].ident);
+        assert_ne!(ret, 0, "отказ — ненулевой код");
+    }
+
+    /// Молчание pending-туннеля — `TunnelNonReplied` каждому хопу с
+    /// длиной туннеля (`Tunnel.cpp:854-867`).
+    #[test]
+    fn pending_timeout_records_non_replied() {
+        let config = TunnelPoolConfig::new(1, 1, 2, 2, 0, 0);
+        let mut pool = pool(config, 9);
+        let fakes = Fakes::new(6, NOW);
+        let selector = fakes.selector();
+
+        let requests = pool.create_tunnels(NOW, &selector);
+        assert_eq!(requests.len(), 2);
+        let mut expected = Vec::new();
+        for request in &requests {
+            let hops = hops_of(&pool, request.key);
+            expected.extend(hops.iter().map(|hop| PeerProfileEvent::NonReplied {
+                hop: hop.ident,
+                tunnel_length: hops.len(),
+            }));
+        }
+
+        assert_eq!(pool.expire(NOW + TUNNEL_CREATION_TIMEOUT + 1).len(), 2);
+        assert_eq!(pool.take_peer_events(), expected);
     }
 
     #[test]

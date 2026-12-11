@@ -35,6 +35,7 @@ use uu_i2p::{
     netdb::NETDB_MIN_ROUTERS,
     parse_blocks,
     private_keys::I2PPrivateKeys,
+    profiling::PEER_PROFILE_EXPIRATION_TIMEOUT,
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
     router_info_address::I2PAddress,
     short_tunnel_build::ShortTunnelBuildBody,
@@ -1187,7 +1188,13 @@ async fn established_and_disconnected_update_session_map() {
     assert_eq!(router.session_transport(&ident), None);
 
     router
-        .handle_event(Transport::Ntcp2, TransportEvent::Established { ident })
+        .handle_event(
+            Transport::Ntcp2,
+            TransportEvent::Established {
+                ident,
+                incoming: false,
+            },
+        )
         .await
         .expect("established");
     assert_eq!(router.session_transport(&ident), Some(Transport::Ntcp2));
@@ -1197,6 +1204,97 @@ async fn established_and_disconnected_update_session_map() {
         .await
         .expect("disconnected");
     assert_eq!(router.session_transport(&ident), None);
+}
+
+/// `Transports.cpp:965-1010`: `RouterProfile::Connected` зовётся для
+/// входящей сессии любого транспорта и для исходящей только NTCP2.
+/// Успешное исходящее SSU2-соединение может идти через introducer'ы и
+/// прямой достижимости не доказывает.
+#[tokio::test]
+async fn establishment_marks_profile_connected_by_direction() {
+    let clock = FakeClock::new(NOW_MS);
+    let (mut router, _observer) = new_router(context(false), &clock, TestPolicy::answering());
+    attach_fake(&mut router, Transport::Ntcp2);
+
+    let (ntcp2_peer, _) = foreign_ri(false);
+    router
+        .handle_event(
+            Transport::Ntcp2,
+            TransportEvent::Established {
+                ident: ntcp2_peer,
+                incoming: false,
+            },
+        )
+        .await
+        .expect("established");
+
+    let now_s = real_now_ms() / 1000;
+    let netdb = router.context().netdb();
+    assert!(netdb.has_profile(&ntcp2_peer));
+    assert!(netdb.profile_is_real(&ntcp2_peer, now_s));
+
+    // Исходящее SSU2 — профиль не трогаем.
+    let (ssu2_out, _) = foreign_ri(false);
+    router
+        .handle_event(
+            Transport::Ssu2,
+            TransportEvent::Established {
+                ident: ssu2_out,
+                incoming: false,
+            },
+        )
+        .await
+        .expect("established");
+    assert!(
+        !router.context().netdb().has_profile(&ssu2_out),
+        "исходящее SSU2 не делает профиль реальным"
+    );
+
+    // Входящее SSU2 — наоборот, делает: до нас дошли напрямую.
+    let (ssu2_in, _) = foreign_ri(false);
+    router
+        .handle_event(
+            Transport::Ssu2,
+            TransportEvent::Established {
+                ident: ssu2_in,
+                incoming: true,
+            },
+        )
+        .await
+        .expect("established");
+    let netdb = router.context().netdb();
+    assert!(netdb.has_profile(&ssu2_in));
+    assert!(netdb.profile_is_real(&ssu2_in, now_s));
+}
+
+/// `DeleteObsoleteProfiles` (`Profiling.cpp:407-422`) вызывается из
+/// тика вместе с `SaveUpdated`.
+#[tokio::test]
+async fn obsolete_peer_profiles_are_deleted_on_tick() {
+    let clock = FakeClock::new(NOW_MS);
+    let (mut router, _observer) = new_router(context(false), &clock, TestPolicy::answering());
+    let now_s = real_now_ms() / 1000;
+    let stale = IdentHash::from_array([0x5A; 32]);
+    let fresh = IdentHash::from_array([0x5B; 32]);
+    router.context().netdb().update_profile(
+        &stale,
+        now_s.saturating_sub(PEER_PROFILE_EXPIRATION_TIMEOUT + 1),
+        |_| (),
+    );
+    router
+        .context()
+        .netdb()
+        .update_profile(&fresh, now_s, |_| ());
+
+    clock.advance(2 * 60 * 60 * 1000);
+    router.tick().await.expect("tick");
+
+    let netdb = router.context().netdb();
+    assert!(
+        !netdb.has_profile(&stale),
+        "профиль старше 1.5 суток удалён"
+    );
+    assert!(netdb.has_profile(&fresh));
 }
 
 #[tokio::test]
@@ -1247,7 +1345,13 @@ async fn send_uses_session_transport() {
     let (other, ri_bytes) = foreign_ri(false);
 
     router
-        .handle_event(Transport::Ssu2, TransportEvent::Established { ident })
+        .handle_event(
+            Transport::Ssu2,
+            TransportEvent::Established {
+                ident,
+                incoming: false,
+            },
+        )
         .await
         .expect("established");
     router
@@ -1268,7 +1372,13 @@ async fn close_routes_to_the_session_transport() {
     let (unknown, _) = foreign_ri(false);
 
     router
-        .handle_event(Transport::Ssu2, TransportEvent::Established { ident })
+        .handle_event(
+            Transport::Ssu2,
+            TransportEvent::Established {
+                ident,
+                incoming: false,
+            },
+        )
         .await
         .expect("established");
 
@@ -1288,7 +1398,13 @@ async fn disconnected_event_removes_session() {
     let (ident, _) = foreign_ri(false);
 
     router
-        .handle_event(Transport::Ssu2, TransportEvent::Established { ident })
+        .handle_event(
+            Transport::Ssu2,
+            TransportEvent::Established {
+                ident,
+                incoming: false,
+            },
+        )
         .await
         .expect("established");
     assert_eq!(router.session_transport(&ident), Some(Transport::Ssu2));
@@ -1650,7 +1766,13 @@ async fn broken_transport_stops_the_loop() {
     let (ident, _) = foreign_ri(false);
 
     router
-        .handle_event(Transport::Ssu2, TransportEvent::Established { ident })
+        .handle_event(
+            Transport::Ssu2,
+            TransportEvent::Established {
+                ident,
+                incoming: false,
+            },
+        )
         .await
         .expect("established");
 
@@ -2324,7 +2446,10 @@ async fn zombies_threshold_revives_unreachable_router_infos() {
         }
         let marked = [idents[0], idents[1]];
         for ident in &marked {
-            assert!(ctx.netdb_mut().set_unreachable(ident, true));
+            assert!(
+                ctx.netdb_mut()
+                    .set_unreachable(ident, true, real_now_ms() / 1000)
+            );
         }
 
         let mut router = Router::new(ctx).with_clock(Box::new(clock.clone()));
@@ -2336,6 +2461,7 @@ async fn zombies_threshold_revives_unreachable_router_infos() {
                     Transport::Ssu2,
                     TransportEvent::Established {
                         ident: IdentHash::from_array([0xF0u8.wrapping_add(k); 32]),
+                        incoming: false,
                     },
                 )
                 .await

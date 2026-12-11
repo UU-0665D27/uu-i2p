@@ -22,15 +22,26 @@
 //! - `retain` оставляет подмножество, флаги существующих записей не
 //!   меняются;
 //! - `floodfills()` — подмножество `iter()`, без паник на пустом
-//!   хранилище.
+//!   хранилище;
+//! - `set_unreachable` синхронизирует флаг RI и профиль: пометка в
+//!   профиле видна только у существующего профиля, а `expire_router_infos`
+//!   делает RI недостижимым, если профиль помнит unreachable;
+//! - `profile_is_bad` не создаёт профиль (`IsBad` потребляет `rng` и
+//!   меняет счётчики — для пира без истории это бессмысленно);
+//! - `delete_obsolete_profiles(now + timeout)` удаляет все профили,
+//!   созданные не позже `now`;
+//! - exploratory-выборка с `checkIsReal` — подмножество выборки без
+//!   него.
 
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
 
 use libfuzzer_sys::fuzz_target;
+use rand::SeedableRng;
 use uu_i2p::{
     I2PAddress, I2PTag, IdentHash, NetDb,
     netdb::{ExpirationFacts, NETDB_CHECK_FOR_EXPIRATION_UPTIME, NETDB_MIN_ROUTERS},
     private_keys::I2PPrivateKeys,
+    profiling::PEER_PROFILE_EXPIRATION_TIMEOUT,
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
 };
 
@@ -126,8 +137,11 @@ fuzz_target!(|data: &[u8]| {
     let mut netdb = NetDb::new();
     let mut cursor = 0usize;
 
+    // Профили, которые фаззер сам создал: нужны для проверки очистки.
+    let mut profiled: Vec<IdentHash> = Vec::new();
+
     for step in 0..data.len() / 24 {
-        let op = data[step] % 6;
+        let op = data[step] % 8;
         let chunk = &data[step * 24..(step * 24 + 24).min(data.len())];
         cursor = cursor.wrapping_add(1);
 
@@ -193,7 +207,7 @@ fuzz_target!(|data: &[u8]| {
                     // Снять динамический флаг можно всегда, но статически
                     // недостижимый RI (нет адресов/чужой netId) остаётся
                     // недостижимым: `Reachability` — отдельный слой.
-                    let _changed = netdb.set_unreachable(&ident, want);
+                    let _changed = netdb.set_unreachable(&ident, want, now_ms / 1000);
                     if want {
                         assert_eq!(netdb.unreachable(&ident), Some(true));
                     }
@@ -201,7 +215,7 @@ fuzz_target!(|data: &[u8]| {
                 // Отсутствующая запись: флаг не ставится.
                 let missing = IdentHash::from_slice(&[0xAA; 32]).expect("ident");
                 if !netdb.contains(&missing) {
-                    assert!(!netdb.set_unreachable(&missing, true));
+                    assert!(!netdb.set_unreachable(&missing, true, now_ms / 1000));
                 }
             }
             4 => {
@@ -218,10 +232,97 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(netdb.len(), kept);
                 assert!(netdb.len() <= before);
             }
-            _ => {
+            5 => {
                 if chunk[0] & 1 == 0 {
                     netdb.clear();
                     assert!(netdb.is_empty());
+                }
+            }
+            6 => {
+                // Профили: обновление создаёт профиль и трогает
+                // `last_access_time`.
+                let idents: Vec<IdentHash> = netdb.iter().map(|(i, _)| *i).collect();
+                let ident = if idents.is_empty() || chunk[0] & 0x80 != 0 {
+                    IdentHash::from_slice(&[chunk[1]; 32]).expect("ident")
+                } else {
+                    idents[cursor % idents.len()]
+                };
+                let now_s = now_ms / 1000;
+                let kind = chunk[2] % 4;
+                match kind {
+                    0 => netdb.update_profile(&ident, now_s, |profile| {
+                        profile.tunnel_build_response(chunk[3] % 3, now_s);
+                    }),
+                    1 => netdb.update_profile(&ident, now_s, |profile| {
+                        profile.tunnel_non_replied(usize::from(chunk[3] % 9) + 1, now_s);
+                    }),
+                    2 => netdb.update_profile(&ident, now_s, |profile| {
+                        profile.set_unreachable(chunk[3] & 1 != 0, now_s);
+                    }),
+                    _ => netdb.update_profile(&ident, now_s, |profile| {
+                        profile.connected(now_s);
+                    }),
+                }
+                assert!(netdb.has_profile(&ident), "update_profile создаёт профиль");
+                if !profiled.contains(&ident) {
+                    profiled.push(ident);
+                }
+                // Согласие/отказ на build и успешное соединение делают
+                // профиль «реальным»; `NonReplied` и `Unreachable` — нет.
+                if kind == 0 || kind == 3 {
+                    assert!(
+                        netdb.profile_is_real(&ident, now_s),
+                        "история после обновления должна быть реальной"
+                    );
+                }
+            }
+            _ => {
+                let now_s = now_ms / 1000;
+                // `IsBad` для пира без профиля не создаёт профиль.
+                let stranger = IdentHash::from_slice(&[chunk[1]; 32]).expect("ident");
+                if !netdb.has_profile(&stranger) {
+                    // Сид из входа: `IsBad` потребляет rng, но результат
+                    // проверки от значения не зависит — профиля нет.
+                    let mut rng = rand::rngs::StdRng::seed_from_u64(
+                        u64::from(chunk[2]) | (u64::from(chunk[3]) << 8),
+                    );
+                    assert!(
+                        !netdb.profile_is_bad(&stranger, now_s, 10.0, &mut rng),
+                        "пир без профиля не бывает плохим"
+                    );
+                    assert!(!netdb.has_profile(&stranger), "IsBad не создаёт профиль");
+                }
+
+                // Очистка: всё, что создано не позже `now_s`, уходит
+                // после `PEER_PROFILE_EXPIRATION_TIMEOUT`.
+                let _ = netdb.delete_obsolete_profiles(
+                    now_s.saturating_add(PEER_PROFILE_EXPIRATION_TIMEOUT + 1),
+                );
+                for ident in &profiled {
+                    assert!(
+                        !netdb.has_profile(ident),
+                        "устаревший профиль должен быть удалён"
+                    );
+                }
+                profiled.clear();
+
+                // checkIsReal — только сужение выборки.
+                let own = IdentHash::from_slice(&[0x55; 32]).expect("ident");
+                let excluded = HashSet::new();
+                let plain = netdb
+                    .exploratory_non_floodfills_at_with_rate(&own, 10, &excluded, now_ms, false);
+                let strict = netdb.exploratory_non_floodfills_at_with_rate(
+                    &own,
+                    10,
+                    &excluded,
+                    now_ms + 100_000,
+                    true,
+                );
+                for ident in &strict {
+                    assert!(
+                        plain.contains(ident),
+                        "checkIsReal не добавляет роутеров в выборку"
+                    );
                 }
             }
         }

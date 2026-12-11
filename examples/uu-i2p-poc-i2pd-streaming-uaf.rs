@@ -204,7 +204,7 @@ async fn wait_established(pool: &Ssu2Pool) -> IdentHash {
             .expect("timeout waiting for Established")
             .expect("pool event")
         {
-            Ssu2Event::Established { ident } => return ident,
+            Ssu2Event::Established { ident, .. } => return ident,
             Ssu2Event::Disconnected { ident } => panic!("disconnected from {}", ident.to_base64()),
             other => info!(?other, "event (before Established)"),
         }

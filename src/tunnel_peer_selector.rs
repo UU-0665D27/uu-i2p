@@ -29,12 +29,25 @@
 //! здесь кандидаты собираются целиком и выбирается случайный — при
 //! равномерном `rng` распределение то же.
 //!
+//! ## Профили пиров
+//!
+//! Две проверки из i2pd подключены к [`NetDb`] (см.
+//! [`crate::profiling::RouterProfile`]):
+//!
+//! - `checkIsReal` (`GetRandomRouter`/`GetHighBandwidthRandomRouter`,
+//!   `NetDb.cpp:1182-1183,1227-1228`) — при низкой доле успешных сборок
+//!   и uptime больше 10 минут остаются только роутеры с «реальной»
+//!   историей. Флаг считает [`crate::RouterContext`] (у него есть доля и
+//!   uptime) и передаёт через [`NetDbPeerSelector::with_check_real`];
+//! - `IsBad` (`TunnelPool::SelectNextHop`, `TunnelPool.cpp:590`) —
+//!   выбранный хоп отбрасывается, если профиль говорит, что он плохой.
+//!   Как и в i2pd, попыток не больше
+//!   [`TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS`] и «клиентский» путь с
+//!   `checkIsReal` уступает фолбэку без него, если клиентских
+//!   кандидатов не осталось (`tryClient`, `TunnelPool.cpp:577-600`).
+//!
 //! ## Чего нет
 //!
-//! - Профилей роутеров: i2pd отбрасывает `IsBad` и понижает выбор
-//!   при низком success rate. У нас профили есть в
-//!   [`crate::profiling`], но ещё не подключены к netDb;
-//!   `// TODO(floodfill)`.
 //! - `PeerOrdering` (последние хопы, которые ещё не были endpoint'ом)
 //!   и предпочтения уже подключённых пиров. `// TODO(tunnels)`.
 
@@ -42,8 +55,12 @@ use crate::{
     IdentHash, NetDb,
     netdb::{NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_HIGH_BANDWIDTH_VERSION},
     router_info::FullRouterInfo,
-    tunnel_pool::{HopRequest, RouterPeer, TunnelPeerSelector},
+    tunnel_pool::{HopRequest, RouterPeer, TCSR_START_VALUE, TunnelPeerSelector},
 };
+
+/// Сколько раз `SelectNextHop` пробует выбрать хопа, прежде чем сдаться
+/// (`TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS`, `TunnelPool.h:37`).
+pub const TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS: usize = 3;
 
 /// Селектор хопов поверх netDb.
 #[derive(Debug, Clone, Copy)]
@@ -51,8 +68,16 @@ pub struct NetDbPeerSelector<'a> {
     netdb: &'a NetDb,
     own: &'a FullRouterInfo,
     now_ms: u64,
+    now_s: u64,
     high_bandwidth: bool,
     exploratory: bool,
+    /// `checkIsReal` из `GetRandomRouter`.
+    check_is_real: bool,
+    /// Точная доля успешных сборок для `IsBad`, проценты.
+    ///
+    /// По умолчанию — [`TCSR_START_VALUE`] в процентах: без пула i2pd
+    /// тоже стартует с 10% (`Tunnel.h:60`).
+    success_rate: f64,
 }
 
 impl<'a> NetDbPeerSelector<'a> {
@@ -66,8 +91,11 @@ impl<'a> NetDbPeerSelector<'a> {
             netdb,
             own,
             now_ms,
+            now_s: now_ms / 1000,
             high_bandwidth: false,
             exploratory: false,
+            check_is_real: false,
+            success_rate: TCSR_START_VALUE * 100.0,
         }
     }
 
@@ -86,6 +114,28 @@ impl<'a> NetDbPeerSelector<'a> {
         self
     }
 
+    /// `checkIsReal`: отбрасывать роутеров без «реальной» истории.
+    ///
+    /// i2pd включает это при
+    /// `GetPreciseTunnelCreationSuccessRate () <
+    /// NETDB_TUNNEL_CREATION_RATE_THRESHOLD && uptime > 10 минут`, но
+    /// только для клиентских туннелей (`clientTunnel`): exploratory-пул
+    /// зовёт `GetRandomRouter` с `false`
+    /// (`TunnelPool.cpp:582-585`), поэтому флаг для него не выставляется.
+    #[must_use]
+    pub const fn with_check_real(mut self, check_is_real: bool) -> Self {
+        self.check_is_real = check_is_real;
+        self
+    }
+
+    /// Точная доля успешных сборок туннелей, проценты
+    /// (`GetPreciseTunnelCreationSuccessRate`).
+    #[must_use]
+    pub const fn with_success_rate(mut self, success_rate: f64) -> Self {
+        self.success_rate = success_rate;
+        self
+    }
+
     /// Предыдущий хоп: собственный RI или запись из netDb.
     fn prev(&self, prev: Option<&IdentHash>) -> Option<&'a FullRouterInfo> {
         match prev {
@@ -96,11 +146,16 @@ impl<'a> NetDbPeerSelector<'a> {
     }
 
     /// Проходит ли кандидат фильтр `GetRandomRouter`.
+    ///
+    /// `check_is_real` — локальный `checkIsReal` конкретной попытки:
+    /// клиентский путь проверяет `IsReal`, фолбэк без клиентских
+    /// фильтров — нет.
     fn eligible(
         &self,
         candidate: &FullRouterInfo,
         prev: &FullRouterInfo,
         request: HopRequest<'_>,
+        check_is_real: bool,
     ) -> bool {
         if candidate.ident_hash() == prev.ident_hash()
             || request.used.contains(candidate.ident_hash())
@@ -110,6 +165,15 @@ impl<'a> NetDbPeerSelector<'a> {
         if !self.netdb.is_reachable(candidate)
             || candidate.body().is_hidden()
             || !candidate.is_ecies()
+        {
+            return false;
+        }
+
+        // `(!checkIsReal || router->GetProfile ()->IsReal ())`.
+        if check_is_real
+            && !self
+                .netdb
+                .profile_is_real(candidate.ident_hash(), self.now_s)
         {
             return false;
         }
@@ -169,17 +233,47 @@ impl<'a> NetDbPeerSelector<'a> {
 impl TunnelPeerSelector for NetDbPeerSelector<'_> {
     fn select_hop(&self, request: HopRequest<'_>, rng: &mut dyn rand::Rng) -> Option<RouterPeer> {
         let prev = self.prev(request.prev)?;
-        let candidates: Vec<&FullRouterInfo> = self
-            .netdb
-            .iter()
-            .filter(|(_, ri)| self.eligible(ri, prev, request))
-            .map(|(_, ri)| ri)
-            .collect();
-        if candidates.is_empty() {
-            return None;
+        // `TunnelPool::SelectNextHop` (`TunnelPool.cpp:577-600`): до трёх
+        // попыток. Клиентский путь (`tryClient`) включает `checkIsReal`;
+        // если случайного клиентского роутера не нашлось, i2pd следующей
+        // попыткой берёт `GetRandomRouter(..., false)` — без клиентских
+        // фильтров. `IsLimitedConnectivity` здесь не моделируется.
+        //
+        // Как и i2pd, после исчерпания попыток возвращается **последний**
+        // выбранный хоп, даже если профиль говорит `IsBad`: лучше плохой
+        // хоп, чем пустой путь.
+        let mut check_is_real = self.check_is_real;
+        let mut hop: Option<&FullRouterInfo> = None;
+        for _ in 0..TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS {
+            let candidates: Vec<&FullRouterInfo> = self
+                .netdb
+                .iter()
+                .filter(|(_, ri)| self.eligible(ri, prev, request, check_is_real))
+                .map(|(_, ri)| ri)
+                .collect();
+            if candidates.is_empty() {
+                if check_is_real {
+                    // Фолбэк без `checkIsReal` — тоже попытка, как в i2pd.
+                    check_is_real = false;
+                    continue;
+                }
+                return None;
+            }
+            // Повторы возможны: i2pd тоже не исключает уже проверенных.
+            let index = usize::try_from(rng.next_u32()).unwrap_or(0) % candidates.len();
+            let candidate = candidates[index];
+            hop = Some(candidate);
+            if self.netdb.profile_is_bad(
+                candidate.ident_hash(),
+                self.now_s,
+                self.success_rate,
+                &mut *rng,
+            ) {
+                continue;
+            }
+            return Self::peer(candidate);
         }
-        let index = usize::try_from(rng.next_u32()).unwrap_or(0) % candidates.len();
-        Self::peer(candidates[index])
+        hop.and_then(Self::peer)
     }
 
     fn find_peer(&self, ident: &IdentHash) -> Option<RouterPeer> {

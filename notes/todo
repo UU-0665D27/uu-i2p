@@ -2873,3 +2873,99 @@ grep -n "UpdateRouterProfile\|GetRouterProfile" -B4 -A14 /home/u_uu/Documents/o/
 grep -n "is_bad\|is_real\|is_unreachable" -A10 src/profiling.rs
 grep -rn "TODO(profiles)" src | head -20
 ```
+
+# Итерация 2026-12-11 (46): профили пиров в netDb — `checkIsReal`, `IsBad`, unreachable
+
+46. **Профили пиров подключены к netDb и выбору хопов.**
+
+До этого [`RouterProfile`] (`src/profiling.rs`) был только логикой:
+netDb не хранил профили, `checkIsReal` и `IsBad` не действовали,
+`NetDb::SetUnreachable` не синхронизировал пометку с профилем.
+
+- `src/netdb.rs`:
+  - `profiles: Mutex<HashMap<IdentHash, RouterProfile>>` рядом с
+    `exploratory`; `lock_profiles` переживает `PoisonError` (статистика,
+    не повод ронять роутер);
+  - `update_profile(ident, now_s, update)` — `GetRouterProfile` +
+    немедленное применение `UpdateRouterProfile`: создаёт профиль,
+    выставляет `last_access_time`; `has_profile`, `profile_is_real`,
+    `profile_is_unreachable` (только для существующего профиля, как
+    `HasProfile && IsUnreachable`), `profile_is_bad` (профиль не создаёт:
+    `IsBad` меняет счётчики и потребляет `rng`), `delete_obsolete_profiles`
+    (`PEER_PROFILE_EXPIRATION_TIMEOUT` = 1.5 суток);
+  - `set_unreachable(ident, unreachable, now_s)` — флаг RI **и** профиль
+    (`NetDb.cpp:464-478`); внутренний `set_unreachable_flag` — только
+    флаг, им пользуется `expire_router_infos`;
+  - `expire_router_infos` учитывает неистёкшую пометку профиля
+    (`NetDb.cpp:703-704`), поэтому RI помечается даже без флага;
+  - `exploratory_non_floodfills_at_with_rate(..., check_is_real)` —
+    фильтр `HasProfile && IsReal` (`NetDb.cpp:1383-1387`).
+- `src/tunnel_peer_selector.rs` (`NetDbPeerSelector`):
+  - `with_check_real(bool)` — `(!checkIsReal || IsReal)`
+    (`NetDb.cpp:1182-1183,1227-1228`);
+  - `with_success_rate(f64)` — точная доля для `IsBad`;
+  - `select_hop` — до `TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS` (3)
+    попыток, каждая — случайный кандидат; `IsBad` заставляет взять
+    другого, а если клиентских кандидатов не осталось — фолбэк без
+    `checkIsReal` (`tryClient`, `TunnelPool.cpp:577-600`). После
+    попыток возвращается последний хоп, **даже если он `IsBad`** — как
+    в i2pd (баг/квирк, см. `notes/i2pd-bugs.md` п. 32).
+- `src/tunnel_pool.rs`:
+  - `PeerProfileEvent::{BuildResponse{hop,ret}, NonReplied{hop,tunnel_length}}`,
+    очередь `peer_events`, `take_peer_events`;
+  - `handle_inbound_reply`/`handle_outbound_reply` — событие на каждый
+    хоп только после успешного разбора ответа
+    (`Tunnel::HandleTunnelBuildResponse`, `Tunnel.cpp:198-206`);
+  - `expire` — `NonReplied` каждому хопу pending-туннеля
+    (`Tunnels::ManagePendingTunnels`, `Tunnel.cpp:854-868`).
+- `src/router_context.rs`:
+  - `started_ms` + `set_started_ms` (синхронизируется в
+    `Router::with_clock`), `uptime(now_ms)`,
+    `tunnel_creation_success_rate()`, `check_is_real_for_tunnels(now_ms)`
+    (доля < `NETDB_TUNNEL_CREATION_RATE_THRESHOLD` (10%) **и** uptime
+    > 10 мин);
+  - `apply_peer_event`/`apply_peer_events` — события пула пишутся в
+    профили сразу; вызываются из `manage_tunnels` и обоих
+    обработчиков build-ответов;
+  - `manage_tunnels` передаёт селектору `check_is_real` (только для
+    клиентского пула: exploratory зовёт `GetRandomRouter` с
+    `clientTunnel = false`, `TunnelPool.cpp:582-585`) и точную долю;
+  - `exploratory_non_floodfills` считает `checkIsReal` по доле (uptime
+    i2pd здесь не проверяет, `NetDb.cpp:1383`).
+- `src/router.rs` + транспорты: `TransportEvent::Established` получил
+  `incoming: bool` (то же в `PoolEvent`/`Ssu2Event`,
+  `install_session(..., incoming)` и `!session.outgoing` в SSU2).
+  `profile.connected` зовётся для входящей сессии **любого**
+  транспорта и для исходящей только NTCP2 (`Transports.cpp:965-1010`):
+  исходящее SSU2 может идти через introducer'ы и прямой достижимости
+  не доказывает. `set_unreachable(false)` — как `transports.IsConnected`.
+  На тике вместе с `SaveUpdated` — `delete_obsolete_profiles`.
+
+Тесты: `tests/netdb.rs` (+6: exploratory с `checkIsReal`, создание и
+`last_access_time` профиля, синхронизация `set_unreachable`, пометка RI
+профилем, устаревшая пометка не действует, удаление старых профилей),
+`tests/tunnel_peer_selector.rs` (+2: `checkIsReal` отбрасывает пира без
+истории; недавний отказ — `IsBad`, после истечения снова выбирается),
+`tests/tunnel_pool.rs` (+3: события на каждый хоп принятого ответа,
+ненулевой `ret` отказавшего хопа, `NonReplied` по таймауту),
+`tests/router_context.rs` (+1: ответ на build доходит до профилей хопов),
+`tests/router.rs` (+2: профиль делают реальным входящее SSU2 и
+NTCP2, исходящее SSU2 — нет; устаревшие профили удаляются на тике).
+
+Не сделано: `PersistProfiles`/`LoadProfiles` (файлы `peerProfiles/`) —
+`// TODO(fs)`; повторное включение выключенного флудфилла в
+`SetUnreachable` — `// TODO(floodfill)`; `m_LastEndpoint` SSU2;
+`IsSlow`/фильтрация дальнего конца по транспортам.
+
+## Грепы следующей итерации
+
+```sh
+grep -n "SetUnreachable\|HasProfile.*IsUnreachable\|IsReal" -B4 -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "UpdateRouterProfile\|TunnelBuildResponse\|TunnelNonReplied" -B4 -A8 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Tunnel.cpp
+grep -n "fn update_profile\|fn profile_is_\|fn delete_obsolete_profiles\|fn set_unreachable" -A12 src/netdb.rs
+grep -n "check_is_real\|profile_is_bad\|with_success_rate" -A8 src/tunnel_peer_selector.rs src/router_context.rs
+grep -n "PeerProfileEvent\|peer_events" -A6 src/tunnel_pool.rs src/router_context.rs
+grep -rn "TODO(fs)\|PersistProfiles\|peerProfiles" src /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Profiling.cpp | head -20
+# следующий шаг: ssu2.mtu4/6 + GetMTU
+grep -n "GetMTU\|mtu4\|mtu6" -B4 -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp
+```

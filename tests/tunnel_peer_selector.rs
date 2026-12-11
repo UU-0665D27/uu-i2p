@@ -288,6 +288,82 @@ mod tests {
     }
 
     #[test]
+    fn check_real_skips_router_without_history() {
+        let own = own_ri();
+        let fresh = make_ri(970, b"R", Addr::PublishedV4, NOW_MS / 1000);
+        let known = make_ri(970, b"R", Addr::PublishedV4, NOW_MS / 1000);
+        let fresh_ident = *fresh.ident_hash();
+        let known_ident = *known.ident_hash();
+
+        let db = db_of(vec![fresh, known]);
+        // У `known` есть согласие на build-запрос — профиль «реальный».
+        db.update_profile(&known_ident, NOW_MS / 1000, |profile| {
+            profile.tunnel_build_response(0, NOW_MS / 1000);
+        });
+
+        // Без флага оба кандидата равноправны.
+        let plain = NetDbPeerSelector::new(&db, &own, NOW_MS);
+        assert!(select(&plain, own.ident_hash(), &[], false, false).is_some());
+
+        // `checkIsReal`: остаётся только тот, у кого есть история.
+        let strict = NetDbPeerSelector::new(&db, &own, NOW_MS).with_check_real(true);
+        for _ in 0..5 {
+            assert_eq!(
+                select(&strict, own.ident_hash(), &[], false, false),
+                Some(known_ident),
+                "роутер без профиля не должен выбираться при checkIsReal"
+            );
+        }
+        // Клиентских кандидатов не осталось (`used`) — i2pd откатывается
+        // на `GetRandomRouter(..., false)` и берёт пира без истории.
+        assert_eq!(
+            select(&strict, own.ident_hash(), &[known_ident], false, false),
+            Some(fresh_ident),
+            "фолбэк без checkIsReal"
+        );
+    }
+
+    /// `IsBad` заставляет `SelectNextHop` брать **нового** кандидата,
+    /// но после трёх попыток i2pd возвращает последнего выбранного, даже
+    /// если он плохой (`TunnelPool.cpp:588-600`). Единственный плохой
+    /// хоп поэтому всё равно будет выбран.
+    #[test]
+    fn declining_router_falls_back_to_last_candidate() {
+        let own = own_ri();
+        let peer = make_ri(970, b"R", Addr::PublishedV4, NOW_MS / 1000);
+        let peer_ident = *peer.ident_hash();
+
+        let db = db_of(vec![peer]);
+        // Отказ только что: `IsBad` истинно без броска rng.
+        db.update_profile(&peer_ident, NOW_MS / 1000, |profile| {
+            profile.tunnel_build_response(30, NOW_MS / 1000);
+        });
+
+        let selector = NetDbPeerSelector::new(&db, &own, NOW_MS);
+        assert_eq!(
+            select(&selector, own.ident_hash(), &[], false, false),
+            Some(peer_ident),
+            "i2pd возвращает последний хоп, даже если он IsBad"
+        );
+
+        // Отказ истёк (`PEER_PROFILE_DECLINED_RECENTLY_INTERVAL`) —
+        // профиль больше не считает роутера плохим.
+        let later_ms = NOW_MS + 400 * 1000;
+        let decline_expired_s = later_ms / 1000;
+        assert!(!db.profile_is_bad(
+            &peer_ident,
+            decline_expired_s,
+            10.0,
+            &mut StdRng::seed_from_u64(7)
+        ));
+        let selector = NetDbPeerSelector::new(&db, &own, later_ms);
+        assert_eq!(
+            select(&selector, own.ident_hash(), &[], false, false),
+            Some(peer_ident)
+        );
+    }
+
+    #[test]
     fn find_peer_returns_known_router() {
         let own = own_ri();
         let peer = make_ri(970, b"R", Addr::PublishedV4, NOW_MS / 1000);

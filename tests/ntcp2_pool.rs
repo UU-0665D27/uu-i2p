@@ -189,7 +189,7 @@ mod tests {
                 .await
                 .expect("timeout waiting for PoolEvent")
                 .expect("pool.next_event");
-            if let PoolEvent::Established { ident } = event {
+            if let PoolEvent::Established { ident, .. } = event {
                 return ident;
             }
         }
@@ -277,7 +277,7 @@ mod tests {
 
         // Первое событие — `Established` (пул сообщает о готовности).
         match alice_pool.next_event().await.unwrap() {
-            PoolEvent::Established { ident } => assert_eq!(ident, bob_ident),
+            PoolEvent::Established { ident, .. } => assert_eq!(ident, bob_ident),
             other => panic!("expected PoolEvent::Established, got {other:?}"),
         }
 

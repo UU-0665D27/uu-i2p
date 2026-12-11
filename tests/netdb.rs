@@ -11,6 +11,7 @@ mod tests {
             NETDB_EXPIRATION_UPTIME, NETDB_MIN_ROUTERS, xor_distance,
         },
         private_keys::I2PPrivateKeys,
+        profiling::PEER_PROFILE_EXPIRATION_TIMEOUT,
         router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
         timestamp::date_string,
     };
@@ -705,6 +706,169 @@ mod tests {
         let limited = db.exploratory_non_floodfills_at(&target, 1, &HashSet::new(), now);
         assert_eq!(limited.len(), 1);
     }
+    #[test]
+    fn exploratory_selection_respects_check_is_real() {
+        let now = 1_700_000_000_000u64;
+        let now_s = now / 1000;
+        let mut db = NetDb::new();
+        let known_ri = make_ri(1, now_s, false);
+        let known = *known_ri.ident_hash();
+        db.insert(known_ri);
+        db.insert(make_ri(2, now_s, false));
+        // Только у первого есть история: одно согласие на build.
+        db.update_profile(&known, now_s, |profile| {
+            profile.tunnel_build_response(0, now_s);
+        });
+        assert!(db.profile_is_real(&known, now_s));
+
+        let all =
+            db.exploratory_non_floodfills_at_with_rate(&ident(0), 10, &HashSet::new(), now, false);
+        assert_eq!(all.len(), 2, "без checkIsReal — все не-флудфиллы");
+
+        // Другой netDb, чтобы не попасть в кэш выборки 82 с.
+        let mut strict = NetDb::new();
+        let known_ri = make_ri(1, now_s, false);
+        let known = *known_ri.ident_hash();
+        strict.insert(known_ri);
+        strict.insert(make_ri(2, now_s, false));
+        strict.update_profile(&known, now_s, |profile| {
+            profile.tunnel_build_response(0, now_s);
+        });
+        let real_only = strict.exploratory_non_floodfills_at_with_rate(
+            &ident(0),
+            10,
+            &HashSet::new(),
+            now,
+            true,
+        );
+        assert_eq!(
+            real_only,
+            vec![known],
+            "checkIsReal оставляет только IsReal"
+        );
+    }
+
+    // ---- профили пиров ---------------------------------------------------
+
+    #[test]
+    fn update_profile_creates_and_touches() {
+        let now_s = 1_700_000_000u64;
+        let db = NetDb::new();
+        let peer = ident(7);
+        assert!(!db.has_profile(&peer));
+
+        let agreed = db.update_profile(&peer, now_s, |profile| {
+            profile.tunnel_build_response(0, now_s);
+            profile.is_real()
+        });
+        assert!(agreed, "согласие делает профиль «реальным»");
+        assert!(db.has_profile(&peer));
+        assert!(db.profile_is_real(&peer, now_s));
+
+        // Повторное обновление — тот же профиль, время доступа свежее.
+        db.update_profile(&peer, now_s + 5, |_| ());
+        assert!(db.profile_is_real(&peer, now_s + 5));
+    }
+
+    #[test]
+    fn set_unreachable_syncs_profile() {
+        let now = 1_700_000_000_000u64;
+        let now_s = now / 1000;
+        let mut db = NetDb::new();
+        let ri = make_ri(1, now_s, false);
+        let peer = *ri.ident_hash();
+        db.insert(ri);
+
+        assert!(db.set_unreachable(&peer, true, now_s));
+        assert!(db.profile_is_unreachable(&peer, now_s), "профиль помнит");
+
+        assert!(db.set_unreachable(&peer, false, now_s));
+        assert!(!db.profile_is_unreachable(&peer, now_s));
+
+        // Неизвестный пир: ни флага, ни профиля.
+        let stranger = ident(9);
+        assert!(!db.set_unreachable(&stranger, true, now_s));
+        assert!(!db.has_profile(&stranger));
+    }
+
+    #[test]
+    fn profile_unreachable_marks_router_info() {
+        let now = 1_700_000_000_000u64;
+        let now_s = now / 1000;
+        let mut db = db_over_threshold(now);
+        let peer = *db.iter().next().map(|(ident, _)| ident).unwrap();
+        db.update_profile(&peer, now_s, |profile| {
+            profile.set_unreachable(true, now_s);
+        });
+
+        let own = ident(0);
+        let connected = HashSet::new();
+        // uptime меньше 10 минут: остальные RI не истекают, но пометка
+        // профиля (`NetDb.cpp:703-704`) действует всегда.
+        let report = db.expire_router_infos(&facts(
+            now,
+            NETDB_CHECK_FOR_EXPIRATION_UPTIME
+                .checked_sub(Duration::from_secs(1))
+                .expect("10 мин - 1 с"),
+            &own,
+            &connected,
+        ));
+        assert_eq!(
+            report.expired, 1,
+            "помечен только пир с unreachable-профилем"
+        );
+        assert_eq!(db.unreachable(&peer), Some(true));
+    }
+
+    #[test]
+    fn stale_profile_unreachable_does_not_mark_router_info() {
+        let now = 1_700_000_000_000u64;
+        let now_s = now / 1000;
+        let mut db = db_over_threshold(now);
+        let peer = *db.iter().next().map(|(ident, _)| ident).unwrap();
+        // Пометка старше `PEER_PROFILE_UNREACHABLE_INTERVAL`.
+        db.update_profile(&peer, now_s, |profile| {
+            profile.set_unreachable(true, now_s.saturating_sub(500));
+        });
+
+        let own = ident(0);
+        let connected = HashSet::new();
+        let report = db.expire_router_infos(&facts(
+            now,
+            NETDB_CHECK_FOR_EXPIRATION_UPTIME
+                .checked_sub(Duration::from_secs(1))
+                .expect("10 мин - 1 с"),
+            &own,
+            &connected,
+        ));
+        assert_eq!(report.expired, 0);
+        assert_eq!(db.unreachable(&peer), Some(false));
+        assert!(!db.profile_is_unreachable(&peer, now_s), "пометка сброшена");
+    }
+
+    #[test]
+    fn delete_obsolete_profiles_keeps_recent() {
+        let now_s = 1_700_000_000u64;
+        let mut db = NetDb::new();
+        let recent = ident(1);
+        let stale = ident(2);
+        db.update_profile(&recent, now_s, |_| ());
+        db.update_profile(
+            &stale,
+            now_s.saturating_sub(PEER_PROFILE_EXPIRATION_TIMEOUT),
+            |_| (),
+        );
+
+        assert_eq!(db.delete_obsolete_profiles(now_s), 1);
+        assert!(db.has_profile(&recent));
+        assert!(!db.has_profile(&stale));
+        assert_eq!(
+            db.delete_obsolete_profiles(now_s),
+            0,
+            "повтор ничего не удаляет"
+        );
+    }
+
     // ---- истечение RI (`NetDb::SaveUpdated`) -------------------------
 
     /// RI с заданной версией: версия ниже 0.9.57 без `O`/`P`/`X`
@@ -928,9 +1092,12 @@ mod tests {
         let ri = build(now);
         let ident_ri = *ri.ident_hash();
         db.insert(ri);
-        assert!(db.set_unreachable(&ident_ri, true));
+        assert!(db.set_unreachable(&ident_ri, true, now / 1000));
         assert_eq!(db.unreachable(&ident_ri), Some(true));
-        assert!(!db.set_unreachable(&ident_ri, true), "повтор идемпотентен");
+        assert!(
+            !db.set_unreachable(&ident_ri, true, now / 1000),
+            "повтор идемпотентен"
+        );
 
         assert!(db.insert(build(now + 1_000)));
         assert_eq!(

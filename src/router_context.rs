@@ -60,7 +60,8 @@ use crate::{
     local_destination::{LocalDestination, lease_set_lease_count, lease_set_routing_key},
     lsdb::{Lsdb, LsdbOutcome},
     netdb::{
-        InsertOutcome, NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MAX_EXPIRATION_TIMEOUT, NetDb,
+        InsertOutcome, NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MAX_EXPIRATION_TIMEOUT,
+        NETDB_TUNNEL_CREATION_RATE_THRESHOLD, NetDb,
     },
     netdb_requests::{NetDbRequests, SendAction},
     private_keys::I2PPrivateKeys,
@@ -76,8 +77,8 @@ use crate::{
     tunnel_participating::{TunnelDataAction, TunnelGatewayAction, TunnelParticipation},
     tunnel_peer_selector::NetDbPeerSelector,
     tunnel_pool::{
-        TunnelManageResult, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome, TunnelTest,
-        TunnelTransmit,
+        PeerProfileEvent, TCSR_START_VALUE, TunnelManageResult, TunnelPool, TunnelPoolConfig,
+        TunnelReplyOutcome, TunnelTest, TunnelTransmit,
     },
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -318,6 +319,15 @@ pub struct RouterContext {
     ///
     /// [`Router`]: crate::router::Router
     pending_delivery_status: Vec<u32>,
+    /// Момент старта для `GetUptime` (`RouterContext::m_StartupTime`).
+    ///
+    /// Используется `checkIsReal` при выборе хопов: правило включается
+    /// только после 10 минут uptime. [`Router::with_clock`] выставляет
+    /// его из подменяемых часов; без этого — системное время на момент
+    /// [`Self::new`].
+    ///
+    /// [`Router::with_clock`]: crate::router::Router::with_clock
+    started_ms: u64,
 }
 
 impl RouterContext {
@@ -1045,7 +1055,8 @@ impl RouterContext {
     ///   для `EdDSA` + ECIES-X25519, но проверяем);
     /// - [`Error::Unsupported`], если `crypto_key_type()` не ECIES-X25519.
     pub fn new(config: RouterConfig) -> Result<Self> {
-        let own_ri = config.build_router_info(now_ms())?;
+        let started_ms = now_ms();
+        let own_ri = config.build_router_info(started_ms)?;
         let ecies_keys = Self::ecies_static(&config)?;
         // Туннельные записи шифруются на тот же router encryption key,
         // что и garlic (`CreateBuildRequestRecord` в
@@ -1077,6 +1088,7 @@ impl RouterContext {
             stream_manager: None,
             tag_keys: HashMap::new(),
             pending_delivery_status: Vec::new(),
+            started_ms,
         })
     }
 
@@ -1255,6 +1267,86 @@ impl RouterContext {
         self.tunnel_pool.as_mut()
     }
 
+    /// Задаёт момент старта для [`Self::uptime`]
+    /// (`RouterContext::m_StartupTime`).
+    ///
+    /// [`Router::with_clock`] вызывает это из подменяемых часов, чтобы
+    /// `checkIsReal` в тестах считался от того же «сейчас», что и
+    /// `manage_tunnels`.
+    ///
+    /// [`Router::with_clock`]: crate::router::Router::with_clock
+    pub const fn set_started_ms(&mut self, started_ms: u64) {
+        self.started_ms = started_ms;
+    }
+
+    /// Uptime роутера на момент `now_ms` (`RouterContext::GetUptime`).
+    #[must_use]
+    pub const fn uptime(&self, now_ms: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(now_ms.saturating_sub(self.started_ms))
+    }
+
+    /// Точная доля успешных сборок туннелей, проценты
+    /// (`GetPreciseTunnelCreationSuccessRate`).
+    ///
+    /// Без пула — начальные 10% (`TCSR_START_VALUE`), как у i2pd до
+    /// первой сборки: доля глобальная и создаётся вместе с `Tunnels`.
+    #[must_use]
+    pub fn tunnel_creation_success_rate(&self) -> f64 {
+        self.tunnel_pool.as_ref().map_or(
+            TCSR_START_VALUE * 100.0,
+            TunnelPool::precise_tunnel_creation_success_rate,
+        )
+    }
+
+    /// `checkIsReal` для выбора хопов клиентского туннеля
+    /// (`GetRandomRouter`, `NetDb.cpp:1182-1183`).
+    ///
+    /// Включается, только если точная доля успеха ниже
+    /// [`NETDB_TUNNEL_CREATION_RATE_THRESHOLD`] **и** uptime больше
+    /// `NETDB_CHECK_FOR_EXPIRATION_UPTIME`: на старте профилей ещё нет,
+    /// и фильтр отрезал бы всех.
+    #[must_use]
+    pub fn check_is_real_for_tunnels(&self, now_ms: u64) -> bool {
+        self.tunnel_creation_success_rate() < NETDB_TUNNEL_CREATION_RATE_THRESHOLD
+            && self.uptime(now_ms) > crate::netdb::NETDB_CHECK_FOR_EXPIRATION_UPTIME
+    }
+
+    /// Применяет событие пула к профилю хопа.
+    ///
+    /// Время — секунды с epoch, как у [`RouterProfile`]: профили
+    /// сравниваются с `SaveUpdated` и истечением netDb, которые тоже
+    /// живут в системном времени (а не в монотонном времени
+    /// `RouterContext`).
+    fn apply_peer_event(&self, event: PeerProfileEvent, now_s: u64) {
+        match event {
+            PeerProfileEvent::BuildResponse { hop, ret } => {
+                self.netdb.update_profile(&hop, now_s, |profile| {
+                    profile.tunnel_build_response(ret, now_s);
+                });
+            }
+            PeerProfileEvent::NonReplied { hop, tunnel_length } => {
+                self.netdb.update_profile(&hop, now_s, |profile| {
+                    profile.tunnel_non_replied(tunnel_length, now_s);
+                });
+            }
+        }
+    }
+
+    /// Забирает события профилей у пула и применяет их.
+    fn apply_peer_events(&mut self) {
+        let Some(pool) = self.tunnel_pool.as_mut() else {
+            return;
+        };
+        let events = pool.take_peer_events();
+        if events.is_empty() {
+            return;
+        }
+        let now_s = now_s();
+        for event in events {
+            self.apply_peer_event(event, now_s);
+        }
+    }
+
     /// Прокручивает пул: истечение, пересоздание, новые build-запросы
     /// и `TunnelTest` через свои установленные туннели.
     ///
@@ -1273,6 +1365,11 @@ impl RouterContext {
     ///
     /// Без пула возвращает пустой результат.
     pub fn manage_tunnels(&mut self, now_secs: u64, now_ms: u64) -> TunnelManageResult {
+        // `checkIsReal` — только для клиентского пула: exploratory зовёт
+        // `GetRandomRouter` с `clientTunnel = false`
+        // (`TunnelPool.cpp:582-585`).
+        let check_is_real = self.check_is_real_for_tunnels(now_ms);
+        let success_rate = self.tunnel_creation_success_rate();
         let Some(mut pool) = self.tunnel_pool.take() else {
             return TunnelManageResult::default();
         };
@@ -1280,7 +1377,9 @@ impl RouterContext {
         let exploratory = pool.config().exploratory();
         let selector = NetDbPeerSelector::new(&self.netdb, &self.own_ri, now_ms)
             .with_high_bandwidth(high_bandwidth)
-            .with_exploratory(exploratory);
+            .with_exploratory(exploratory)
+            .with_check_real(check_is_real && !exploratory)
+            .with_success_rate(success_rate);
         let mut result = pool.manage(now_secs, now_ms, &selector);
 
         let tests = std::mem::take(&mut result.tests);
@@ -1300,6 +1399,8 @@ impl RouterContext {
         result.tests = tests;
         result.transmits = transmits;
         self.tunnel_pool = Some(pool);
+        // Профили хопов: ответы и таймауты pending-сборок этого тика.
+        self.apply_peer_events();
         result
     }
 
@@ -1989,7 +2090,9 @@ impl RouterContext {
         let Some(pool) = self.tunnel_pool.as_mut() else {
             return Ok(TunnelReplyOutcome::Unknown);
         };
-        pool.handle_inbound_reply(reply_msg_id, body)
+        let outcome = pool.handle_inbound_reply(reply_msg_id, body)?;
+        self.apply_peer_events();
+        Ok(outcome)
     }
 
     /// Отдаёт ответ на build-запрос **исходящего** туннеля.
@@ -2010,7 +2113,9 @@ impl RouterContext {
         let Some(pool) = self.tunnel_pool.as_mut() else {
             return Ok(TunnelReplyOutcome::Unknown);
         };
-        pool.handle_outbound_reply(reply_msg_id, body)
+        let outcome = pool.handle_outbound_reply(reply_msg_id, body)?;
+        self.apply_peer_events();
+        Ok(outcome)
     }
 
     /// Направляет принятый `TunnelData` своему адресату.
@@ -3110,8 +3215,18 @@ impl RouterContext {
         target: &IdentHash,
         excluded: &HashSet<IdentHash>,
     ) -> Vec<IdentHash> {
-        self.netdb
-            .exploratory_non_floodfills(target, Self::LOOKUP_REPLY_PEER_COUNT, excluded)
+        // `NetDb.cpp:1383`: при плохой доле успеха в выборку попадают
+        // только роутеры с «реальной» историей. Условие про uptime
+        // здесь, в отличие от `GetRandomRouter`, i2pd не проверяет.
+        let check_is_real =
+            self.tunnel_creation_success_rate() < NETDB_TUNNEL_CREATION_RATE_THRESHOLD;
+        self.netdb.exploratory_non_floodfills_at_with_rate(
+            target,
+            Self::LOOKUP_REPLY_PEER_COUNT,
+            excluded,
+            crate::timestamp::now_ms(),
+            check_is_real,
+        )
     }
 }
 
