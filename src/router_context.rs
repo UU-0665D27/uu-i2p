@@ -915,8 +915,10 @@ impl RouterContext {
     ///   сверку с токеном публикации делает [`Router`];
     /// - `Data` → [`streaming::unwrap_data_message`] и очередь
     ///   [`Self::take_destination_data`] (трафик приложения);
-    /// - `Garlic` → рекурсивный [`Self::handle_garlic`] (вложенный
-    ///   garlic, бывает при forwarding через роутеры);
+    /// - `Garlic` → `warn!` и возврат `Ok(())`: clove не должен нести
+    ///   другой garlic, иначе получится рекурсивная обработка
+    ///   (`HandleCloveI2NPMessage`, `RouterContext.cpp:1274`, коммит
+    ///   `5ab332dd`);
     /// - всё остальное → `debug!` и возврат `Ok(())`.
     ///
     /// [`Router`]: crate::router::Router
@@ -1007,24 +1009,16 @@ impl RouterContext {
                 });
             }
             I2npMessageType::Garlic => {
-                // Вложенный garlic — рекурсивная обработка.
-                // Ответ, если потребуется, уйдёт наружу из
-                // внутреннего `handle_garlic`; внешний caller
-                // его не увидит — но и не должен. NSR на вложенный
-                // garlic отправляется инициатору garlic'а, который
-                // отдельная сессия.
-                let reply = self.handle_garlic(payload)?;
-                if let Some(r) = reply {
-                    warn!(
-                        msg_id = clove.message_id,
-                        i2np_len = r.message.total_len(),
-                        "process_local_clove: nested garlic wants a reply, \
-                         but RouterContext cannot route it back to the \
-                         outer peer; dropping. This is a design gap that \
-                         will be closed when a tunnel/garlic forwarder \
-                         is available."
-                    );
-                }
+                // i2pd: `if (typeID == eI2NPGarlic) return false;` —
+                // clove не должен нести другой garlic
+                // (`RouterContext.cpp:1274`, коммит `5ab332dd`). Это не
+                // ошибка протокола: clove просто не обрабатывается
+                // (в i2pd — `false`), поэтому возвращаем `Ok(())`.
+                warn!(
+                    msg_id = clove.message_id,
+                    payload_len = payload.len(),
+                    "process_local_clove: nested garlic clove rejected"
+                );
             }
             other => {
                 debug!(

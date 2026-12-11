@@ -1173,6 +1173,60 @@ fn handle_garlic_i2np_roundtrip_with_database_store_clove() {
     );
 }
 
+#[test]
+fn handle_garlic_rejects_nested_garlic_clove() {
+    // i2pd `5ab332dd`: clove с типом `Garlic` не обрабатывается
+    // (`HandleCloveI2NPMessage`, `RouterContext.cpp:1274`), иначе
+    // получится рекурсивная обработка. Поведение наблюдаемо: под
+    // старым кодом вложенный (мусорный) garlic разбирался бы и
+    // возвращал ошибку, теперь clove отбрасывается и
+    // `handle_garlic` отвечает `Ok(None)`.
+    use uu_i2p::crypto::I2PX25519Keys;
+    use uu_i2p::ecies_destination::EciesGarlicDestination;
+    use uu_i2p::garlic_block::{EciesDelivery, EciesGarlicClove};
+    use uu_i2p::garlic_body::GarlicBody;
+    use uu_i2p::i2np::I2npMessageType;
+
+    let mut bob_ctx = minimal_ctx();
+    let bob_ecies_pub = *bob_ctx.ecies().local_static_public();
+    let alice_static = I2PX25519Keys::generate();
+    let mut alice = EciesGarlicDestination::new(alice_static);
+
+    // NS → NSR: сессия Established, cloves уже расшифровываются.
+    let ns_ecies = alice.send_blocks(bob_ecies_pub, NO_ACK_TIME, &[]).unwrap();
+    let request_envelope = GarlicBody::new(ns_ecies).to_buffer().unwrap();
+    let nsr_reply = bob_ctx
+        .handle_garlic(&request_envelope)
+        .unwrap()
+        .expect("Bob returns NSR");
+    let nsr_envelope = GarlicBody::from_buffer(nsr_reply.message.payload()).expect("NSR body");
+    alice
+        .handle_message(&nsr_envelope.payload)
+        .expect("Alice handles NSR");
+
+    let clove = EciesGarlicClove {
+        delivery: EciesDelivery::Local,
+        message_type: I2npMessageType::Garlic,
+        message_id: 7,
+        expiration_secs: u32::try_from(now_ms_plus(60_000) / 1000).unwrap_or(u32::MAX),
+        payload: vec![0xAA; 32],
+    };
+    let garlic_wire = alice
+        .send_blocks(bob_ecies_pub, NO_ACK_TIME, &[clove])
+        .expect("Alice builds garlic");
+    let i2np_payload = GarlicBody::new(garlic_wire).to_buffer().unwrap();
+
+    let reply = bob_ctx
+        .handle_garlic(&i2np_payload)
+        .expect("вложенный garlic отбрасывается, а не ошибка");
+    assert!(reply.is_none(), "ответа быть не должно: {reply:?}");
+    assert_eq!(
+        bob_ctx.netdb().len(),
+        0,
+        "вложенный garlic ничего не должен менять"
+    );
+}
+
 /// Текущее время + `delta_ms` миллисекунд в формате unix-эпохи
 /// в миллисекундах. Используется в тестах для `expiration_ms`
 /// garlic-clove'ов.
