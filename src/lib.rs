@@ -43,6 +43,7 @@ pub mod profiling;
 pub mod ratchet_tagset;
 pub mod reseed;
 pub mod reseed_http;
+pub mod reseed_proxy;
 pub mod reseed_zip;
 pub mod router;
 pub mod router_context;

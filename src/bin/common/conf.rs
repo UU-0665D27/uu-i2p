@@ -757,9 +757,10 @@ fn parse_ip(key: &'static str, raw: &str) -> Result<Option<IpAddr>, Error> {
 /// [`Error::Invalid`], если путь начинается с `~`, а `home` неизвестен.
 /// Проверяет `[reseed]`/`[meshnets]` и собирает [`ReseedOptions`].
 ///
-/// Yggdrasil-транспорта у нас нет (`meshnets.yggdrasil`), а
-/// `reseed.proxy` — HTTP CONNECT/SOCKS5 — ещё не реализован. Молча
-/// игнорировать нельзя: reseed с прокси просто не пойдёт.
+/// Yggdrasil-транспорта у нас нет (`meshnets.yggdrasil`) — такой
+/// конфиг отвергается. `reseed.proxy` разбирается по правилам
+/// `i2p::http::URL` (`Reseed.cpp:625-645`): плохой URL — ошибка, как и
+/// `Reseed: Bad proxy url` в i2pd.
 fn resolve_reseed(reseed: &Reseed, meshnets: MeshNets) -> Result<ReseedOptions, Error> {
     if meshnets.yggdrasil {
         return Err(Error::unsupported(
@@ -768,14 +769,18 @@ fn resolve_reseed(reseed: &Reseed, meshnets: MeshNets) -> Result<ReseedOptions, 
             "Yggdrasil-транспорт не реализован",
         ));
     }
-    if !reseed.proxy.trim().is_empty() {
-        return Err(Error::unsupported(
-            "reseed.proxy",
-            reseed.proxy.trim(),
-            "reseed через прокси не реализован",
-        ));
-    }
+    let proxy = match reseed.proxy.trim() {
+        "" => None,
+        raw => Some(uu_i2p::reseed_proxy::parse_proxy(raw).map_err(|_| {
+            Error::invalid(
+                "reseed.proxy",
+                raw,
+                "плохой URL прокси: нужен http:// или socks://",
+            )
+        })?),
+    };
     Ok(ReseedOptions {
+        proxy,
         verify: reseed.verify,
         threshold: reseed.threshold,
         file: reseed.file.trim().to_owned(),

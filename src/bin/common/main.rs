@@ -23,7 +23,7 @@
 //!
 //! - `router.info` не переиспользуется: caps/floodfill берутся из
 //!   конфигурации, а не из прошлого запуска;
-//! - `reseed.proxy` и `meshnets.yggdrasil` не поддержаны (конфиг
+//! - `meshnets.yggdrasil` не поддержан (конфиг
 //!   отвергает непустые значения);
 //! - постквантовые версии транспортов не поддерживаются.
 
@@ -341,7 +341,7 @@ async fn reseed_if_needed(
     } else {
         reseed::ReseedCertificates::default()
     };
-    let source = HttpsReseedSource::new();
+    let source = HttpsReseedSource::with_proxy(config.reseed.proxy.clone());
     let report = reseed::bootstrap(
         &config.reseed,
         &certificates,

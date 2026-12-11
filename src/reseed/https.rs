@@ -14,9 +14,14 @@
 //! - таймауты [`RESEED_CONNECT_TIMEOUT`] на коннект и
 //!   [`RESEED_EXCHANGE_TIMEOUT`] на обмен.
 //!
-//! Yggdrasil (`YggdrasilRequest`) и `reseed.proxy` не поддержаны:
-//! конфиг их отвергает, а редирект на `http://` здесь — ошибка, а не
-//! тихая подмена.
+//! `reseed.proxy` повторяет `Reseed.cpp:663-720`: TCP до прокси
+//! (только первый адрес из DNS-ответа, как `*it.begin ()`), затем
+//! `CONNECT` для `http://` или SOCKS5 без авторизации для `socks://`,
+//! затем тот же TLS поверх туннеля. Разбор URL и рукопожатие — в
+//! [`crate::reseed_proxy`].
+//!
+//! Yggdrasil (`YggdrasilRequest`) не поддержан, а редирект на
+//! `http://` здесь — ошибка, а не тихая подмена.
 
 use super::{
     RESEED_CONNECT_TIMEOUT, RESEED_EXCHANGE_TIMEOUT, RESEED_MAX_NUM_REDIRECTS, RESEED_USER_AGENT,
@@ -24,6 +29,7 @@ use super::{
 };
 use crate::http::{self, StatusCode};
 use crate::reseed_http::{HttpResponse, ResponseParser};
+use crate::reseed_proxy::{self, HandshakeError, ProxyScheme, ProxyUrl};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -43,6 +49,8 @@ use url::Url;
 /// у нас нет причин пересобирать провайдер).
 pub struct HttpsReseedSource {
     config: Arc<rustls::ClientConfig>,
+    /// `reseed.proxy`; `None` — прямое соединение.
+    proxy: Option<ProxyUrl>,
 }
 
 impl Default for HttpsReseedSource {
@@ -52,7 +60,8 @@ impl Default for HttpsReseedSource {
 }
 
 impl HttpsReseedSource {
-    /// Создаёт клиент с отключённой проверкой сертификата.
+    /// Создаёт клиент с отключённой проверкой сертификата и прямым
+    /// соединением (без прокси).
     ///
     /// # Panics
     ///
@@ -61,6 +70,20 @@ impl HttpsReseedSource {
     /// `Result`.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_proxy(None)
+    }
+
+    /// То же, но через `reseed.proxy` (`None` — напрямую).
+    ///
+    /// Сертификат TLS-сервера проверяется по-прежнему отдельно (никак),
+    /// прокси видит только `CONNECT host:port`/SOCKS5-запрос.
+    ///
+    /// # Panics
+    ///
+    /// Как [`HttpsReseedSource::new`]: только если `ring` не знает ни
+    /// одной версии TLS.
+    #[must_use]
+    pub fn with_proxy(proxy: Option<ProxyUrl>) -> Self {
         // ring — единственный провайдер в зависимостях; PQ-алгоритмы
         // для reseed-серверов не нужны (TLS-проверка отключена).
         #[allow(deprecated)]
@@ -73,6 +96,7 @@ impl HttpsReseedSource {
             .with_no_client_auth();
         Self {
             config: Arc::new(config),
+            proxy,
         }
     }
 
@@ -95,7 +119,10 @@ impl HttpsReseedSource {
             .to_owned();
         let port = parsed.port().unwrap_or(443);
 
-        let tcp = connect(&host, port).await?;
+        let tcp = match &self.proxy {
+            Some(proxy) => connect_via_proxy(proxy, &host, port).await?,
+            None => connect(&host, port).await?,
+        };
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| ReseedError::Url(format!("bad server name {host}")))?;
         let connector = TlsConnector::from(Arc::clone(&self.config));
@@ -183,6 +210,74 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, ReseedError> {
         io::ErrorKind::TimedOut,
         "all addresses failed",
     )))
+}
+
+/// Подключается к прокси и пробивает туннель до `host:port`.
+///
+/// i2pd резолвит прокси и подключается только к первому адресу
+/// (`Reseed.cpp:665-676`), а не перебирает весь DNS-ответ — здесь так
+/// же, иначе на двух A-записях мы могли бы уйти не в тот прокси.
+async fn connect_via_proxy(
+    proxy: &ProxyUrl,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, ReseedError> {
+    let mut stream = connect_first(&proxy.host, proxy.port).await?;
+    debug!(
+        proxy = %proxy.host,
+        proxy_port = proxy.port,
+        %host,
+        port,
+        scheme = %proxy.scheme,
+        "reseed: подключаемся через прокси"
+    );
+    match proxy.scheme {
+        ProxyScheme::Http => reseed_proxy::http_connect(
+            &mut stream,
+            host,
+            port,
+            &proxy.user,
+            &proxy.pass,
+            RESEED_EXCHANGE_TIMEOUT,
+        )
+        .await
+        .map_err(handshake_error)?,
+        ProxyScheme::Socks => {
+            reseed_proxy::socks5_connect(&mut stream, host, port, RESEED_EXCHANGE_TIMEOUT)
+                .await
+                .map_err(handshake_error)?;
+        }
+    }
+    Ok(stream)
+}
+
+/// Ошибка рукопожатия с прокси → ошибка reseed'а.
+fn handshake_error(error: HandshakeError) -> ReseedError {
+    match error {
+        HandshakeError::Io(error) => ReseedError::Io(error),
+        HandshakeError::Timeout => ReseedError::Timeout,
+        HandshakeError::Malformed(reason) => ReseedError::MalformedResponse(reason),
+        HandshakeError::NameTooLong => {
+            ReseedError::Url("proxy target name is too long for SOCKS5".to_owned())
+        }
+        HandshakeError::Rejected(status) => ReseedError::Http {
+            status,
+            uri: "reseed via http proxy".to_owned(),
+        },
+    }
+}
+
+/// Первый адрес из DNS-ответа (как `*it.begin ()` в i2pd).
+async fn connect_first(host: &str, port: u16) -> Result<TcpStream, ReseedError> {
+    let address = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(ReseedError::Io)?
+        .next()
+        .ok_or_else(|| ReseedError::Io(io::Error::new(io::ErrorKind::NotFound, "no addresses")))?;
+    tokio::time::timeout(RESEED_CONNECT_TIMEOUT, TcpStream::connect(address))
+        .await
+        .map_err(|_| ReseedError::Timeout)?
+        .map_err(ReseedError::Io)
 }
 
 /// Сериализует `GET` как `ReseedRequest` (`Reseed.cpp:780-790`).

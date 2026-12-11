@@ -2609,19 +2609,71 @@ machine: вставка/`add_router_info`/`expire`/`set_unreachable`/`retain`/
 первый прогон нашёл ошибку в самом фаззере (сравнивал `unreachable` с
 `Some(false)` для статически недостижимого RI) — поправлен assert.
 
-Не сделано: профили, `limits.zombies`, доверенные роутеры,
-`reseed.proxy`, Yggdrasil.
+Не сделано: профили, `limits.zombies`, доверенные роутеры, Yggdrasil.
+
+38. **`reseed.proxy`: HTTP CONNECT и SOCKS5.**
+
+До этого `reseed.proxy` отвергался конфигом. Теперь это рабочий
+параметр, повторяющий `Reseeder::HttpsRequest` (`Reseed.cpp:663-720`).
+
+`src/reseed_proxy.rs`:
+
+- `parse_proxy` повторяет `i2p::http::URL::parse`, а не `url::Url`:
+  схема — всё до `://`, иначе `UnsupportedScheme` (i2pd пишет
+  «Bad proxy url»); понимаются только `http` и `socks`, поэтому
+  `socks5://` отвергается, как и в i2pd (`Reseed.cpp:637`);
+- порт `0`/отсутствует → 80 для `http`, 1080 для `socks`; пустой
+  порт (`http://host:`) — ошибка, как `from_chars` в i2pd;
+- `user[:pass]@` разбирается до первого `/`, первое `:` отделяет
+  пароль, `%` не раскодируется; IPv6 — `[::1]:8080`; путь/query
+  игнорируются;
+- `http_connect_request` — `CONNECT host:port HTTP/1.1`, `Host`,
+  `Proxy-Authorization: Basic ...` при непустых user/pass
+  (`CreateBasicAuthorizationString`, `HTTP.cpp:662`); base64 —
+  стандартный, не I2P-алфавит;
+- `socks5_*` — приветствие `05 01 00`, `CONNECT` с ATYP = доменное
+  имя (`Socks5.h:160-175`), проверка метода `05 00`, ответ только по
+  `REP == 0` (байт версии в ответе `CONNECT` i2pd не сверяет), длина
+  хвоста по ATYP; имя длиннее 255 байт — ошибка; авторизации в SOCKS5
+  нет (i2pd тоже: `TODO` в `Reseed.cpp:707`);
+- `http_connect`/`socks5_connect` работают с любым
+  `AsyncRead + AsyncWrite`, таймаут обмена — параметр, поэтому тесты
+  гоняют их на `tokio::io::duplex` без сети.
+
+`HttpsReseedSource::with_proxy` держит `Option<ProxyUrl>`: TCP идёт на
+первый адрес прокси (`*it.begin ()` в i2pd), `RESEED_CONNECT_TIMEOUT`
+на коннект, `RESEED_EXCHANGE_TIMEOUT` на рукопожатие, затем тот же TLS
+поверх туннеля (сертификат по-прежнему не проверяется).
+
+Конфиг разбирает `reseed.proxy` при старте и на плохой URL отдаёт
+`Error::Invalid` — это осознанное отличие от i2pd, который на каждом
+запросе пишет `Reseed: Bad proxy url` и просто не делает reseed: у нас
+битый конфиг отвергается целиком, как и остальные неверные значения
+(`conf.rs`).
+
+Тесты: `tests/reseed_proxy.rs` (+20: разбор URL с дефолтными портами,
+userinfo, IPv6, плохие схемы/порты; точные байты CONNECT/SOCKS5;
+Basic-авторизация; разбор ответов; успех/отказ/обрыв на
+`tokio::io::duplex`), `tests/conf.rs` (+1 и переписанный
+`unsupported_reseed_features_are_rejected` → `reseed_proxy_is_parsed_like_i2pd`
+и отдельный `yggdrasil_is_rejected`). Фаззер
+`fuzz/fuzz_targets/ReseedProxy.rs`: разбор URL и инварианты
+`CONNECT`/SOCKS5/ответов на произвольных байтах. Прогон: 478 403
+исполнения (2037 новых путей, 60 с), артефактов нет.
+
+Не сделано: `meshnets.yggdrasil`, `reseed.yggurls`.
 
 ## Грепы следующей итерации
 
 ```sh
-# истечение RI: что сверять при доработках
-grep -n "SaveUpdated\|checkForExpiration\|expirationTimeout\|SetUnreachable" -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
-grep -n "NETDB_MIN_ROUTERS\|NETDB_FLOODFILL_EXPIRATION_TIMEOUT\|NETDB_NUM_ROUTERS_THRESHOLD" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.hpp
-grep -n "fn expire_router_infos\|fn set_unreachable\|ExpirationFacts" -A40 src/netdb.rs
-grep -n "fn expire_netdb\|started_ms\|Established" -A20 src/router.rs
-grep -n "is_reachable" -A15 src/netdb_store.rs
-# profiles/limits.zombies/trusted (следующие шаги)
-grep -n "HasProfile\|IsUnreachable\|limits.zombies\|IsTrustedRouter" -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
-grep -rn "profile\|is_low_rate\|trusted" src/router_context.rs src/router.rs src/profiling.rs | head -40
+# профили пиров (следующая итерация): IsReal/IsUnreachable/IsLowRate
+grep -n "class RouterProfile\|IsReal\|IsUnreachable\|IsLowRate\|GetLastUpdateTime\|SaveProfile" -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Profiling.h
+grep -n "RouterProfile::" -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Profiling.cpp | head -120
+grep -n "HasProfile\|GetProfile\|SaveProfiles\|profiles" -A8 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp | head -80
+grep -rn "TODO(profiles)\|is_low_rate\|profil" src | head -40
+# где профиль уже нужен: выбор floodfill и is_reachable
+grep -n "NETDB_NUM_FLOODFILLS_THRESHOLD\|IsReal" -B4 -A8 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+# reseed.proxy (итерация 38) — что сверять при доработках
+grep -n "proxyUrl\|Socks5Handshake\|CreateBasicAuthorizationString" -A8 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Reseed.cpp
+grep -n "fn parse_proxy\|fn http_connect\|fn socks5_connect" -A30 src/reseed_proxy.rs
 ```

@@ -492,21 +492,56 @@ urls = https://a.example/ , https://b.example/,,
 }
 
 #[test]
-fn unsupported_reseed_features_are_rejected() {
-    // `reseed.proxy` — HTTP CONNECT/SOCKS5 — ещё не реализован, а
-    // `meshnets.yggdrasil` требует транспорта, которого у нас нет.
-    let proxy = Settings::load("[reseed]\nproxy = socks5://127.0.0.1:9050", &[])
+fn reseed_proxy_is_parsed_like_i2pd() {
+    use uu_i2p::reseed_proxy::ProxyScheme;
+
+    let config = Settings::load("[reseed]\nproxy = socks://user:pw@127.0.0.1:9050", &[])
         .expect("разбор")
         .resolve()
-        .expect_err("прокси не поддержан");
-    assert!(matches!(
-        proxy,
-        Error::Unsupported {
-            key: "reseed.proxy",
-            ..
-        }
-    ));
+        .expect("валидно");
+    let proxy = config.reseed.proxy.expect("прокси");
+    assert_eq!(proxy.scheme, ProxyScheme::Socks);
+    assert_eq!(proxy.host, "127.0.0.1");
+    assert_eq!(proxy.port, 9050);
+    assert_eq!(proxy.user, "user");
+    assert_eq!(proxy.pass, "pw");
 
+    // Пустой proxy — прямое соединение.
+    let config = Settings::load("[reseed]\nproxy =", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert!(config.reseed.proxy.is_none());
+
+    // i2pd понимает только схемы `http` и `socks` (`Reseed.cpp:637-643`),
+    // а порт по умолчанию подставляет по схеме.
+    let config = Settings::load("[reseed]\nproxy = http://proxy.local", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(config.reseed.proxy.expect("прокси").port, 80);
+
+    // `socks5://` и мусор — «Bad proxy url» и отказ, как в i2pd.
+    for bad in ["socks5://127.0.0.1:9050", "127.0.0.1:9050", "http://"] {
+        let error = Settings::load(&format!("[reseed]\nproxy = {bad}"), &[])
+            .expect("разбор")
+            .resolve()
+            .expect_err("плохой прокси");
+        assert!(
+            matches!(
+                error,
+                Error::Invalid {
+                    key: "reseed.proxy",
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn yggdrasil_is_rejected() {
     let yggdrasil = Settings::load("[meshnets]\nyggdrasil = true", &[])
         .expect("разбор")
         .resolve()

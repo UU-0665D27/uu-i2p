@@ -32,10 +32,12 @@
 //! Разбор SU3 и ZIP — чистые функции в [`crate::su3`] и
 //! [`crate::reseed_zip`]; здесь только оркестрация, вставка и I/O.
 //!
+//! `reseed.proxy` (`http://` — CONNECT, `socks://` — SOCKS5 без
+//! авторизации) разбирается в [`crate::reseed_proxy`] и передаётся в
+//! [`HttpsReseedSource::with_proxy`].
+//!
 //! ## Что не реализовано
 //!
-//! - `reseed.proxy` (HTTP CONNECT / SOCKS5) — конфиг отвергает
-//!   непустое значение;
 //! - `meshnets.yggdrasil`/`reseed.yggurls` — Yggdrasil-транспортов у
 //!   нас нет, конфиг отвергает `meshnets.yggdrasil = true`.
 
@@ -103,6 +105,8 @@ pub struct ReseedOptions {
     pub urls: Vec<String>,
     /// `reseed.followredirect`.
     pub follow_redirect: bool,
+    /// `reseed.proxy`; `None` — прямое соединение.
+    pub proxy: Option<crate::reseed_proxy::ProxyUrl>,
 }
 
 impl Default for ReseedOptions {
@@ -114,6 +118,7 @@ impl Default for ReseedOptions {
             zipfile: String::new(),
             urls: Vec::new(),
             follow_redirect: false,
+            proxy: None,
         }
     }
 }
@@ -163,7 +168,7 @@ pub enum ReseedError {
     },
     /// Слишком много редиректов.
     TooManyRedirects,
-    /// Функциональность не поддержана (Yggdrasil, proxy).
+    /// Функциональность не поддержана (Yggdrasil).
     Unsupported(&'static str),
     /// Истёк таймаут.
     Timeout,

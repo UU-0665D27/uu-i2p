@@ -96,3 +96,10 @@ path = "fuzz_targets/NetDb.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ReseedProxy"
+path = "fuzz_targets/ReseedProxy.rs"
+test = false
+doc = false
+bench = false
