@@ -110,3 +110,10 @@ path = "fuzz_targets/Ssu2Block.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "Ssu2Session"
+path = "fuzz_targets/Ssu2Session.rs"
+test = false
+doc = false
+bench = false
