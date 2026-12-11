@@ -99,6 +99,8 @@ pub struct DataSessionParams {
     pub remote_intro_key: [u8; 32],
     /// Максимальный размер payload'а пакета (`m_MaxPayloadSize`).
     pub max_payload: usize,
+    /// Адрес IPv6: семейство влияет на `AdjustMaxPayloadSize`.
+    pub ipv6: bool,
     /// Роутер в тестовом режиме (для `HandleDateTime`).
     pub testing: bool,
     /// `m_Server.IsSyncClockFromPeers()`.
@@ -325,6 +327,9 @@ pub struct Ssu2DataSession {
     external_address: Option<AddressBlock>,
     remote_termination: Option<Ssu2TerminationReason>,
     path_challenge_sent: Option<u64>,
+    /// `m_MaxPayloadSize` до временного урезания в `SendPathChallenge`;
+    /// восстанавливается по подтверждённому `Path Response`.
+    max_payload_before_challenge: Option<usize>,
     path_validated: bool,
     send_packet_num: u32,
     last_datetime_packet_num: u32,
@@ -367,6 +372,7 @@ impl Ssu2DataSession {
             external_address: None,
             remote_termination: None,
             path_challenge_sent: None,
+            max_payload_before_challenge: None,
             path_validated: false,
             send_packet_num: 0,
             last_datetime_packet_num: 0,
@@ -507,6 +513,13 @@ impl Ssu2DataSession {
     #[must_use]
     pub const fn path_validated(&self) -> bool {
         self.path_validated
+    }
+
+    /// Текущий `m_MaxPayloadSize` (может быть временно урезан до
+    /// минимального между `Path Challenge` и `Path Response`).
+    #[must_use]
+    pub const fn max_payload(&self) -> usize {
+        self.params.max_payload
     }
 
     /// Ключ отправки data-пакетов (`SendData` шифрует им payload).
@@ -705,6 +718,13 @@ impl Ssu2DataSession {
                     debug!("apply_event: path challenge validated");
                     self.path_validated = true;
                     self.path_challenge_sent = None;
+                    // i2pd `4bf3dbf1`: `AdjustMaxPayloadSize ()` — путь
+                    // подтверждён, возвращаем MTU/size пакета к обычному.
+                    // Окно i2pd не восстанавливает: его дальше растит
+                    // congestion control.
+                    if let Some(restore) = self.max_payload_before_challenge.take() {
+                        self.params.max_payload = restore;
+                    }
                     report.path_response_accepted = true;
                 }
             }
@@ -1008,6 +1028,17 @@ impl Ssu2DataSession {
         address: &AddressBlock,
         challenge: u64,
     ) -> crate::Result<Vec<u8>> {
+        // `SendPathChallenge` (`SSU2Session.cpp:3513`): путь ещё не
+        // подтверждён, поэтому i2pd урезает `m_MaxPayloadSize` до
+        // минимального MTU (`AdjustMaxPayloadSize (SSU2_MIN_PACKET_SIZE)`)
+        // и окно до `SSU2_MIN_WINDOW_SIZE`. Запоминаем прежний размер,
+        // чтобы вернуть его по подтверждённому `Path Response`
+        // (коммит `4bf3dbf1`).
+        self.max_payload_before_challenge
+            .get_or_insert(self.params.max_payload);
+        self.params.max_payload =
+            policy.max_payload_size(self.params.ipv6, policy.min_packet_size());
+        self.send.reset_window_to_min();
         let ack = self.receive.to_ack_block(policy.ack_limits());
         let roll = padding_roll(ctx.rng, policy);
         let payload = ssu2_send::path_challenge(

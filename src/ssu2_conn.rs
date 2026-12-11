@@ -623,6 +623,7 @@ impl Ssu2Connection {
                 local_intro_key: self.params.local_intro_key,
                 remote_intro_key: self.params.remote_intro_key,
                 max_payload: self.params.max_payload,
+                ipv6: self.params.config.ipv6,
                 testing: self.params.testing,
                 sync_clock_from_peers: self.params.sync_clock_from_peers,
             },

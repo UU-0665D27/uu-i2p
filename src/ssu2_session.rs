@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::ssu2_ack::{AckLimits, Ssu2AckBlock};
-use crate::ssu2_policy::Ssu2CongestionPolicy;
+use crate::ssu2_policy::{SSU2_MIN_WINDOW_SIZE, Ssu2CongestionPolicy};
 
 // --- приём ---------------------------------------------------------------
 
@@ -179,6 +179,16 @@ impl SendState {
     #[must_use]
     pub const fn window(&self) -> usize {
         self.window
+    }
+
+    /// Урезает окно до `SSU2_MIN_WINDOW_SIZE` (`m_WindowSize =
+    /// SSU2_MIN_WINDOW_SIZE` в `SendPathChallenge`, `SSU2Session.cpp:3516`).
+    ///
+    /// i2pd ставит константу, а не `policy.min_window_size()`, поэтому и
+    /// здесь константа. После подтверждения пути окно не
+    /// восстанавливается — дальше его растит congestion control.
+    pub const fn reset_window_to_min(&mut self) {
+        self.window = SSU2_MIN_WINDOW_SIZE;
     }
 
     /// Число неподтверждённых пакетов.

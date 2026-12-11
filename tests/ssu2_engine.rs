@@ -22,7 +22,7 @@ use uu_i2p::{
     },
     ssu2_header::{ConnectionId, ShortHeader, Ssu2MessageType},
     ssu2_lifecycle::Ssu2SessionState,
-    ssu2_policy::{DateTimeAction, I2pdCongestionPolicy, I2pdPolicy},
+    ssu2_policy::{DateTimeAction, I2pdCongestionPolicy, I2pdPolicy, Ssu2Policy},
 };
 
 const INTRO: [u8; 32] = [0x11; 32];
@@ -54,6 +54,7 @@ fn params() -> DataSessionParams {
         local_intro_key: INTRO,
         remote_intro_key: [0x22; 32],
         max_payload: MAX_PAYLOAD,
+        ipv6: false,
         testing: false,
         sync_clock_from_peers: false,
     }
@@ -504,6 +505,7 @@ fn side(role: DataSessionRole, source: ConnectionId, dest: ConnectionId) -> Ssu2
             local_intro_key: local,
             remote_intro_key: remote,
             max_payload: MAX_PAYLOAD,
+            ipv6: false,
             testing: false,
             sync_clock_from_peers: false,
         },
@@ -689,9 +691,18 @@ fn path_challenge_and_response_roundtrip() {
         now_micros: 1,
         rng: &mut rng,
     };
+    let before = alice.max_payload();
     let packet = alice
         .send_path_challenge(&I2pdPolicy, &mut ctx, &address, challenge)
         .expect("challenge");
+    // `SendPathChallenge`: `AdjustMaxPayloadSize (SSU2_MIN_PACKET_SIZE)` —
+    // на время проверки пути MTU считается минимальным (1280), поэтому
+    // payload сжимается до 1220 (IPv4) / 1200 (IPv6) (`SSU2Session.cpp:3515`).
+    assert_eq!(
+        alice.max_payload(),
+        I2pdPolicy.max_payload_size(false, I2pdPolicy.min_packet_size())
+    );
+    assert_eq!(alice.send().window(), 16, "окно урезано до минимума");
     let mut wire = packet;
     let report = bob
         .recv(
@@ -720,6 +731,62 @@ fn path_challenge_and_response_roundtrip() {
         .expect("recv");
     assert!(report.path_response_accepted);
     assert!(alice.path_validated());
+    // `4bf3dbf1`: после подтверждённого `Path Response` i2pd возвращает
+    // `m_MaxPayloadSize` к обычному (`AdjustMaxPayloadSize ()`).
+    assert_eq!(
+        alice.max_payload(),
+        before,
+        "max payload восстанавливается после подтверждения пути"
+    );
+}
+
+#[test]
+fn path_response_with_wrong_challenge_keeps_reduced_max_payload() {
+    // Чужой `Path Response` не подтверждает путь: i2pd не зовёт
+    // `AdjustMaxPayloadSize ()` (`SSU2Session.cpp:1995-2001`), значит
+    // урезанный размер и endpoint сохраняются.
+    let (mut alice, mut bob) = pair();
+    let address = AddressBlock {
+        port: 12345,
+        ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+    };
+    let challenge = 0x0102_0304_0506_0708u64;
+    let mut rng = Rolls(0);
+    let mut ctx = SendContext {
+        now: Duration::from_secs(1),
+        now_ms: 1000,
+        now_micros: 1,
+        rng: &mut rng,
+    };
+    alice
+        .send_path_challenge(&I2pdPolicy, &mut ctx, &address, challenge)
+        .expect("challenge");
+    let reduced = alice.max_payload();
+    assert_eq!(
+        reduced,
+        I2pdPolicy.max_payload_size(false, I2pdPolicy.min_packet_size())
+    );
+
+    // Bob шлёт свой `Path Response` — challenge не совпадает с нашим.
+    let mut wire = bob
+        .send_path_response(&I2pdPolicy, &mut ctx, &address, b"other!!!")
+        .expect("response");
+    let report = alice
+        .recv(
+            &mut wire,
+            &I2pdPolicy,
+            &I2pdCongestionPolicy,
+            Duration::from_secs(1),
+            NOW_SECS,
+        )
+        .expect("recv");
+    assert!(!report.path_response_accepted);
+    assert!(!alice.path_validated());
+    assert_eq!(
+        alice.max_payload(),
+        reduced,
+        "без совпавшего ответа размер не восстанавливается"
+    );
 }
 
 #[test]

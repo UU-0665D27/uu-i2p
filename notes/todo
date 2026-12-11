@@ -2167,6 +2167,32 @@ i2pd-форматом байт в байт (одна пустая строка �
 все проходят, каталог очищен; прогон — 766 997 исполнений,
 артефактов нет.
 
+41. **SSU2: восстановление `max payload` после `Path Response` (`4bf3dbf1`).**
+
+`SendPathChallenge` урезает `m_MaxPayloadSize` до минимального MTU
+(`AdjustMaxPayloadSize (SSU2_MIN_PACKET_SIZE)`, 1280) и окно до
+`SSU2_MIN_WINDOW_SIZE`; до `4bf3dbf1` это оставалось навсегда. Теперь
+подтверждённый `Path Response` зовёт `AdjustMaxPayloadSize ()` и
+возвращает размер пакета (окно — нет, его растит congestion control).
+
+У нас: `DataSessionParams::ipv6`, `Ssu2DataSession::max_payload_before_challenge`
+(запоминаем при первом челлендже, пока путь не подтверждён),
+`SendState::reset_window_to_min`, восстановление в
+`apply_event`/`PathResponse` при совпавшем challenge. Тесты —
+`tests/ssu2_engine.rs::{path_challenge_and_response_roundtrip,
+path_response_with_wrong_challenge_keeps_reduced_max_payload}`.
+Заодно уточнено в `src/ssu2_policy.rs`, что `SSU2_MIN_PACKET_SIZE`
+42. **Garlic: запрет вложенного garlic-clove'а (`5ab332dd`).**
+
+i2pd: `HandleCloveI2NPMessage` сразу отбрасывает clove с типом
+`eI2NPGarlic` (`RouterContext.cpp:1274`), иначе получается рекурсивная
+обработка garlic-сообщения. У нас `process_local_clove` раньше звал
+`handle_garlic` рекурсивно и пытался вернуть ответ наружу (чего
+`RouterContext` сделать не может) — теперь `warn!` и `Ok(())`, как
+`return false` в i2pd. Тест —
+`tests/router_context.rs::handle_garlic_rejects_nested_garlic_clove`
+(под старым кодом мусорный вложенный garlic дал бы `Err`).
+
 ## Грепы следующей итерации
 
 ```sh
@@ -2730,6 +2756,12 @@ Basic-авторизация; разбор ответов; успех/отказ
 # NumericRange: где ещё остались насыщающие конверсии
 grep -rn "unwrap_or(u16::MAX)\|unwrap_or(u32::MAX)\|unwrap_or(u8::MAX)\|unwrap_or(usize::MAX)" src | head -40
 grep -rn "narrow_usize\|numeric::narrow" src | head -40
+# вложенный garlic (итерация 42)
+grep -n "eI2NPGarlic) return false" -B4 -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "nested garlic" -B8 -A8 src/router_context.rs tests/router_context.rs
+# SSU2 path response: восстановление max payload (итерация 41)
+grep -n "AdjustMaxPayloadSize" -B4 -A20 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
+grep -n "max_payload_before_challenge\\|reset_window_to_min\\|max_payload_size" -A6 src/ssu2_engine.rs src/ssu2_session.rs
 # reseed.proxy: валидация хоста (итерация 40)
 grep -n "URL::parse" -A80 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/HTTP.cpp | head -100
 grep -n "resolver.resolve (proxyUrl.host\|verb::connect" -B4 -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Reseed.cpp

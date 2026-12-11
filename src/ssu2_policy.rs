@@ -43,7 +43,13 @@ use crate::{
 
 /// Максимальный размер UDP-пакета SSU2.
 pub const SSU2_MAX_PACKET_SIZE: usize = 1500;
-/// Минимальный размер UDP-пакета SSU2 (для padding'а).
+/// Минимальный MTU пути SSU2 (`SSU2_MIN_PACKET_SIZE` в
+/// `SSU2Session.h:40`), к которому i2pd урезает MTU на время `Path
+/// Challenge` (`AdjustMaxPayloadSize (SSU2_MIN_PACKET_SIZE)`).
+///
+/// Не путать с [`crate::ssu2_header::SSU2_MIN_PACKET_SIZE`] (40 байт) —
+/// это минимальная длина пакета, которую умеет разобрать
+/// `decode_header`.
 pub const SSU2_MIN_PACKET_SIZE: usize = 1280;
 /// Размер IPv4-заголовка.
 pub const SSU2_IPV4_HEADER_SIZE: usize = 20;
