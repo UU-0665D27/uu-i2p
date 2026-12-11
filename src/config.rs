@@ -210,6 +210,7 @@ pub struct RouterConfig {
     caps: RouterInfoCaps,
     is_floodfill: bool,
     allow_reserved_advertise: bool,
+    zombies: f64,
 }
 
 impl RouterConfig {
@@ -294,6 +295,16 @@ impl RouterConfig {
     #[must_use]
     pub const fn allow_reserved_advertise(&self) -> bool {
         self.allow_reserved_advertise
+    }
+
+    /// `limits.zombies` — минимальный процент успешных сборок туннелей
+    /// (`Config.cpp:104`).
+    ///
+    /// Ниже него `NetDb::SaveUpdated` считает сеть «зомби» и не даёт
+    /// недостижимым RI истекать (`NetDb.cpp:658-660`).
+    #[must_use]
+    pub const fn zombies(&self) -> f64 {
+        self.zombies
     }
 
     /// Собирает и подписывает собственный `RouterInfo`.
@@ -405,6 +416,7 @@ pub struct RouterConfigBuilder {
     caps: Option<RouterInfoCaps>,
     is_floodfill: bool,
     allow_reserved_advertise: bool,
+    zombies: f64,
 }
 
 impl std::fmt::Debug for RouterConfigBuilder {
@@ -431,6 +443,7 @@ impl std::fmt::Debug for RouterConfigBuilder {
             .field("caps", &self.caps)
             .field("is_floodfill", &self.is_floodfill)
             .field("allow_reserved_advertise", &self.allow_reserved_advertise)
+            .field("zombies", &self.zombies)
             .finish()
     }
 }
@@ -561,6 +574,17 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// `limits.zombies` — минимальный процент успешных сборок туннелей.
+    ///
+    /// По умолчанию `0` (как `Config.cpp:104`): сеть никогда не
+    /// считается «зомби». Отрицательное значение i2pd тоже принимает —
+    /// тогда условие не выполняется никогда.
+    #[must_use]
+    pub const fn zombies(mut self, zombies: f64) -> Self {
+        self.zombies = zombies;
+        self
+    }
+
     /// Валидирует и собирает [`RouterConfig`].
     ///
     /// # Errors
@@ -663,6 +687,7 @@ impl RouterConfigBuilder {
             caps: self.caps.unwrap_or_else(|| RouterInfoCaps::parse(b"L")),
             is_floodfill: self.is_floodfill,
             allow_reserved_advertise: self.allow_reserved_advertise,
+            zombies: self.zombies,
         })
     }
 }

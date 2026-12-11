@@ -97,6 +97,12 @@ pub const TUNNEL_RECREATION_THRESHOLD: u64 = 90;
 /// Незавершённое построение бросается через 30 секунд
 /// (`TUNNEL_CREATION_TIMEOUT`).
 pub const TUNNEL_CREATION_TIMEOUT: u64 = 30;
+/// Сглаживающая константа EWMA доли успешных сборок
+/// (`TCSR_SMOOTHING_CONSTANT`, `Tunnel.h:59`).
+pub const TCSR_SMOOTHING_CONSTANT: f64 = 0.0005;
+/// Начальное значение доли успешных сборок (`TCSR_START_VALUE`,
+/// `Tunnel.h:60`), то есть 10%.
+pub const TCSR_START_VALUE: f64 = 0.1;
 
 /// Направление туннеля.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -518,6 +524,117 @@ struct PooledOutbound {
     latency_us: Option<u32>,
 }
 
+/// Доля успешных сборок туннелей (`Tunnels::m_TunnelCreationSuccessRate`
+/// в i2pd) — глобальная в i2pd, у нас на пул: собственный пул у
+/// роутера пока один.
+///
+/// Учитывается **только построение** (ответ на build-запрос), а не
+/// последующие `TunnelTest`: i2pd вызывает `SuccesiveTunnelCreation`/
+/// `FailedTunnelCreation` из `Tunnels::ManagePendingTunnels`
+/// (`Tunnel.cpp:842-896`), пока туннель ещё «pending».
+///
+/// ## Отличие от i2pd
+///
+/// Счётчики — `u64`, а не `int`. На наблюдаемом поведении это не
+/// сказывается (i2pd переполняет `int` после 2^31 сборок), но Rust
+/// не должен повторять UB.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TunnelCreationStats {
+    total_success: u64,
+    total_failed: u64,
+    rate: f64,
+    attempts: u64,
+}
+
+impl Default for TunnelCreationStats {
+    fn default() -> Self {
+        Self {
+            total_success: 0,
+            total_failed: 0,
+            rate: TCSR_START_VALUE,
+            attempts: 0,
+        }
+    }
+}
+
+impl TunnelCreationStats {
+    /// Сколько сборок завершилось успешно (`m_TotalNumSuccesiveTunnelCreations`).
+    #[must_use]
+    pub const fn total_success(&self) -> u64 {
+        self.total_success
+    }
+
+    /// Сколько сборок завершилось провалом (`m_TotalNumFailedTunnelCreations`).
+    #[must_use]
+    pub const fn total_failed(&self) -> u64 {
+        self.total_failed
+    }
+
+    /// Точная доля успеха в процентах
+    /// (`GetPreciseTunnelCreationSuccessRate`).
+    #[must_use]
+    pub fn precise_success_rate_percent(&self) -> f64 {
+        self.rate * 100.0
+    }
+
+    /// Округлённая доля успеха в процентах
+    /// (`GetTunnelCreationSuccessRate`).
+    ///
+    /// i2pd: `std::round(m_TunnelCreationSuccessRate * 100)`.
+    #[must_use]
+    pub fn success_rate_percent(&self) -> u32 {
+        let percent = (self.rate * 100.0).round();
+        if percent <= 0.0 {
+            0
+        } else if percent >= 100.0 {
+            100
+        } else {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            // значение уже округлено и лежит в 0..100.
+            {
+                percent as u32
+            }
+        }
+    }
+
+    /// Доля по «обычному среднему»: успех * 100 / все
+    /// (`GetTotalTunnelCreationSuccessRate`).
+    #[must_use]
+    pub fn total_success_rate_percent(&self) -> u32 {
+        let total = self.total_success.saturating_add(self.total_failed);
+        let percent = self
+            .total_success
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0);
+        u32::try_from(percent).unwrap_or(u32::MAX)
+    }
+
+    /// Успешное построение (`SuccesiveTunnelCreation`).
+    pub fn record_success(&mut self) {
+        self.total_success = self.total_success.saturating_add(1);
+        self.update(1.0);
+    }
+
+    /// Провал построения (`FailedTunnelCreation`).
+    pub fn record_failure(&mut self) {
+        self.total_failed = self.total_failed.saturating_add(1);
+        self.update(0.0);
+    }
+
+    /// `alpha = C + (1 - C) / ++attempts`, затем
+    /// `rate = alpha * target + (1 - alpha) * rate`.
+    fn update(&mut self, target: f64) {
+        self.attempts = self.attempts.saturating_add(1);
+        #[allow(clippy::cast_precision_loss)]
+        // Как и `int → double` в i2pd: выше 2^53 попыток double теряет
+        // точность, но это недостижимо и не меняет поведение.
+        let attempts = self.attempts as f64;
+        let alpha = TCSR_SMOOTHING_CONSTANT + (1.0 - TCSR_SMOOTHING_CONSTANT) / attempts;
+        self.rate = alpha.mul_add(target, (1.0 - alpha) * self.rate);
+    }
+}
+
 /// Пул собственных туннелей.
 #[derive(Debug)]
 pub struct TunnelPool {
@@ -535,6 +652,8 @@ pub struct TunnelPool {
     /// i2pd `m_Tests` (`TunnelPool.h`): любой неподтверждённый тест к
     /// следующему `ManageTunnels` считается провалом.
     tests: HashMap<u32, (TunnelKey, TunnelKey)>,
+    /// Доля успешных сборок (`Tunnels::m_TunnelCreationSuccessRate`).
+    creation_stats: TunnelCreationStats,
 }
 
 impl TunnelPool {
@@ -553,7 +672,22 @@ impl TunnelPool {
             rng,
             next_manage_at: 0,
             tests: HashMap::new(),
+            creation_stats: TunnelCreationStats::default(),
         }
+    }
+
+    /// Доля успешных сборок этого пула
+    /// (`Tunnels::m_TunnelCreationSuccessRate`).
+    #[must_use]
+    pub const fn creation_stats(&self) -> &TunnelCreationStats {
+        &self.creation_stats
+    }
+
+    /// Точная доля успеха в процентах
+    /// (`GetPreciseTunnelCreationSuccessRate`).
+    #[must_use]
+    pub fn precise_tunnel_creation_success_rate(&self) -> f64 {
+        self.creation_stats.precise_success_rate_percent()
     }
 
     /// Конфигурация пула.
@@ -990,11 +1124,13 @@ impl TunnelPool {
         else {
             return Ok(TunnelReplyOutcome::Unknown);
         };
-        Ok(finish_reply(
+        let outcome = finish_reply(
             &mut tunnel.state,
             tunnel.key,
             tunnel.tunnel.process_reply(body),
-        ))
+        );
+        self.record_creation_outcome(outcome);
+        Ok(outcome)
     }
 
     /// Ответ на build-запрос **исходящего** туннеля
@@ -1015,11 +1151,24 @@ impl TunnelPool {
         else {
             return Ok(TunnelReplyOutcome::Unknown);
         };
-        Ok(finish_reply(
+        let outcome = finish_reply(
             &mut tunnel.state,
             tunnel.key,
             tunnel.tunnel.process_reply(body),
-        ))
+        );
+        self.record_creation_outcome(outcome);
+        Ok(outcome)
+    }
+
+    /// Учитывает итог построения в доле успеха.
+    ///
+    /// Промах по `msg_id` (`Unknown`) — не наша сборка, не считаем.
+    fn record_creation_outcome(&mut self, outcome: TunnelReplyOutcome) {
+        match outcome {
+            TunnelReplyOutcome::Established(_) => self.creation_stats.record_success(),
+            TunnelReplyOutcome::Failed(_) => self.creation_stats.record_failure(),
+            TunnelReplyOutcome::Unknown => {}
+        }
     }
 
     /// Убирает проваленные и истёкшие туннели.
@@ -1028,8 +1177,16 @@ impl TunnelPool {
     /// осталось меньше [`TUNNEL_EXPIRATION_THRESHOLD`].
     pub fn expire(&mut self, now_secs: u64) -> Vec<TunnelKey> {
         let mut expired = Vec::new();
+        let stats = &mut self.creation_stats;
         self.inbound.retain_mut(|t| {
             if is_dead(t.state, t.created_at, now_secs) {
+                // `Tunnels::ManagePendingTunnels` (`Tunnel.cpp:849-872`):
+                // ожидающий туннель, не дождавшийся ответа, — провал
+                // сборки. Провалы по ответу уже учтены в
+                // `record_creation_outcome`.
+                if t.state == TunnelState::Pending {
+                    stats.record_failure();
+                }
                 expired.push(t.key);
                 false
             } else {
@@ -1039,6 +1196,9 @@ impl TunnelPool {
         });
         self.outbound.retain_mut(|t| {
             if is_dead(t.state, t.created_at, now_secs) {
+                if t.state == TunnelState::Pending {
+                    stats.record_failure();
+                }
                 expired.push(t.key);
                 false
             } else {

@@ -215,6 +215,7 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
         .ntcp2_keys(static_keys, ntcp2_keys.iv())
         .net_id(config.net_id)
         .floodfill(config.floodfill)
+        .zombies(config.zombies)
         .allow_reserved_advertise(config.allow_reserved_advertise());
     if let (Some(socket), Some(ssu2)) = (&ssu2_socket, &ssu2_keys) {
         let addr = socket.local_addr()?;

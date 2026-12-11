@@ -8,7 +8,8 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
     use uu_i2p::{
         BuildHandling, BuildNext, HopRequest, I2PX25519Keys, I2npMessage, I2npMessageType,
-        IdentHash, RouterPeer, ShortTunnelBuildBody, TunnelBuildRequest, TunnelDirection,
+        IdentHash, RouterPeer, ShortTunnelBuildBody, TCSR_SMOOTHING_CONSTANT,
+        TUNNEL_CREATION_TIMEOUT, TunnelBuildRequest, TunnelCreationStats, TunnelDirection,
         TunnelKey, TunnelParticipation, TunnelPeerSelector, TunnelPool, TunnelPoolConfig,
         TunnelReplyOutcome, TunnelState,
         tunnel_config::TunnelHopConfig,
@@ -490,5 +491,66 @@ mod tests {
 
         // 661 с: истёк.
         assert_eq!(pool.expire(NOW + 661), vec![key]);
+    }
+
+    /// EWMA доли успеха повторяет `Tunnels::SuccesiveTunnelCreation`/
+    /// `FailedTunnelCreation` (`Tunnel.h:294-311`).
+    #[test]
+    fn creation_stats_follow_i2pd_ewma() {
+        let mut stats = TunnelCreationStats::default();
+        assert!((stats.precise_success_rate_percent() - 10.0).abs() < 1e-12);
+        assert_eq!(stats.total_success_rate_percent(), 0);
+        assert_eq!(stats.success_rate_percent(), 10);
+
+        // Первая попытка: alpha = C + (1 - C) / 1 = 1.
+        stats.record_success();
+        assert!((stats.precise_success_rate_percent() - 100.0).abs() < 1e-12);
+        assert_eq!(stats.total_success(), 1);
+        assert_eq!(stats.total_success_rate_percent(), 100);
+
+        // Вторая: alpha = 0.0005 + 0.9995 / 2 = 0.50025,
+        // rate = 0.50025 * 0 + 0.49975 * 1.
+        stats.record_failure();
+        let expected =
+            (1.0 - (TCSR_SMOOTHING_CONSTANT + (1.0 - TCSR_SMOOTHING_CONSTANT) / 2.0)) * 100.0;
+        assert!((stats.precise_success_rate_percent() - expected).abs() < 1e-9);
+        assert_eq!(stats.total_success(), 1);
+        assert_eq!(stats.total_failed(), 1);
+        assert_eq!(stats.total_success_rate_percent(), 50);
+        // std::round(49.975) == 50.
+        assert_eq!(stats.success_rate_percent(), 50);
+    }
+
+    /// Успех считается ровно один раз — при ответе на build-запрос;
+    /// ожидающий таймаут — провал; обычное истечение установленного
+    /// туннеля счётчики не трогает.
+    #[test]
+    fn pool_counts_build_outcomes_once() {
+        let config = TunnelPoolConfig::new(1, 1, 1, 1, 0, 0);
+        let mut pool = pool(config, 7);
+        let mut fakes = Fakes::new(4, NOW);
+        let selector = fakes.selector();
+
+        let requests = pool.create_tunnels(NOW, &selector);
+        assert_eq!(requests.len(), 1);
+        let key = establish(&mut pool, &mut fakes, &requests[0]);
+        assert_eq!(pool.creation_stats().total_success(), 1);
+        assert_eq!(pool.creation_stats().total_failed(), 0);
+        assert!((pool.precise_tunnel_creation_success_rate() - 100.0).abs() < 1e-12);
+
+        // Истечение установленного туннеля — не провал сборки.
+        assert_eq!(pool.expire(NOW + 661), vec![key]);
+        assert_eq!(pool.creation_stats().total_success(), 1);
+        assert_eq!(pool.creation_stats().total_failed(), 0);
+
+        // Новый pending-туннель не дождался ответа — провал.
+        let requests = pool.create_tunnels(NOW + 661, &selector);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            pool.expire(NOW + 661 + TUNNEL_CREATION_TIMEOUT + 1).len(),
+            1
+        );
+        assert_eq!(pool.creation_stats().total_success(), 1);
+        assert_eq!(pool.creation_stats().total_failed(), 1);
     }
 }

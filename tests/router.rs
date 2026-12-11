@@ -2282,3 +2282,80 @@ async fn tick_marks_expired_router_infos_unreachable() {
         "при 91 роутере i2pd истекает два и останавливается на 90"
     );
 }
+
+/// `limits.zombies`: пока точная доля успешных сборок туннелей ниже
+/// порога, уже помеченные недостижимыми RI «оживают»
+/// (`NetDb.cpp:658-660`, `isLowRate`).
+#[tokio::test]
+async fn zombies_threshold_revives_unreachable_router_infos() {
+    async fn unreachable_after_tick(zombies: f64) -> (Option<bool>, Option<bool>) {
+        let clock = FakeClock::new(NOW_MS);
+        let keys = I2PPrivateKeys::generate_default().expect("keys");
+        let ntcp2 = I2PX25519Keys::generate();
+        let config = RouterConfig::builder()
+            .keys(keys)
+            .ntcp2_keys(ntcp2, [0x42; 16])
+            .listen_unpublished("127.0.0.1:0".parse().unwrap())
+            .zombies(zombies)
+            .build()
+            .expect("config");
+        let mut ctx = RouterContext::new(config).expect("ctx");
+        // Свежие RI: истекать должны только два помеченных вручную,
+        // иначе `total - deleted < 90` само снимало бы флаг
+        // (`NetDb.cpp:687`) и тест зависел бы от порядка обхода.
+        let mut idents = Vec::new();
+        for _ in 0..NETDB_MIN_ROUTERS {
+            let keys = I2PPrivateKeys::generate_default().expect("keys");
+            let body = RouterInfo::builder()
+                .timestamp(real_now_ms())
+                .caps(RouterInfoCaps::parse(b"R"))
+                .version(970)
+                .net_id(2)
+                .add_address(I2PAddress::ssu2_published(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                    1234,
+                    I2PTag::from_array([0x11; 32]),
+                    I2PTag::from_array([0x22; 32]),
+                ))
+                .build();
+            let ri = FullRouterInfo::from_keys(&keys, body).expect("ri");
+            idents.push(*ri.ident_hash());
+            ctx.netdb_mut().insert(ri);
+        }
+        let marked = [idents[0], idents[1]];
+        for ident in &marked {
+            assert!(ctx.netdb_mut().set_unreachable(ident, true));
+        }
+
+        let mut router = Router::new(ctx).with_clock(Box::new(clock.clone()));
+        // Десять соединений: иначе `isOffline` сам «оживил» бы всех
+        // (`NetDb.cpp:662`), и вклад `limits.zombies` был бы не виден.
+        for k in 0..10u8 {
+            router
+                .handle_event(
+                    Transport::Ssu2,
+                    TransportEvent::Established {
+                        ident: IdentHash::from_array([0xF0u8.wrapping_add(k); 32]),
+                    },
+                )
+                .await
+                .expect("established");
+        }
+
+        clock.advance(2 * 60 * 60 * 1000);
+        router.tick().await.expect("tick");
+        (
+            router.context().netdb().unreachable(&marked[0]),
+            router.context().netdb().unreachable(&marked[1]),
+        )
+    }
+
+    // Без пула доля — начальные 10% (`TCSR_START_VALUE`), поэтому
+    // порог 50% делает сеть «зомби».
+    assert_eq!(
+        unreachable_after_tick(50.0).await,
+        (Some(false), Some(false))
+    );
+    // Порог 0 — условие выключено, флаг остаётся.
+    assert_eq!(unreachable_after_tick(0.0).await, (Some(true), Some(true)));
+}

@@ -16,6 +16,7 @@
 //! - рекламируемый адрес всегда того семейства, которое включено;
 //! - `persist.netdbinterval` всегда в 15..1800 с и равен clamp'у
 //!   исходного значения (`NetDb::Start`);
+//! - `limits.zombies` всегда конечен, иначе `resolve` его отвергает;
 //! - повторный разбор того же текста даёт тот же результат
 //!   (детерминизм, нет скрытого глобального состояния).
 
@@ -34,6 +35,7 @@ fn check(text: &str) {
     let ntcp2_version = settings.ntcp2.version;
     let raw_interval = settings.persist.netdbinterval;
     let raw_exploratory = settings.exploratory;
+    let raw_zombies = settings.limits.zombies;
     let Ok(config) = settings.resolve() else {
         return;
     };
@@ -42,6 +44,12 @@ fn check(text: &str) {
     assert_eq!(ntcp2_version, conf::SUPPORTED_PROTOCOL_VERSION);
     assert!(config.ipv4 || config.ipv6);
     assert!(config.ssu2.enabled || config.ntcp2.enabled);
+    // `limits.zombies` сравнивается с долей успеха: `nan`/`inf` не
+    // должны проходить `resolve` (осознанное отличие от boost).
+    assert!(config.zombies.is_finite(), "zombies обязан быть конечным");
+    if raw_zombies.is_finite() {
+        assert_eq!(config.zombies, raw_zombies);
+    }
 
     // `NetDb::Start` (`NetDb.cpp:87-91`): clamp 15..1800 с.
     let min = i32::try_from(conf::MIN_NETDB_INTERVAL_SECS).expect("минимум в i32");

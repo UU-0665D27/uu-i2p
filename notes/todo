@@ -2214,7 +2214,8 @@ i2pd: `HandleCloveI2NPMessage` сразу отбрасывает clove с тип
   `AdjustMaxPayloadSize` от локального адреса, сейчас 1500 всегда).
 - `e83c2b92`, `5ab332dd`, `4bf3dbf1` — реализованы (итерации 42–44).
   `2c218561` (Profiling stan: длительность сессий по транспортам),
-  `dfe1ddd7` — по-прежнему отложены: профилей/`limits.zombies` ещё нет.
+  `dfe1ddd7` — по-прежнему отложены: стора профилей ещё нет
+  (`limits.zombies` уже считается — итерация 45).
 
 44. **Фаззер state machine SSU2 data-сессии (`Ssu2Session`).**
 
@@ -2818,4 +2819,57 @@ grep -n "NETDB_NUM_FLOODFILLS_THRESHOLD\|IsReal" -B4 -A8 /home/u_uu/Documents/o/
 # reseed.proxy (итерация 38) — что сверять при доработках
 grep -n "proxyUrl\|Socks5Handshake\|CreateBasicAuthorizationString" -A8 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Reseed.cpp
 grep -n "fn parse_proxy\|fn http_connect\|fn socks5_connect" -A30 src/reseed_proxy.rs
+```
+
+
+# Итерация 2026-12-11 (45): `limits.zombies` и доля успешных сборок
+
+45. **`limits.zombies` / `GetPreciseTunnelCreationSuccessRate`.**
+
+До этого `ExpirationFacts::is_low_rate` был всегда `false`, а
+`RouterConfig` не знал `limits.zombies`: сеть «зомби» не распознавалась,
+и недостижимые RI не «оживали» (`NetDb.cpp:658-660`).
+
+- `src/tunnel_pool.rs` — [`TunnelCreationStats`]: `TCSR_START_VALUE`
+  (0.1 — начальные 10%), `TCSR_SMOOTHING_CONSTANT` (0.0005),
+  `alpha = C + (1 - C) / ++attempts`, затем
+  `rate = alpha * target + (1 - alpha) * rate` (1 для успеха, 0 для
+  провала). Геттеры: точная доля в процентах, округлённая
+  (`std::round`, как `GetTunnelCreationSuccessRate`), «обычное среднее»
+  (`GetTotalTunnelCreationSuccessRate`), счётчики.
+- Учёт ровно как `Tunnels::ManagePendingTunnels` (`Tunnel.cpp:842-896`):
+  успех/провал ответа на build-запрос — в `handle_inbound_reply`/
+  `handle_outbound_reply`; `Pending`, не дождавшийся ответа, — в
+  `expire`. Установленный туннель, истёкший или проваливший
+  `TunnelTest`, счётчики не трогает — это не провал **сборки**.
+- `RouterConfig`/`RouterConfigBuilder::zombies` (`f64`, по умолчанию 0),
+  `[limits] zombies` в `src/bin/common/conf.rs` и `i2pd.conf`.
+  Не конечное значение (`nan`/`inf`) — `Error::Invalid`: иначе
+  сравнение `rate < zombies` всегда ложно/истинно. У i2pd boost молча
+  пропускает `nan` — осознанное отличие.
+- `Router::expire_netdb` считает
+  `is_low_rate = precise_rate < zombies`; без пула доля — начальные 10%,
+  как у i2pd до первой сборки.
+
+Тесты: `tests/tunnel_pool.rs` (+2: EWMA после успеха/провала, счёт
+ровно один раз — ответ, таймаут, обычное истечение),
+`tests/router.rs` (+1: порог 50% «оживляет» помеченные RI при 10
+соединениях, чтобы `isOffline` не влиял; порог 0 — флаг остаётся),
+`tests/conf.rs` (+3 проверки: дефолт, разбор `12.5`, `nan` → `Invalid`).
+
+Не сделано: `checkIsReal` в `GetRandomRouter`/
+`GetHighBandwidthRandomRouter`/`GetExploratoryNonFloodfill`
+(`NetDb.cpp:1182/1227/1383`) — нужен стор профилей; вывод доли в
+HTTP/webconsole (`GetTunnelCreationSuccessRate`) — webconsole ещё нет.
+
+## Грепы следующей итерации
+
+```sh
+grep -n "TCSR_START_VALUE\|record_success\|record_failure\|precise_tunnel_creation_success_rate" -A10 src/tunnel_pool.rs
+grep -n "zombies\|is_low_rate" -A8 src/router.rs src/config.rs src/netdb.rs src/bin/common/conf.rs
+grep -n "checkIsReal\|GetProfile()->IsReal" -B6 -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "class RouterProfile\|IsBad\|IsReal\|IsUnreachable" -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Profiling.h
+grep -n "UpdateRouterProfile\|GetRouterProfile" -B4 -A14 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -n "is_bad\|is_real\|is_unreachable" -A10 src/profiling.rs
+grep -rn "TODO(profiles)" src | head -20
 ```

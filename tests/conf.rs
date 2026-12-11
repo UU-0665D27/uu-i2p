@@ -41,6 +41,9 @@ enabled = true
 published = true
 port = 0
 version = 2
+
+[limits]
+zombies = 12.5
 ";
 
 #[test]
@@ -69,6 +72,8 @@ fn empty_conf_matches_i2pd_defaults() {
     assert_eq!(config.ntcp2.port, 0);
     // `persist.netdbinterval` в i2pd по умолчанию 60 с.
     assert_eq!(config.netdb_interval, Duration::from_secs(60));
+    // `limits.zombies` по умолчанию 0 — порог выключен.
+    assert!((config.zombies - 0.0).abs() < f64::EPSILON);
     // Exploratory-пул: 2 хопа, 3 туннеля в каждую сторону.
     assert_eq!(
         config.exploratory,
@@ -116,6 +121,7 @@ fn parses_i2pd_style_file() {
     );
     assert!(!config.ssu2.published);
     assert!(config.ntcp2.published);
+    assert!((config.zombies - 12.5).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -192,6 +198,13 @@ fn rejects_bad_values() {
         error("loglevel = loud"),
         Error::Invalid {
             key: "loglevel",
+            ..
+        }
+    ));
+    assert!(matches!(
+        error("limits.zombies = nan"),
+        Error::Invalid {
+            key: "limits.zombies",
             ..
         }
     ));

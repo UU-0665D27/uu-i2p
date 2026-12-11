@@ -14,6 +14,8 @@
 //!   `logfile`, `loglevel`;
 //! - `[persist]`: `netdbinterval` (секунды, clamp 15..1800 —
 //!   `NetDb::Start`, `NetDb.cpp:87-91`);
+//! - `[limits]`: `zombies` — минимальный процент успешных сборок
+//!   туннелей (`Config.cpp:104`);
 //! - `[exploratory.inbound]`/`[exploratory.outbound]`: `length`,
 //!   `quantity` — exploratory-пул (`Config.cpp:333-337`, дефолты
 //!   2/2 хопа, 3/3 туннеля, разброс 0);
@@ -222,6 +224,8 @@ pub struct Settings {
     pub meshnets: MeshNets,
     /// Секция `[persist]`.
     pub persist: Persist,
+    /// Секция `[limits]`.
+    pub limits: Limits,
     /// Секция `[exploratory]`.
     pub exploratory: Exploratory,
     /// Секция `[ssu2]`.
@@ -250,6 +254,7 @@ impl Default for Settings {
             reseed: Reseed::default(),
             meshnets: MeshNets::default(),
             persist: Persist::default(),
+            limits: Limits::default(),
             exploratory: Exploratory::default(),
             ssu2: Transport::default(),
             ntcp2: Transport::default(),
@@ -316,6 +321,8 @@ impl Settings {
             ));
         }
 
+        check_zombies(self.limits.zombies)?;
+
         let log = LogTarget::parse(self.log.trim())?;
         let logfile = if self.logfile.trim().is_empty() {
             None
@@ -379,6 +386,7 @@ impl Settings {
             logfile,
             log_level,
             netdb_interval: Duration::from_secs(netdb_secs),
+            zombies: self.limits.zombies,
             reseed,
             exploratory,
             ssu2: TransportConfig {
@@ -454,6 +462,37 @@ impl Default for Persist {
         Self {
             netdbinterval: i32::try_from(DEFAULT_NETDB_INTERVAL_SECS).unwrap_or(60),
         }
+    }
+}
+
+/// Секция `[limits]`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    /// `limits.zombies` — минимальный процент успешных сборок туннелей,
+    /// ниже которого netDb не даёт RI истекать (`Config.cpp:104`).
+    pub zombies: f64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { zombies: 0.0 }
+    }
+}
+
+/// `limits.zombies` участвует в сравнении `rate < zombies`; `NaN`
+/// сделал бы его всегда ложным, а `±∞` — всегда истинным, поэтому
+/// значение обязано быть конечным (в отличие от i2pd, где boost
+/// молча пропускает `nan`).
+fn check_zombies(zombies: f64) -> Result<(), Error> {
+    if zombies.is_finite() {
+        Ok(())
+    } else {
+        Err(Error::invalid(
+            "limits.zombies",
+            &zombies.to_string(),
+            "нужно конечное число",
+        ))
     }
 }
 
@@ -579,6 +618,8 @@ pub struct Config {
     /// Как часто сохранять netDb на диск (clamp 15..1800 с,
     /// `persist.netdbinterval`).
     pub netdb_interval: Duration,
+    /// `limits.zombies` — минимальный процент успешных сборок туннелей.
+    pub zombies: f64,
     /// Reseed (`reseed.*`).
     pub reseed: ReseedOptions,
     /// Exploratory-пул (`exploratory.*`).

@@ -537,11 +537,12 @@ impl NetDb {
     ///
     /// - профилей пиров нет, поэтому `HasProfile && IsUnreachable`
     ///   пропускается (`TODO(profiles)`);
-    /// - `limits.zombies`/`GetPreciseTunnelCreationSuccessRate` пока не
-    ///   считаются, caller передаёт [`ExpirationFacts::is_low_rate`]
-    ///   (`TODO(tunnels)`);
     /// - `transports.IsTrustedRouter` не реализован — множество
     ///   [`ExpirationFacts::trusted`] пустое (`TODO(transports)`).
+    ///
+    /// `limits.zombies` считается на стороне вызывающего
+    /// ([`crate::Router`]) из [`crate::tunnel_pool::TunnelCreationStats`]
+    /// и приходит в [`ExpirationFacts::is_low_rate`].
     ///
     /// `total`/`total_floodfills` считаются как в i2pd, где в
     /// `m_RouterInfos` всегда лежит свой RI (`NetDb::Start`,

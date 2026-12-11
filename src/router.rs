@@ -117,7 +117,7 @@ use crate::{
     tunnel_fragments::Delivery,
     tunnel_messages::{TunnelDataBody, TunnelGatewayBody, TunnelTestBody},
     tunnel_participating::{BuildHandling, BuildNext, TunnelGatewayAction, build_request_message},
-    tunnel_pool::{TunnelBuildRequest, TunnelReplyOutcome},
+    tunnel_pool::{TCSR_START_VALUE, TunnelBuildRequest, TunnelReplyOutcome},
 };
 
 // --- константы (значения — из i2pd) --------------------------------------
@@ -1758,10 +1758,10 @@ impl Router {
     /// перестают выбираться; [`Self::flush_netdb`] в том же тике
     /// удалит их файлы.
     ///
-    /// `is_low_rate` пока всегда `false` (`TODO(tunnels)`): точная
-    /// доля успешных сборок туннелей ниже `limits.zombies` появится
-    /// вместе со статистикой пулов. Доверенных роутеров нет
-    /// (`TODO(transports)`), поэтому множество пустое.
+    /// `is_low_rate` — точная доля успешных сборок туннелей ниже
+    /// `limits.zombies` (без пула — начальные 10%, как у i2pd до первой
+    /// сборки). Доверенных роутеров нет (`TODO(transports)`), поэтому
+    /// множество пустое.
     fn expire_netdb(&mut self) {
         // Timestamp RI сравнивается с системными часами
         // (`GetMillisecondsSinceEpoch` в `SaveUpdated`), а uptime — с
@@ -1775,13 +1775,22 @@ impl Router {
         let trusted = HashSet::new();
         let is_floodfill = self.context.own_ri().body().is_floodfill();
         let num_peers = connected.len();
+        // `NetDb::SaveUpdated` (`NetDb.cpp:658-660`): `isLowRate` —
+        // точная доля успешных сборок ниже `limits.zombies`. Без пула
+        // доля равна начальной `TCSR_START_VALUE` (10%), как у i2pd до
+        // первой сборки.
+        let success_rate = self.context.tunnel_pool().map_or(
+            TCSR_START_VALUE * 100.0,
+            crate::tunnel_pool::TunnelPool::precise_tunnel_creation_success_rate,
+        );
+        let is_low_rate = success_rate < self.context.config().zombies();
         let facts = ExpirationFacts {
             now_ms,
             uptime: Duration::from_millis(uptime_ms),
             own: &own,
             is_floodfill,
             num_peers,
-            is_low_rate: false,
+            is_low_rate,
             connected: &connected,
             trusted: &trusted,
         };

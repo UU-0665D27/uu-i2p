@@ -190,13 +190,13 @@ pub use tunnel_participating::{
 };
 pub use tunnel_peer_selector::NetDbPeerSelector;
 pub use tunnel_pool::{
-    HopRequest, InboundLease, RouterPeer, TUNNEL_CREATION_TIMEOUT, TUNNEL_EXPIRATION_THRESHOLD,
-    TUNNEL_EXPIRATION_TIMEOUT, TUNNEL_POOL_MANAGE_INTERVAL,
-    TUNNEL_POOL_MAX_INBOUND_TUNNELS_QUANTITY, TUNNEL_POOL_MAX_NUM_BUILD_REQUESTS,
-    TUNNEL_POOL_MAX_OUTBOUND_TUNNELS_QUANTITY, TUNNEL_POOL_TUNNEL_CREATED_RECENTLY_INTERVAL,
-    TUNNEL_RECREATION_THRESHOLD, TunnelBuildRequest, TunnelDirection, TunnelKey,
-    TunnelManageResult, TunnelPeerSelector, TunnelPool, TunnelPoolConfig, TunnelReplyOutcome,
-    TunnelState, TunnelTest, TunnelTransmit,
+    HopRequest, InboundLease, RouterPeer, TCSR_SMOOTHING_CONSTANT, TCSR_START_VALUE,
+    TUNNEL_CREATION_TIMEOUT, TUNNEL_EXPIRATION_THRESHOLD, TUNNEL_EXPIRATION_TIMEOUT,
+    TUNNEL_POOL_MANAGE_INTERVAL, TUNNEL_POOL_MAX_INBOUND_TUNNELS_QUANTITY,
+    TUNNEL_POOL_MAX_NUM_BUILD_REQUESTS, TUNNEL_POOL_MAX_OUTBOUND_TUNNELS_QUANTITY,
+    TUNNEL_POOL_TUNNEL_CREATED_RECENTLY_INTERVAL, TUNNEL_RECREATION_THRESHOLD, TunnelBuildRequest,
+    TunnelCreationStats, TunnelDirection, TunnelKey, TunnelManageResult, TunnelPeerSelector,
+    TunnelPool, TunnelPoolConfig, TunnelReplyOutcome, TunnelState, TunnelTest, TunnelTransmit,
 };
 pub use tunnel_reassembly::{
     FragmentReassembler, MAX_PARTIAL_MESSAGES, MAX_REASSEMBLED_MESSAGE_SIZE,
