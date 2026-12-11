@@ -30,12 +30,16 @@ use crate::{
     I2PTag,
     crypto::I2PX25519Keys,
     error::{I2PError, Result},
+    net_mtu::{self, InterfaceMtu, MTU_MAX, MTU_MIN, SystemInterfaceMtu},
     private_keys::I2PPrivateKeys,
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps, ri_caps},
     router_info_address::I2PAddress,
     signature::{CryptoKeyType, SigningKeyType},
 };
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 /// Версия протокола по умолчанию (`0.9.71` → `971`, как i2pd 3.0).
 pub const DEFAULT_VERSION: u32 = 971;
@@ -211,6 +215,12 @@ pub struct RouterConfig {
     is_floodfill: bool,
     allow_reserved_advertise: bool,
     zombies: f64,
+    /// `ssu2.mtu4` (`0` — автоопределение по локальному адресу).
+    ssu2_mtu4: u16,
+    /// `ssu2.mtu6` (`0` — автоопределение по локальному адресу).
+    ssu2_mtu6: u16,
+    /// Источник MTU интерфейса (i2pd `GetMTU`).
+    mtu_source: Arc<dyn InterfaceMtu>,
 }
 
 impl RouterConfig {
@@ -307,6 +317,69 @@ impl RouterConfig {
         self.zombies
     }
 
+    /// `ssu2.mtu4` — MTU SSU2 для IPv4 (`0` — автоопределение).
+    #[must_use]
+    pub const fn ssu2_mtu4(&self) -> u16 {
+        self.ssu2_mtu4
+    }
+
+    /// `ssu2.mtu6` — MTU SSU2 для IPv6 (`0` — автоопределение).
+    #[must_use]
+    pub const fn ssu2_mtu6(&self) -> u16 {
+        self.ssu2_mtu6
+    }
+
+    /// Семейство IPv6 у SSU2-адреса endpoint'а: у опубликованного — по
+    /// `advertise`, у неопубликованного — по `bind`.
+    fn endpoint_is_ipv6(ep: &ListenEndpoint) -> bool {
+        ep.advertise
+            .map_or_else(|| ep.bind.is_ipv6(), |ip| ip.is_ipv6())
+    }
+
+    /// MTU SSU2-адресов семейства (`None` — поля `mtu` в RI нет).
+    ///
+    /// Повторяет два пути i2pd:
+    ///
+    /// - `SSU2Server::SetLocalAddress` (`SSU2.cpp:169-200`) — по
+    ///   локальному адресу семейства (`address4`/`address6`);
+    /// - `Transports.cpp:288-296` — явный `ssu2.mtu4`/`ssu2.mtu6`
+    ///   применяется даже без локального адреса.
+    ///
+    /// `RouterContext::SetMTU` (`RouterContext.cpp:1085-1098`) кладёт
+    /// результат во все SSU2-адреса семейства, поэтому MTU считается
+    /// один раз на семейство.
+    fn ssu2_family_mtu(&self, ipv6: bool) -> Option<u32> {
+        if !self
+            .listen
+            .iter()
+            .any(|ep| ep.transport == Transport::Ssu2 && Self::endpoint_is_ipv6(ep) == ipv6)
+        {
+            return None;
+        }
+        let config_mtu = if ipv6 { self.ssu2_mtu6 } else { self.ssu2_mtu4 };
+        // Детект идёт по локальному адресу семейства (`address4`/`address6`
+        // в i2pd — общий для транспортов), но чужие endpoint'ы (NTCP2 или
+        // другое семейство) в качестве источника MTU не берём: у нас bind
+        // задаётся на endpoint, а не глобально.
+        let local = self
+            .listen
+            .iter()
+            .filter(|ep| ep.transport == Transport::Ssu2 && ep.bind.is_ipv6() == ipv6)
+            .map(|ep| ep.bind.ip())
+            .find(|ip| !ip.is_unspecified());
+        match local {
+            Some(ip) => Some(net_mtu::ssu2_local_mtu(
+                config_mtu,
+                ip,
+                self.mtu_source.as_ref(),
+            )),
+            // Ни `address4/6`, ни `ssu2.mtu4/6` — MTU не публикуем и
+            // сессии считаем от `SSU2_MAX_PACKET_SIZE`.
+            None if config_mtu == 0 => None,
+            None => Some(u32::from(config_mtu).clamp(MTU_MIN, MTU_MAX)),
+        }
+    }
+
     /// Собирает и подписывает собственный `RouterInfo`.
     ///
     /// `timestamp_ms` — метка времени в миллисекундах since epoch.
@@ -337,6 +410,12 @@ impl RouterConfig {
         // Инвариант `build()`: если есть SSU2-endpoint'ы, intro-ключ задан.
         let intro = I2PTag::from_array(self.ssu2_intro_key.unwrap_or_default());
 
+        // MTU SSU2-адресов по семействам (`SSU2.cpp:169-200`,
+        // `Transports.cpp:288-296`). Считаем до цикла: i2pd кладёт
+        // значение во все SSU2-адреса семейства.
+        let ssu2_mtu_v4 = self.ssu2_family_mtu(false);
+        let ssu2_mtu_v6 = self.ssu2_family_mtu(true);
+
         for ep in &self.listen {
             // Готовим общие параметры заранее, чтобы замыкания
             // в `map_or_else` были короткие.
@@ -350,10 +429,23 @@ impl RouterConfig {
                     || I2PAddress::ntcp2_unpublished(port, ntcp2_s, is_v4, is_v6),
                     |ip| I2PAddress::ntcp2_published(ip, port, ntcp2_s, iv),
                 ),
-                Transport::Ssu2 => ep.advertise.map_or_else(
-                    || I2PAddress::ssu2_unpublished(port, ssu2_s, intro, is_v4, is_v6),
-                    |ip| I2PAddress::ssu2_published(ip, port, ssu2_s, intro),
-                ),
+                Transport::Ssu2 => {
+                    let mtu = if Self::endpoint_is_ipv6(ep) {
+                        ssu2_mtu_v6
+                    } else {
+                        ssu2_mtu_v4
+                    };
+                    let mut address = ep.advertise.map_or_else(
+                        || I2PAddress::ssu2_unpublished(port, ssu2_s, intro, is_v4, is_v6),
+                        |ip| I2PAddress::ssu2_published(ip, port, ssu2_s, intro),
+                    );
+                    // `RouterContext::SetMTU` (`RouterContext.cpp:1091-1097`):
+                    // значение попадает в `ssu->mtu` адреса.
+                    if let Some(ssu) = address.ssu.as_mut() {
+                        ssu.mtu = mtu.unwrap_or(0);
+                    }
+                    address
+                }
             };
             builder = builder.add_address(address);
         }
@@ -386,6 +478,9 @@ impl std::fmt::Debug for RouterConfig {
             .field("caps", &self.caps)
             .field("is_floodfill", &self.is_floodfill)
             .field("allow_reserved_advertise", &self.allow_reserved_advertise)
+            .field("ssu2_mtu4", &self.ssu2_mtu4)
+            .field("ssu2_mtu6", &self.ssu2_mtu6)
+            .field("mtu_source", &self.mtu_source)
             .finish_non_exhaustive()
     }
 }
@@ -417,6 +512,9 @@ pub struct RouterConfigBuilder {
     is_floodfill: bool,
     allow_reserved_advertise: bool,
     zombies: f64,
+    ssu2_mtu4: u16,
+    ssu2_mtu6: u16,
+    mtu_source: Option<Arc<dyn InterfaceMtu>>,
 }
 
 impl std::fmt::Debug for RouterConfigBuilder {
@@ -444,6 +542,9 @@ impl std::fmt::Debug for RouterConfigBuilder {
             .field("is_floodfill", &self.is_floodfill)
             .field("allow_reserved_advertise", &self.allow_reserved_advertise)
             .field("zombies", &self.zombies)
+            .field("ssu2_mtu4", &self.ssu2_mtu4)
+            .field("ssu2_mtu6", &self.ssu2_mtu6)
+            .field("mtu_source_set", &self.mtu_source.is_some())
             .finish()
     }
 }
@@ -585,6 +686,28 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// `ssu2.mtu4` / `ssu2.mtu6` — MTU SSU2 для IPv4/IPv6.
+    ///
+    /// `0` — автоопределение по локальному адресу (`GetMTU`), как в
+    /// i2pd. Значения вне `[1280, 1500]` i2pd клампит
+    /// (`SSU2.cpp:178-179,194-196`), поэтому здесь они не отвергаются.
+    #[must_use]
+    pub const fn ssu2_mtu(mut self, mtu4: u16, mtu6: u16) -> Self {
+        self.ssu2_mtu4 = mtu4;
+        self.ssu2_mtu6 = mtu6;
+        self
+    }
+
+    /// Источник MTU интерфейса (i2pd `GetMTU`, `util.cpp:595-604`).
+    ///
+    /// По умолчанию — [`SystemInterfaceMtu`]; подделка нужна тестам,
+    /// чтобы результат не зависел от интерфейсов машины.
+    #[must_use]
+    pub fn mtu_source(mut self, source: Arc<dyn InterfaceMtu>) -> Self {
+        self.mtu_source = Some(source);
+        self
+    }
+
     /// Валидирует и собирает [`RouterConfig`].
     ///
     /// # Errors
@@ -610,6 +733,9 @@ impl RouterConfigBuilder {
         let ntcp2_iv = self
             .ntcp2_iv
             .ok_or(I2PError::Malformed("config: ntcp2 iv not set"))?;
+        let mtu_source = self
+            .mtu_source
+            .unwrap_or_else(|| Arc::new(SystemInterfaceMtu));
 
         // Тип подписи и crypto: мы поддерживаем только EdDSA + ECIES-X25519.
         let skt = keys.public().signing_key_type()?;
@@ -688,6 +814,9 @@ impl RouterConfigBuilder {
             is_floodfill: self.is_floodfill,
             allow_reserved_advertise: self.allow_reserved_advertise,
             zombies: self.zombies,
+            ssu2_mtu4: self.ssu2_mtu4,
+            ssu2_mtu6: self.ssu2_mtu6,
+            mtu_source,
         })
     }
 }

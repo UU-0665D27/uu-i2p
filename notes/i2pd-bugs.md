@@ -1287,8 +1287,11 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   (`notes/router-live-i2pd.md`, прогон 2026-12-07 на `a75bfb78`).
 - Последствие: неверный/обнулённый MTU (до клампа), скрытое поведение
   вместо явной ошибки; сам по себе крэш не вызывает.
-- Фикс в i2pd: не исправлено на `3.0.0-244-ga75bfb78`. Брать MTU в
-  `int`/`size_t` и клампить до присваивания:
+- Фикс в i2pd: **исправлено** на `3.0.0-253-gbd9ad9fb`
+  (`SSU2.cpp:174-175`: `int mtu = ssuMtu; // GetMTU returns int, don't
+  narrow it to uint16_t`), т.е. ровно предлагаемый ниже вариант. На
+  `3.0.0-244-ga75bfb78` не было. Брать MTU в `int`/`size_t` и клампить
+  до присваивания:
   ```cpp
   int mtu = 0; i2p::config::GetOption ("ssu2.mtu4", mtu);
   if (mtu <= 0) mtu = i2p::util::net::GetMTU (localAddress);
@@ -1475,6 +1478,43 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   поведение i2pd. Если upstream исправит (проверять `IsBad` перед
   возвратом), поправить и нас.
 - Разбор/репро: `tests/tunnel_peer_selector.rs::declining_router_falls_back_to_last_candidate`.
+
+## 33. `GetMTUUnix`: в `ioctl (SIOCGIFMTU)` уходит неинициализированный `ifreq` (категория: UB / info leak, мелкое)
+
+- Файл: `libi2pd/util.cpp:568-580` (`GetMTUUnix`), вызов из
+  `SSU2Server::SetLocalAddress` (`SSU2.cpp:169-200`).
+- Что не так:
+  ```cpp
+  ifreq ifr;                                             // не инициализирован
+  strncpy(ifr.ifr_name, ifa->ifa_name, IFNAMSIZ-1);      // максимум 15 байт
+  ioctl(fd, SIOCGIFMTU, &ifr);
+  ```
+  `strncpy` с `n = IFNAMSIZ-1` не трогает `ifr_name[IFNAMSIZ-1]`
+  (последний байт), а остальные поля `ifreq` (`ifr_ifru`) остаются
+  неинициализированными. В `ioctl` уходит структура с байтом стека,
+  значение которого не определено.
+- Триггер: любой вызов `GetMTU` (`ssu2` без явного `mtu4/mtu6`,
+  `address4`/`address6` заданы). Читается ли этот байт ядром — зависит
+  от длины имени интерфейса: `dev_get_by_name` делает
+  `strnlen(ifr_name, IFNAMSIZ)`, поэтому при имени ровно 15 символов
+  байт попадёт в имя; при более коротком имени `strncpy` добивает нулями
+  до 15 и байт не читается. Запись `ifr_ifru.ifru_mtu` ядро делает
+  само, до этого она не читается.
+- Последствие: неопределённое поведение (чтение неинициализированной
+  памяти) и потенциальная утечка одного байта стека в ядро; на практике
+  крэша нет, но UBSan/MSan такое ловят.
+- Фикс в i2pd: не исправлено на `3.0.0-253-gbd9ad9fb`. Лечится
+  `ifreq ifr{};` (value-initialization) либо
+  `memset (&ifr, 0, sizeof (ifr))` перед `strncpy`.
+- Наш код (`src/net_mtu.rs::get_mtu_unix`) повторяет поведение, но
+  структуру обнуляет: `MaybeUninit::<libc::ifreq>::zeroed()`, имя
+  копируется `ptr::copy_nonoverlapping` — байт не читается и не течёт.
+  Это не отклонение по поведению: на валидных именах результат
+  `SIOCGIFMTU` тот же.
+- Разбор/репро: `cargo test --test net_mtu` (детект через
+  `SystemInterfaceMtu`), сверка `util.cpp:568-580` на
+  `3.0.0-253-gbd9ad9fb`; в наших прогонах стенда UBSan этого не ловил,
+  потому что `.cc` i2pd собирается без MSan.
 
 ## Шаблон новой записи
 

@@ -2969,3 +2969,103 @@ grep -rn "TODO(fs)\|PersistProfiles\|peerProfiles" src /home/u_uu/Documents/o/co
 # следующий шаг: ssu2.mtu4/6 + GetMTU
 grep -n "GetMTU\|mtu4\|mtu6" -B4 -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp
 ```
+
+# Итерация 2026-12-11 (47): `ssu2.mtu4`/`ssu2.mtu6`, `GetMTU`/`GetMaxMTU`
+
+47. **MTU SSU2-адреса: автоопределение и `ssu2.mtu4/6`.**
+
+До этого `ssu2.mtu` в нашем RI всегда был 0, а `m_MaxPayloadSize`
+считался от `SSU2_MAX_PACKET_SIZE`; `ssu2.mtu4`/`ssu2.mtu6` из конфига
+не читались. i2pd же определяет MTU интерфейса по локальному
+`address4`/`address6` и урезает им пакеты сессии.
+
+- `src/net_mtu.rs` (новый):
+  - `InterfaceMtu` + `SystemInterfaceMtu` — `getifaddrs` +
+    `ioctl (SIOCGIFMTU)` (`GetMTUUnix`, `util.cpp:540-593`), на не-unix
+    — фолбэки;
+  - `max_mtu_v6` — `GetMaxMTU` (`util.cpp:660-673`): Hurricane Electric
+    (`2001:470::/32`, `2600:70ff::/32`) → 1480, иначе 1500;
+  - `ssu2_local_mtu(config_mtu, local, detect)` — чистый расчёт MTU
+    адреса: `0` — детект, v6 дополнительно `min(GetMTU, GetMaxMTU)`,
+    кламп `[1280, 1500]` (`SSU2.cpp:169-200`);
+  - `MTU_FALLBACK_V4 = 620`, `MTU_FALLBACK_V6 = 1280`,
+    `MTU_MIN/MTU_MAX = 1280/1500`, `clamp_mtu`.
+  - Вся арифметика в `i32`, как в i2pd: `GetMTU`/`GetMaxMTU` возвращают
+    `int`, конфиг — `uint16_t` (расширяется без потерь). Наружу — `u32`
+    уже после клампа.
+- `src/config.rs`:
+  - `RouterConfig::{ssu2_mtu4, ssu2_mtu6, mtu_source}`,
+    `RouterConfigBuilder::{ssu2_mtu, mtu_source}` (по умолчанию
+    `SystemInterfaceMtu`);
+  - `build_router_info` считает MTU на семейство
+    (`ssu2_family_mtu`) и кладёт в `ssu->mtu` **всех** SSU2-адресов
+    семейства (`RouterContext::SetMTU`, `RouterContext.cpp:1085-1098`);
+  - семейство адреса — по `advertise`, иначе по `bind`; детект — по
+    первому не-unspecified `bind` этого семейства (i2pd
+    `SetLocalAddress(address4/6)`), без него работает только явный
+    `ssu2.mtu4/6` (`Transports.cpp:288-296`, `:317-326`).
+- `src/ssu2_pool.rs`:
+  - `Ssu2Local` хранит `mtu4`/`mtu6`, разобранные из своего RI (i2pd
+    `FindLocalAddress ()` → `addr->ssu->mtu`);
+  - `session_mtu(ipv6, remote_mtu)` — `AdjustMaxPayloadSize`
+    (`SSU2Session.cpp:2987-3004`): свой MTU (0 → 1500), затем MTU
+    собеседника, если меньше, затем кламп `[1280, 1500]`;
+  - `max_payload_for(ipv6, remote_mtu)` — payload = MTU − IP-заголовок
+    (20/40) − 8 − 32;
+  - `handshake_config(ipv6, mtu)` — handshake-пакеты тоже считаются от
+    реального MTU (`SendSessionRequest` использует `m_MaxPayloadSize`);
+  - `start_incoming` — только свой MTU (собеседник ещё неизвестен,
+    `SSU2.cpp:777-780`); `start_connect` — MTU из SSU2-адреса
+    собеседника; `accept_remote_router_info` — пересчёт после
+    `RouterInfo` в `SessionConfirmed` (`SetRemoteIdentity` →
+    `AdjustMaxPayloadSize`, `SSU2Session.cpp:1446-1451`);
+  - `session_max_payload(ident)` — геттер для тестов
+    (`GetMaxPayloadSize`, `SSU2Session.h:307`);
+  - `check_session_confirmed_router_info` теперь отдаёт ещё и MTU
+    адреса собеседника.
+- `src/ssu2_conn.rs`/`src/ssu2_engine.rs`:
+  `Ssu2Connection::adjust_max_payload` и
+  `Ssu2DataSession::adjust_max_payload` — как `AdjustMaxPayloadSize ()`
+  без аргумента: пересчитывают и обычный размер, и базу восстановления
+  после `Path Challenge`.
+- `src/bin/common/conf.rs`/`main.rs`: секция `[ssu2]` получила `mtu4`/
+  `mtu6` (`u16`, default 0), они пробрасываются в
+  `RouterConfigBuilder::ssu2_mtu`.
+
+Тесты: `tests/net_mtu.rs` (8: границы = размеры пакетов, кламп,
+`GetMaxMTU` для HE и соседних префиксов, явный MTU без детекта,
+кламп явного, фолбэк v4 620 → 1280, v6 `min` с `GetMaxMTU`,
+`SystemInterfaceMtu` на неназначенном адресе), `tests/config.rs` (+9:
+MTU из конфига, отсутствие `mtu` без конфига/локального адреса, детект
+по bind, фолбэк 620 → 1280, кламп конфига, `GetMaxMTU` для v6, MTU на
+все адреса семейства, `mtu=` в RI только при `< 1500`), `tests/conf.rs`
+(+3: default 0, разбор `mtu4/mtu6`, `70000` → ошибка разбора),
+`tests/ssu2_pool.rs` (+6: MTU из своего RI, `session_mtu` с MTU
+собеседника и клампом, без своего MTU, payload с заголовками v4/v6,
+инициатор урезает payload по RI собеседника, ответчик — по
+`SessionConfirmed`), `tests/ssu2_engine.rs` (+1: `adjust_max_payload`
+перезаписывает урезание `Path Challenge`, и `Path Response` не
+возвращает старое значение).
+
+Не сделано: `RouterContext.cpp:597` (пересчёт MTU v6 при смене host на
+Yggdrasil) — появится вместе с Yggdrasil; Windows-ветка `GetMTU`
+(`GetAdaptersAddresses`) не переносится — на не-unix фолбэк; MTU для
+`meshnets.yggdrasil`/`ntcp2proxy`.
+
+Баг i2pd: `GetMTUUnix` передаёт в `ioctl` неинициализированный `ifreq`
+(`notes/i2pd-bugs.md` п. 33).
+
+## Грепы следующей итерации
+
+```sh
+grep -n "GetMTU\|GetMaxMTU\|SetMTU\|AdjustMaxPayloadSize\|FindLocalAddress" -B6 -A14 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/util.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "ssu2.mtu\|mtu4\|mtu6" -B4 -A10 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp
+grep -n "fn ssu2_family_mtu\|fn endpoint_is_ipv6\|ssu2_mtu" -A20 src/config.rs
+grep -n "fn session_mtu\|fn max_payload_for\|fn mtu\b\|fn handshake_config" -A16 src/ssu2_pool.rs
+grep -rn "adjust_max_payload\|max_payload_before_challenge" -A8 src/ssu2_conn.rs src/ssu2_engine.rs
+grep -rn "Yggdrasil\|UpdateNTCP2V6Address" -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+```

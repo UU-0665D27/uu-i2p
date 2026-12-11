@@ -117,3 +117,10 @@ path = "fuzz_targets/Ssu2Session.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "Mtu"
+path = "fuzz_targets/Mtu.rs"
+test = false
+doc = false
+bench = false

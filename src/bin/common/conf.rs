@@ -19,7 +19,8 @@
 //! - `[exploratory.inbound]`/`[exploratory.outbound]`: `length`,
 //!   `quantity` — exploratory-пул (`Config.cpp:333-337`, дефолты
 //!   2/2 хопа, 3/3 туннеля, разброс 0);
-//! - `[ssu2]`/`[ntcp2]`: `enabled`, `published`, `port`, `version`.
+//! - `[ssu2]`/`[ntcp2]`: `enabled`, `published`, `port`, `version`;
+//!   у `[ssu2]` ещё `mtu4`/`mtu6` (`0` — автоопределение по интерфейсу).
 //!
 //! Правила публикации адресов повторяют `RouterContext::NewRouterInfo`
 //! (`libi2pd/RouterContext.cpp:100-200`): при `nat = false` внешним
@@ -228,8 +229,8 @@ pub struct Settings {
     pub limits: Limits,
     /// Секция `[exploratory]`.
     pub exploratory: Exploratory,
-    /// Секция `[ssu2]`.
-    pub ssu2: Transport,
+    /// Секция `[ssu2]` (плюс `ssu2.mtu4`/`ssu2.mtu6`).
+    pub ssu2: Ssu2,
     /// Секция `[ntcp2]`.
     pub ntcp2: Transport,
 }
@@ -256,7 +257,7 @@ impl Default for Settings {
             persist: Persist::default(),
             limits: Limits::default(),
             exploratory: Exploratory::default(),
-            ssu2: Transport::default(),
+            ssu2: Ssu2::default(),
             ntcp2: Transport::default(),
         }
     }
@@ -338,7 +339,7 @@ impl Settings {
         }
         let log_level = LogLevel::parse(self.loglevel.trim())?;
 
-        self.ssu2.check("ssu2")?;
+        self.ssu2.transport().check("ssu2")?;
         self.ntcp2.check("ntcp2")?;
 
         // `NetDb::Start` (`NetDb.cpp:87-91`): clamp, а не ошибка —
@@ -394,6 +395,8 @@ impl Settings {
                 published: self.ssu2.published,
                 port: self.ssu2.port,
             },
+            ssu2_mtu4: self.ssu2.mtu4,
+            ssu2_mtu6: self.ssu2.mtu6,
             ntcp2: TransportConfig {
                 enabled: self.ntcp2.enabled,
                 published: self.ntcp2.published,
@@ -539,6 +542,53 @@ impl Default for ExploratoryDirection {
     }
 }
 
+/// Секция `[ssu2]`: поля [`Transport`] плюс MTU (`ssu2.mtu4`/`ssu2.mtu6`).
+///
+/// Отдельная структура, а не поля в [`Transport`], потому что MTU есть
+/// только у SSU2 (`Config.cpp:358-359`); `[ntcp2] mtu4` i2pd не читает.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct Ssu2 {
+    /// Включён ли транспорт.
+    pub enabled: bool,
+    /// Публиковать ли адрес в `RouterInfo`.
+    pub published: bool,
+    /// Порт транспорта (0 — общий `port`).
+    pub port: u16,
+    /// Версия протокола.
+    pub version: u8,
+    /// `ssu2.mtu4`: MTU для IPv4 (`0` — определить по интерфейсу).
+    pub mtu4: u16,
+    /// `ssu2.mtu6`: MTU для IPv6 (`0` — определить по интерфейсу).
+    pub mtu6: u16,
+}
+
+impl Default for Ssu2 {
+    fn default() -> Self {
+        let transport = Transport::default();
+        Self {
+            enabled: transport.enabled,
+            published: transport.published,
+            port: transport.port,
+            version: transport.version,
+            mtu4: 0,
+            mtu6: 0,
+        }
+    }
+}
+
+impl Ssu2 {
+    /// Транспортная часть (`enabled`/`published`/`port`/`version`).
+    const fn transport(self) -> Transport {
+        Transport {
+            enabled: self.enabled,
+            published: self.published,
+            port: self.port,
+            version: self.version,
+        }
+    }
+}
+
 /// Секция транспорта (`[ssu2]`/`[ntcp2]`).
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default)]
@@ -626,6 +676,10 @@ pub struct Config {
     pub exploratory: ExploratoryConfig,
     /// SSU2.
     pub ssu2: TransportConfig,
+    /// `ssu2.mtu4` (`0` — автоопределение, как в i2pd).
+    pub ssu2_mtu4: u16,
+    /// `ssu2.mtu6` (`0` — автоопределение, как в i2pd).
+    pub ssu2_mtu6: u16,
     /// NTCP2.
     pub ntcp2: TransportConfig,
 }

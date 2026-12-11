@@ -78,6 +78,7 @@ use crate::config::{RouterConfig, Transport};
 use crate::crypto::I2PX25519Keys;
 use crate::error::{I2PError, Result};
 use crate::i2np_message::I2npMessage;
+use crate::net_mtu;
 use crate::net_util::is_reserved_range;
 use crate::netdb::{
     NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_EXPIRATION_TIMEOUT,
@@ -103,7 +104,7 @@ use crate::ssu2_peer_test::{
     PeerTestSignedData, build_packet, open_packet, parse_payload, sign,
 };
 use crate::ssu2_policy::{
-    DateTimeAction, I2pdCongestionPolicy, I2pdPolicy, SSU2_CLEANUP_INTERVAL, SSU2_MAX_PACKET_SIZE,
+    DateTimeAction, I2pdCongestionPolicy, I2pdPolicy, SSU2_CLEANUP_INTERVAL,
     SSU2_TERMINATION_CHECK_TIMEOUT, SSU2_TERMINATION_TIMEOUT, SSU2_TOKEN_EXPIRATION_THRESHOLD,
     SSU2_TOKEN_EXPIRATION_TIMEOUT, Ssu2Policy,
 };
@@ -166,6 +167,10 @@ pub struct Ssu2Local {
     net_id: u8,
     /// Наш SSU2-интерфейс — IPv6 (влияет на размер payload'а).
     ipv6: bool,
+    /// MTU своего SSU2-адреса IPv4 (`ssu->mtu` в RI, `0` — не задан).
+    mtu4: u32,
+    /// MTU своего SSU2-адреса IPv6.
+    mtu6: u32,
     /// Роутер в тестовом режиме (`HandleDateTime`).
     testing: bool,
     /// `m_Server.IsSyncClockFromPeers()`.
@@ -191,6 +196,7 @@ impl Ssu2Local {
             "ssu2 pool: config has no SSU2 intro key (no SSU2 endpoints)",
         ))?;
         let ri = cfg.build_router_info(now_ms)?;
+        let (mtu4, mtu6) = own_ssu2_mtu(&ri);
         let ri_bytes = ri.to_buffer()?;
         let ipv6 = cfg
             .listen()
@@ -212,6 +218,8 @@ impl Ssu2Local {
             ident: *ri.ident_hash(),
             net_id: cfg.net_id(),
             ipv6,
+            mtu4,
+            mtu6,
             testing: false,
             sync_clock_from_peers: false,
             reserved: if cfg.allow_reserved_advertise() {
@@ -236,6 +244,7 @@ impl Ssu2Local {
         ipv6: bool,
     ) -> Result<Self> {
         let ri = FullRouterInfo::from_buffer(&ri_bytes)?;
+        let (mtu4, mtu6) = own_ssu2_mtu(&ri);
         Ok(Self {
             static_keys,
             intro_key,
@@ -243,6 +252,8 @@ impl Ssu2Local {
             ident: *ri.ident_hash(),
             net_id,
             ipv6,
+            mtu4,
+            mtu6,
             testing: false,
             sync_clock_from_peers: false,
             reserved: ReservedCheck::Enabled,
@@ -313,14 +324,44 @@ impl Ssu2Local {
         self.ipv6
     }
 
-    /// Конфигурация заголовков handshake-пакетов для семейства `ipv6`.
+    /// MTU своего SSU2-адреса семейства — `FindLocalAddress ()` →
+    /// `addr->ssu->mtu` (`SSU2Session.cpp:2981-2984`).
     #[must_use]
-    const fn handshake_config(&self, ipv6: bool) -> HandshakeConfig {
+    pub const fn mtu(&self, ipv6: bool) -> u32 {
+        if ipv6 { self.mtu6 } else { self.mtu4 }
+    }
+
+    /// Эффективный MTU сессии (`AdjustMaxPayloadSize`,
+    /// `SSU2Session.cpp:2987-3001`): MTU локального адреса (если задан,
+    /// иначе [`SSU2_MAX_PACKET_SIZE`]), урезанный MTU собеседника, затем
+    /// кламп в `[1280, 1500]` (`SSU2_MIN_PACKET_SIZE`/`SSU2_MAX_PACKET_SIZE`
+    /// из [`crate::ssu2_policy`], не путать с минимальным размером пакета
+    /// заголовка).
+    #[must_use]
+    pub fn session_mtu(&self, ipv6: bool, remote_mtu: u32) -> usize {
+        net_mtu::session_mtu(self.mtu(ipv6), remote_mtu)
+    }
+
+    /// Максимальный размер payload'а data-пакета семейства `ipv6` с
+    /// учётом MTU собеседника (`m_Address->ssu->mtu`).
+    #[must_use]
+    pub fn max_payload_for(&self, ipv6: bool, remote_mtu: u32) -> usize {
+        I2pdPolicy.max_payload_size(ipv6, self.session_mtu(ipv6, remote_mtu))
+    }
+
+    /// Конфигурация заголовков handshake-пакетов для семейства `ipv6`
+    /// при MTU `mtu`.
+    ///
+    /// i2pd собирает handshake-пакеты с тем же `m_MaxPayloadSize`, что и
+    /// data-пакеты (`SendSessionRequest`, `SSU2Session.cpp:798-807`), так
+    /// что `SessionConfirmed` фрагментируется по реальному MTU.
+    #[must_use]
+    const fn handshake_config(&self, ipv6: bool, mtu: usize) -> HandshakeConfig {
         HandshakeConfig {
             version: SSU2_VERSION,
             net_id: self.net_id,
             ipv6,
-            mtu: SSU2_MAX_PACKET_SIZE,
+            mtu,
         }
     }
 
@@ -331,12 +372,6 @@ impl Ssu2Local {
             &self.static_keys.private_key(),
             Some(self.static_keys.public_key()),
         )
-    }
-
-    /// Максимальный размер payload'а data-пакета для семейства `ipv6`.
-    #[must_use]
-    fn max_payload(ipv6: bool) -> usize {
-        I2pdPolicy.max_payload_size(ipv6, SSU2_MAX_PACKET_SIZE)
     }
 }
 
@@ -449,6 +484,13 @@ enum Command {
     Sessions {
         /// Ответ.
         reply: oneshot::Sender<Vec<IdentHash>>,
+    },
+    /// `m_MaxPayloadSize` установленной сессии.
+    MaxPayload {
+        /// С кем.
+        ident: IdentHash,
+        /// Ответ: размер payload'а, если сессия есть.
+        reply: oneshot::Sender<Option<usize>>,
     },
     /// Начать `PeerTest` через установленную сессию (роль Alice).
     StartPeerTest {
@@ -689,6 +731,29 @@ impl Ssu2Pool {
         wait.await
             .map_err(|_| I2PError::Io("ssu2 pool: sessions task dropped".into()))
     }
+
+    /// `m_MaxPayloadSize` сессии с `ident` — i2pd
+    /// `SSU2Session::GetMaxPayloadSize` (`SSU2Session.h:307`).
+    ///
+    /// `None` — сессии нет. Значение учитывает MTU своего адреса и MTU,
+    /// опубликованный собеседником (`AdjustMaxPayloadSize`,
+    /// `SSU2Session.cpp:2987-3004`).
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Io`], если пул остановлен.
+    pub async fn session_max_payload(&self, ident: &IdentHash) -> Result<Option<usize>> {
+        let (reply, wait) = oneshot::channel();
+        self.cmds
+            .send(Command::MaxPayload {
+                ident: *ident,
+                reply,
+            })
+            .await
+            .map_err(|_| I2PError::Io("ssu2 pool: command channel closed".into()))?;
+        wait.await
+            .map_err(|_| I2PError::Io("ssu2 pool: max payload task dropped".into()))
+    }
 }
 
 impl Drop for Ssu2Pool {
@@ -897,6 +962,14 @@ impl PoolState {
             }
             Command::Sessions { reply } => {
                 let _ = reply.send(self.by_ident.keys().copied().collect());
+            }
+            Command::MaxPayload { ident, reply } => {
+                let max_payload = self
+                    .by_ident
+                    .get(&ident)
+                    .and_then(|key| self.sessions.get(key))
+                    .map(|session| session.conn.params().max_payload);
+                let _ = reply.send(max_payload);
             }
             Command::StartPeerTest { ident, reply } => {
                 let result = self.start_peer_test(&ident, out);
@@ -1348,18 +1421,21 @@ impl PoolState {
             return;
         };
         let ipv6 = from.is_ipv6();
+        // Собеседник ещё неизвестен (`m_Address` пуст) — только свой MTU
+        // (`SSU2.cpp:777-780`).
+        let mtu = self.local.session_mtu(ipv6, 0);
         let handshake = ResponderHandshake::new(
             self.local.static_keys_copy(),
             *self.local.intro_key(),
-            self.local.handshake_config(ipv6),
+            self.local.handshake_config(ipv6, mtu),
         );
         let params = ConnParams {
-            config: self.local.handshake_config(ipv6),
+            config: self.local.handshake_config(ipv6, mtu),
             local_intro_key: *self.local.intro_key(),
             // Intro-ключ инициатора узнаем из `RouterInfo` в
             // `SessionConfirmed` (i2pd `m_Address->i`, `:1394`).
             remote_intro_key: [0u8; 32],
-            max_payload: Ssu2Local::max_payload(ipv6),
+            max_payload: self.local.max_payload_for(ipv6, 0),
             relay_tag_requested: false,
             local_router_info: Vec::new(),
             testing: self.local.testing,
@@ -1439,17 +1515,21 @@ impl PoolState {
             ));
         }
         let ipv6 = remote.is_ipv6();
+        // MTU собеседника из его SSU2-адреса (`m_Address->ssu->mtu`,
+        // `SSU2Session.cpp:2995-2996`).
+        let remote_mtu = addr.ssu.as_ref().map_or(0, |ssu| ssu.mtu);
+        let mtu = self.local.session_mtu(ipv6, remote_mtu);
         let handshake = InitiatorHandshake::new(
             self.local.static_keys_copy(),
             *addr.s.as_bytes(),
             *addr.i.as_bytes(),
-            self.local.handshake_config(ipv6),
+            self.local.handshake_config(ipv6, mtu),
         );
         let params = ConnParams {
-            config: self.local.handshake_config(ipv6),
+            config: self.local.handshake_config(ipv6, mtu),
             local_intro_key: *self.local.intro_key(),
             remote_intro_key: *addr.i.as_bytes(),
-            max_payload: Ssu2Local::max_payload(ipv6),
+            max_payload: self.local.max_payload_for(ipv6, remote_mtu),
             relay_tag_requested: false,
             local_router_info: self.local.ri_bytes.clone(),
             testing: self.local.testing,
@@ -1702,7 +1782,7 @@ impl PoolState {
         let Some(remote) = self.sessions.get(&key).map(|s| s.remote) else {
             return Err(I2PError::Malformed("ssu2 pool: session vanished"));
         };
-        let (ident, intro_key, published) =
+        let (ident, intro_key, published, remote_mtu) =
             match check_session_confirmed_router_info(ri_bytes, remote, static_key) {
                 Ok(info) => info,
                 Err(error) => {
@@ -1724,6 +1804,12 @@ impl PoolState {
         };
         session.ident = Some(ident);
         session.conn.set_remote_intro_key(intro_key);
+        // i2pd `SetRemoteIdentity` → `AdjustMaxPayloadSize ()`
+        // (`SSU2Session.cpp:1446-1451`): теперь известен адрес
+        // собеседника (`m_Address`), значит и его MTU.
+        let ipv6 = remote.is_ipv6();
+        let max_payload = self.local.max_payload_for(ipv6, remote_mtu);
+        session.conn.adjust_max_payload(max_payload);
         session.remote_ri = ri_bytes.to_vec();
         // i2pd `AddSessionByRouterHash`: на роутер — одна сессия, старая
         // завершается `ReplacedByNewSession`.
@@ -2583,7 +2669,7 @@ impl PoolState {
             packet_num: rng.random(),
             net_id: self.local.net_id,
             timestamp_secs: now_secs,
-            max_payload: Ssu2Local::max_payload(remote.is_ipv6()),
+            max_payload: self.local.max_payload_for(remote.is_ipv6(), 0),
         };
         match build_packet(&packet) {
             Ok(bytes) => {
@@ -2820,7 +2906,7 @@ impl PoolState {
         rng: &mut impl TokenSource,
     ) -> Vec<u8> {
         let mut extra = Vec::new();
-        let max = Ssu2Local::max_payload(remote.is_ipv6());
+        let max = self.local.max_payload_for(remote.is_ipv6(), 0);
         if let Err(error) = append_address(&mut extra, &address_block(remote), max) {
             warn!(%error, "session_created_extra: address block not written");
         }
@@ -2944,7 +3030,7 @@ pub fn check_session_confirmed_router_info(
     ri_bytes: &[u8],
     remote: SocketAddr,
     static_key: Option<[u8; 32]>,
-) -> Result<(IdentHash, [u8; 32], bool)> {
+) -> Result<(IdentHash, [u8; 32], bool, u32)> {
     let ri = FullRouterInfo::from_buffer(ri_bytes)?;
     // i2pd проверяет подпись ещё при разборе RI (`ExtractRouterInfo` →
     // конструктор `RouterInfo`); непроверяемый RI не пускается дальше.
@@ -2987,7 +3073,25 @@ pub fn check_session_confirmed_router_info(
             "ssu2 pool: static key mismatch in remote RouterInfo",
         ));
     }
-    Ok((ident, *addr.i.as_bytes(), addr.published))
+    // MTU адреса собеседника (`m_Address->ssu->mtu`): по нему
+    // `AdjustMaxPayloadSize` урезает payload сессии.
+    let mtu = addr.ssu.as_ref().map_or(0, |ssu| ssu.mtu);
+    Ok((ident, *addr.i.as_bytes(), addr.published, mtu))
+}
+
+/// MTU своих SSU2-адресов из собственного `RouterInfo` (`(v4, v6)`).
+///
+/// i2pd берёт его из `RouterInfo` (`FindLocalAddress` →
+/// `addr->ssu->mtu`, `SSU2Session.cpp:2981-2984`), а не из конфига: в RI
+/// значение уже прошло `RouterContext::SetMTU`.
+fn own_ssu2_mtu(ri: &FullRouterInfo) -> (u32, u32) {
+    let of = |ipv6: bool| {
+        ri.body()
+            .ssu2_address(ipv6)
+            .and_then(|addr| addr.ssu.as_ref())
+            .map_or(0, |ssu| ssu.mtu)
+    };
+    (of(false), of(true))
 }
 
 /// Задача пула: сокет, команды, тик.

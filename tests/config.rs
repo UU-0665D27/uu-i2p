@@ -1,10 +1,21 @@
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
+    use std::sync::Arc;
     use uu_i2p::{
         DEFAULT_NET_ID, DEFAULT_VERSION, I2PPrivateKeys, I2PX25519Keys, ListenEndpoint,
-        RouterConfig, Transport, error::I2PError,
+        RouterConfig, Transport, error::I2PError, net_mtu::InterfaceMtu,
     };
+
+    /// Подделка `GetMTU`: фиксированный ответ (тест не зависит от сети).
+    #[derive(Debug, Clone, Copy)]
+    struct FixedMtu(i32);
+
+    impl InterfaceMtu for FixedMtu {
+        fn interface_mtu(&self, _local_address: IpAddr) -> i32 {
+            self.0
+        }
+    }
 
     fn keys() -> I2PPrivateKeys {
         I2PPrivateKeys::generate_default().unwrap()
@@ -412,8 +423,221 @@ mod tests {
         assert!(a.host.is_unspecified());
     }
 
-    // ---- Debug ---------------------------------------------------------
+    // ---- MTU SSU2 ------------------------------------------------------
 
+    /// MTU SSU2-адреса семейства `ipv6` из собранного `RouterInfo`.
+    fn ssu2_mtu(ri: &uu_i2p::router_info::FullRouterInfo, ipv6: bool) -> u32 {
+        let addr = ri.body().ssu2_address(ipv6).expect("SSU2 address");
+        addr.ssu.as_ref().expect("SSU2 extension").mtu
+    }
+
+    #[test]
+    fn ssu2_mtu_from_config_reaches_router_info() {
+        // `Transports.cpp:288-296`: явный `ssu2.mtu4` применяется и без
+        // локального адреса (`address4`).
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_published("0.0.0.0:2827".parse().unwrap(), "1.2.3.4".parse().unwrap())
+            .ssu2_mtu(1400, 0)
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ssu2_mtu(&ri, false), 1400);
+    }
+
+    #[test]
+    fn ssu2_mtu_absent_without_config_or_local_address() {
+        // Без `address4`/`ssu2.mtu4` i2pd нечего публиковать: `mtu=0`.
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_published("0.0.0.0:2827".parse().unwrap(), "1.2.3.4".parse().unwrap())
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ssu2_mtu(&ri, false), 0);
+        // `mtu=` не публикуется (`RouterInfo.cpp:1496-1505`).
+        let bytes = ri.to_buffer().unwrap();
+        assert!(
+            !bytes.windows(4).any(|w| w == b"mtu="),
+            "mtu= не должен попадать в RI при нулевом MTU"
+        );
+    }
+
+    #[test]
+    fn ssu2_mtu_detected_from_bind_address() {
+        // `SSU2.cpp:169-200`: MTU определяется по локальному `address4`,
+        // а не по внешнему `host`.
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_published(
+                "192.0.2.7:2827".parse().unwrap(),
+                "1.2.3.4".parse().unwrap(),
+            )
+            .mtu_source(Arc::new(FixedMtu(1430)))
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ssu2_mtu(&ri, false), 1430);
+    }
+
+    #[test]
+    fn ssu2_mtu_ignores_other_transport_bind() {
+        // `address4` в i2pd общий, но у нас bind — свойство endpoint'а;
+        // MTU SSU2 не должен детектиться по NTCP2-адресу.
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_published(
+                "192.0.2.7:2827".parse().unwrap(),
+                "1.2.3.4".parse().unwrap(),
+            )
+            .listen_ssu2_unpublished("0.0.0.0:2828".parse().unwrap())
+            .mtu_source(Arc::new(FixedMtu(1430)))
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(
+            ssu2_mtu(&ri, false),
+            0,
+            "SSU2 без локального адреса не должен брать MTU у NTCP2"
+        );
+    }
+
+    #[test]
+    fn ssu2_mtu_detection_fallback_is_clamped() {
+        // Квирк: `GetMTU` для IPv4 отдаёт 620, если интерфейса нет, а
+        // `SetLocalAddress` требует не меньше 1280 (`SSU2.cpp:178-179`).
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_unpublished("192.0.2.7:2827".parse().unwrap())
+            .mtu_source(Arc::new(FixedMtu(620)))
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ssu2_mtu(&ri, false), 1280);
+    }
+
+    #[test]
+    fn ssu2_mtu_config_is_clamped() {
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_unpublished("0.0.0.0:2827".parse().unwrap())
+            .ssu2_mtu(900, 9000)
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ssu2_mtu(&ri, false), 1280);
+        // IPv6-адреса нет — MTU семейства некуда положить, но при появлении
+        // адреса он был бы 1500.
+        assert_eq!(cfg.ssu2_mtu6(), 9000);
+    }
+
+    #[test]
+    fn ssu2_mtu_v6_honours_get_max_mtu() {
+        // Hurricane Electric (`2001:470::/32`): интерфейс даёт 1500, а
+        // `GetMaxMTU` — 1480 (`util.cpp:660-673`).
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_unpublished("[2001:470:1f0a::1]:2827".parse().unwrap())
+            .mtu_source(Arc::new(FixedMtu(1500)))
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ssu2_mtu(&ri, true), 1480);
+    }
+
+    #[test]
+    fn ssu2_mtu_applies_to_all_addresses_of_family() {
+        // `RouterContext::SetMTU` (`RouterContext.cpp:1085-1098`) кладёт
+        // значение во **все** SSU2-адреса семейства.
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .ssu2_mtu(1400, 0)
+            .listen_ssu2_unpublished("0.0.0.0:2827".parse().unwrap())
+            .listen_ssu2_published("0.0.0.0:2828".parse().unwrap(), "1.2.3.4".parse().unwrap())
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ri.body().addresses.len(), 2);
+        for addr in &ri.body().addresses {
+            assert_eq!(addr.ssu.as_ref().expect("SSU2 ext").mtu, 1400);
+        }
+    }
+
+    #[test]
+    fn ssu2_mtu_below_max_is_serialized() {
+        // `RouterInfo.cpp:1496-1505`: `mtu=` пишется, когда
+        // `0 < mtu < SSU2_MAX_PACKET_SIZE`.
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_unpublished("0.0.0.0:2827".parse().unwrap())
+            .ssu2_mtu(1400, 0)
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        let bytes = ri.to_buffer().unwrap();
+        // Свойства в RI — mapping'и с длиной впереди (`\x03mtu=\x041400`),
+        // поэтому ищем ключ, а не подстроку значения.
+        assert!(
+            bytes.windows(4).any(|w| w == b"mtu="),
+            "RI должен содержать mtu="
+        );
+        assert!(
+            bytes.windows(5).any(|w| w == b"1400;"),
+            "после mtu= должен идти MTU"
+        );
+        // Разбор возвращает то же значение.
+        let parsed = uu_i2p::router_info::FullRouterInfo::from_buffer(&bytes).unwrap();
+        assert_eq!(ssu2_mtu(&parsed, false), 1400);
+    }
+
+    #[test]
+    fn ssu2_mtu_at_max_is_not_serialized() {
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_unpublished("0.0.0.0:2827".parse().unwrap())
+            .ssu2_mtu(1500, 0)
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ssu2_mtu(&ri, false), 1500);
+        let bytes = ri.to_buffer().unwrap();
+        assert!(
+            !bytes.windows(4).any(|w| w == b"mtu="),
+            "mtu=1500 не публикуется (значение по умолчанию)"
+        );
+    }
+
+    // ---- Debug ---------------------------------------------------------
     #[test]
     fn debug_does_not_panic() {
         let cfg = minimal_config();

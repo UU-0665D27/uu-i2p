@@ -70,6 +70,10 @@ fn empty_conf_matches_i2pd_defaults() {
     assert!(config.ntcp2.enabled && config.ntcp2.published);
     assert_eq!(config.ssu2.port, 0);
     assert_eq!(config.ntcp2.port, 0);
+    // `ssu2.mtu4`/`ssu2.mtu6` по умолчанию 0 — MTU определяется по
+    // интерфейсу (`SSU2.cpp:169-200`).
+    assert_eq!(config.ssu2_mtu4, 0);
+    assert_eq!(config.ssu2_mtu6, 0);
     // `persist.netdbinterval` в i2pd по умолчанию 60 с.
     assert_eq!(config.netdb_interval, Duration::from_secs(60));
     // `limits.zombies` по умолчанию 0 — порог выключен.
@@ -121,6 +125,9 @@ fn parses_i2pd_style_file() {
     );
     assert!(!config.ssu2.published);
     assert!(config.ntcp2.published);
+    // В образце MTU нет — остаются нули.
+    assert_eq!(config.ssu2_mtu4, 0);
+    assert_eq!(config.ssu2_mtu6, 0);
     assert!((config.zombies - 12.5).abs() < f64::EPSILON);
 }
 
@@ -161,6 +168,24 @@ fn duplicate_key_keeps_last_value() {
         .resolve()
         .expect("результат валиден");
     assert_eq!(config.log_level, LogLevel::Error);
+}
+
+#[test]
+fn parses_ssu2_mtu() {
+    // `ssu2.mtu4`/`ssu2.mtu6` — `uint16_t` в i2pd (`Config.cpp:358-359`).
+    let config = Settings::load("\n[ssu2]\nmtu4 = 1400\nmtu6 = 1280\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(config.ssu2_mtu4, 1400);
+    assert_eq!(config.ssu2_mtu6, 1280);
+}
+
+#[test]
+fn ssu2_mtu_out_of_range_is_parse_error() {
+    // Больше `u16` — ошибка разбора, а не молчаливое усечение.
+    let err = Settings::load("\n[ssu2]\nmtu4 = 70000\n", &[]).expect_err("70000 не влезает в u16");
+    assert!(matches!(err, Error::Parse(_)), "получили {err:?}");
 }
 
 #[test]

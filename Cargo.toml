@@ -24,7 +24,6 @@ cbc = { version = "0.2", features = ["alloc"] }
 num-bigint = "0.5"
 num-traits = "0.2"
 
-
 httparse = "1"
 http = "1"
 url = "2"
@@ -45,6 +44,11 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 clap = { version = "4.6", features = ["derive"] }
 config = { version = "0.15", default-features = false, features = ["ini"] }
 serde = { version = "1.0", features = ["derive"] }
+
+# MTU интерфейса (`getifaddrs`/`SIOCGIFMTU`), см. `src/net_mtu.rs`.
+# Windows-ветку i2pd (`GetAdaptersAddresses`) не переносим — там фолбэк.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints.clippy]
 all="deny"

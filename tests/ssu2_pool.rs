@@ -61,7 +61,14 @@ async fn make_node() -> Node {
 
 /// Поднимает узел с общим списком банов (i2pd `Transports::m_BanList`).
 async fn make_node_with_ban(ban: Arc<BanList>) -> Node {
-    make_node_full(None, Some(ban)).await
+    make_node_full(None, Some(ban), 0).await
+}
+
+/// Поднимает узел, публикующий в своём `RouterInfo` заданный MTU SSU2
+/// (`ssu->mtu`): по нему собеседник урезает размер пакета
+/// (`SSU2Session::AdjustMaxPayloadSize`, `SSU2Session.cpp:2987-3004`).
+async fn make_node_with_mtu(mtu: u32) -> Node {
+    make_node_full(None, None, mtu).await
 }
 
 /// Поднимает узел: сокет на эфемерном порту 127.0.0.1 и **опубликованный**
@@ -74,10 +81,10 @@ async fn make_node_with_ban(ban: Arc<BanList>) -> Node {
 /// loopback-адрес (в реальном роутере это бессмысленно), а тесту нужен именно
 /// локальный адрес с настоящим портом сокета.
 async fn make_node_advertising(advertised_port: Option<u16>) -> Node {
-    make_node_full(advertised_port, None).await
+    make_node_full(advertised_port, None, 0).await
 }
 
-async fn make_node_full(advertised_port: Option<u16>, ban: Option<Arc<BanList>>) -> Node {
+async fn make_node_full(advertised_port: Option<u16>, ban: Option<Arc<BanList>>, mtu: u32) -> Node {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp");
     let addr = socket.local_addr().expect("local_addr");
     let port = advertised_port.unwrap_or_else(|| addr.port());
@@ -86,14 +93,18 @@ async fn make_node_full(advertised_port: Option<u16>, ban: Option<Arc<BanList>>)
     let mut intro = [0u8; 32];
     rand::rng().fill_bytes(&mut intro);
 
+    let mut address = I2PAddress::ssu2_published(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        I2PTag::from_array(*static_keys.public_key()),
+        I2PTag::from_array(intro),
+    );
+    if let Some(ssu) = address.ssu.as_mut() {
+        ssu.mtu = mtu;
+    }
     let body = RouterInfo::builder()
         .timestamp(now_ms())
-        .add_address(I2PAddress::ssu2_published(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
-            I2PTag::from_array(*static_keys.public_key()),
-            I2PTag::from_array(intro),
-        ))
+        .add_address(address)
         .caps(RouterInfoCaps::parse(b"L"))
         .version(DEFAULT_VERSION)
         .net_id(i32::from(DEFAULT_NET_ID))
@@ -537,7 +548,7 @@ fn session_confirmed_router_info_checks() {
 
     // Подпись, свежесть и версия в порядке — RI принимается.
     let (bytes, static_key) = peer_router_info(|body| body);
-    let (ident, intro_key, published) =
+    let (ident, intro_key, published, mtu) =
         check_session_confirmed_router_info(&bytes, remote, Some(static_key)).expect("valid RI");
     let ri = FullRouterInfo::from_buffer(&bytes).expect("parse RI");
     let addr = ri.body().ssu2_address(false).expect("SSU2 address");
@@ -547,6 +558,11 @@ fn session_confirmed_router_info_checks() {
         &intro_key,
         addr.i.as_bytes(),
         "intro-ключ должен быть из RI"
+    );
+    assert_eq!(
+        mtu,
+        addr.ssu.as_ref().map_or(0, |ssu| ssu.mtu),
+        "MTU должен быть из SSU2-адреса RI"
     );
 
     // Подпись испорчена (последний байт — часть подписи).
@@ -1037,4 +1053,184 @@ async fn peer_test_between_three_pools() {
             .contains(&bob_ident),
         "SSU2-сессия с Бобом не должна закрываться PeerTest'ом"
     );
+}
+
+// ---- MTU (`AdjustMaxPayloadSize`) --------------------------------------
+
+/// `Ssu2Local` с заданными MTU в своём `RouterInfo`.
+///
+/// i2pd берёт MTU из RI (`FindLocalAddress` → `addr->ssu->mtu`), поэтому
+/// подделка RI — единственный способ проверить расчёт без реальных
+/// интерфейсов.
+fn local_with_mtu(mtu4: u32, mtu6: u32) -> Ssu2Local {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let static_keys = I2PX25519Keys::generate();
+    let mut intro = [0u8; 32];
+    rand::rng().fill_bytes(&mut intro);
+    let s = I2PTag::from_array(*static_keys.public_key());
+    let i = I2PTag::from_array(intro);
+
+    let mut v4 = I2PAddress::ssu2_published(IpAddr::V4(Ipv4Addr::LOCALHOST), 2827, s, i);
+    if let Some(ssu) = v4.ssu.as_mut() {
+        ssu.mtu = mtu4;
+    }
+    let mut v6 = I2PAddress::ssu2_unpublished(2828, s, i, false, true);
+    if let Some(ssu) = v6.ssu.as_mut() {
+        ssu.mtu = mtu6;
+    }
+
+    let body = RouterInfo::builder()
+        .timestamp(now_ms())
+        .add_address(v4)
+        .add_address(v6)
+        .caps(RouterInfoCaps::parse(b"L"))
+        .version(DEFAULT_VERSION)
+        .net_id(i32::from(DEFAULT_NET_ID))
+        .build();
+    let ri = FullRouterInfo::from_keys(&keys, body).expect("own RI");
+    let ri_bytes = ri.to_buffer().expect("serialize RI");
+    Ssu2Local::new(static_keys, intro, ri_bytes, DEFAULT_NET_ID, false)
+        .expect("Ssu2Local")
+        .with_private_keys(keys)
+}
+
+#[test]
+fn local_mtu_comes_from_own_router_info() {
+    let local = local_with_mtu(1400, 1440);
+    assert_eq!(local.mtu(false), 1400);
+    assert_eq!(local.mtu(true), 1440);
+}
+
+#[test]
+fn session_mtu_takes_peer_mtu_when_smaller() {
+    let local = local_with_mtu(1400, 1400);
+    // Свой MTU без данных о собеседнике (`m_Address` ещё пуст).
+    assert_eq!(local.session_mtu(false, 0), 1400);
+    assert_eq!(local.session_mtu(true, 0), 1400);
+    // Собеседник меньше — берём его (`SSU2Session.cpp:2995-2996`).
+    assert_eq!(local.session_mtu(false, 1300), 1300);
+    // Собеседник больше — остаётся свой: i2pd только уменьшает.
+    assert_eq!(local.session_mtu(false, 1500), 1400);
+    assert_eq!(local.session_mtu(false, 1600), 1400);
+    // Мусорный MTU снизу — кламп до `SSU2_MIN_PACKET_SIZE`
+    // (`SSU2Session.cpp:2999-3000`).
+    assert_eq!(local.session_mtu(false, 900), 1280);
+}
+
+#[test]
+fn session_mtu_without_local_mtu_uses_packet_size() {
+    let local = local_with_mtu(0, 0);
+    // `if (!mtu) mtu = SSU2_MAX_PACKET_SIZE` (`SSU2Session.cpp:2992-2993`).
+    assert_eq!(local.session_mtu(false, 0), 1500);
+    assert_eq!(local.session_mtu(true, 0), 1500);
+    assert_eq!(local.session_mtu(false, 1300), 1300);
+    // Мусор сверху — кламп до 1500 (`SSU2Session.cpp:2998-2999`).
+    assert_eq!(local.session_mtu(false, 9000), 1500);
+}
+
+#[test]
+fn max_payload_subtracts_ip_and_udp_headers() {
+    let local = local_with_mtu(1400, 1400);
+    // IPv4: mtu - 20 - 8 - 32.
+    assert_eq!(local.max_payload_for(false, 0), 1340);
+    // IPv6: mtu - 40 - 8 - 32.
+    assert_eq!(local.max_payload_for(true, 0), 1320);
+    // Собеседник урезает MTU до 1300.
+    assert_eq!(local.max_payload_for(false, 1300), 1240);
+    assert_eq!(local.max_payload_for(true, 1300), 1220);
+}
+
+/// MTU собеседника из его `RouterInfo` урезает payload установленной сессии
+/// (`SSU2Session::AdjustMaxPayloadSize`, вызов из `SetRemoteIdentity`,
+/// `SSU2Session.cpp:1451`).
+#[tokio::test]
+async fn peer_mtu_limits_established_session_payload() {
+    init_tracing();
+    let alice = make_node_with_mtu(1400).await;
+    let bob = make_node_with_mtu(0).await;
+
+    // Инициатор — Bob: сессия с Alice открывается с его стороны.
+    let alice_ident = bob
+        .pool
+        .connect_to(&alice.ri, alice.addr)
+        .await
+        .expect("connect_to");
+    let bob_ident = *bob.pool.ident();
+    let mut alice_events = Vec::new();
+    let mut bob_events = Vec::new();
+    wait_event(&alice.pool, &mut alice_events, "alice Established", |e| {
+        matches!(e, Ssu2Event::Established { .. })
+    })
+    .await;
+    wait_event(&bob.pool, &mut bob_events, "bob Established", |e| {
+        matches!(e, Ssu2Event::Established { .. })
+    })
+    .await;
+    assert_eq!(alice_ident, *alice.pool.ident());
+
+    // Bob (локальный) MTU не задан → 1500, но RI Alice (1400) его урезает:
+    // 1400 - 20 - 8 - 32.
+    let bob_payload = bob
+        .pool
+        .session_max_payload(&alice_ident)
+        .await
+        .expect("max payload")
+        .expect("bob session");
+    assert_eq!(bob_payload, 1340);
+
+    // Свой MTU Alice — 1400, у Bob'а своего нет, значит остаётся 1400.
+    let alice_payload = alice
+        .pool
+        .session_max_payload(&bob_ident)
+        .await
+        .expect("max payload")
+        .expect("alice session");
+    assert_eq!(alice_payload, 1340);
+}
+
+/// Ответчик урезает payload по MTU из `RouterInfo` инициатора, пришедшего
+/// в `SessionConfirmed` (`SetRemoteIdentity` → `AdjustMaxPayloadSize`,
+/// `SSU2Session.cpp:1446-1451`).
+#[tokio::test]
+async fn responder_applies_peer_mtu_from_session_confirmed() {
+    init_tracing();
+    let alice = make_node_with_mtu(1280).await;
+    let bob = make_node_with_mtu(1400).await;
+
+    // Инициатор — Alice (1280), ответчик — Bob (1400).
+    bob.pool
+        .connect_to(&alice.ri, alice.addr)
+        .await
+        .expect("connect_to");
+    let mut alice_events = Vec::new();
+    let mut bob_events = Vec::new();
+    wait_event(&alice.pool, &mut alice_events, "alice Established", |e| {
+        matches!(e, Ssu2Event::Established { .. })
+    })
+    .await;
+    wait_event(&bob.pool, &mut bob_events, "bob Established", |e| {
+        matches!(e, Ssu2Event::Established { .. })
+    })
+    .await;
+
+    let alice_ident = *alice.pool.ident();
+    let bob_ident = *bob.pool.ident();
+    // Свой MTU Bob'а — 1400, но `RouterInfo` Alice (1280) урезает его:
+    // без `AdjustMaxPayloadSize` в `accept_remote_router_info` было бы 1340
+    // (1400 - 60), а не 1220 (1280 - 60).
+    let bob_payload = bob
+        .pool
+        .session_max_payload(&alice_ident)
+        .await
+        .expect("max payload")
+        .expect("bob session");
+    assert_eq!(bob_payload, 1220);
+    // Alice видит MTU Bob'а из его RI ещё до рукопожатия.
+    let alice_payload = alice
+        .pool
+        .session_max_payload(&bob_ident)
+        .await
+        .expect("max payload")
+        .expect("alice session");
+    assert_eq!(alice_payload, 1220);
 }

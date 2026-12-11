@@ -522,6 +522,22 @@ impl Ssu2DataSession {
         self.params.max_payload
     }
 
+    /// Пересчитывает `m_MaxPayloadSize` — i2pd `AdjustMaxPayloadSize ()`
+    /// (`SSU2Session.cpp:2987-3004`).
+    ///
+    /// i2pd зовёт его при появлении/обновлении адреса собеседника
+    /// (`SetRemoteIdentity` → `AdjustMaxPayloadSize ()`,
+    /// `SSU2Session.cpp:1451`), и это значение становится новым
+    /// «обычным»: временное урезание от `Path Challenge` перезаписывается.
+    /// База для восстановления по `Path Response` обновляется вместе с
+    /// ним, чтобы после подтверждения пути размер не «прыгнул» обратно.
+    pub const fn adjust_max_payload(&mut self, max_payload: usize) {
+        self.params.max_payload = max_payload;
+        if self.max_payload_before_challenge.is_some() {
+            self.max_payload_before_challenge = Some(max_payload);
+        }
+    }
+
     /// Ключ отправки data-пакетов (`SendData` шифрует им payload).
     #[must_use]
     pub const fn send_key(&self) -> &DataPhaseKey {

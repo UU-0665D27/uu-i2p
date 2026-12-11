@@ -420,6 +420,19 @@ impl Ssu2Connection {
         }
     }
 
+    /// Пересчитывает `max_payload` соединения и открытой data-сессии —
+    /// i2pd `AdjustMaxPayloadSize ()` (`SSU2Session.cpp:2987-3004`).
+    ///
+    /// Вызывается, когда стал известен адрес собеседника (`RouterInfo` в
+    /// `SessionConfirmed`): его `ssu->mtu` может урезать размер пакета
+    /// (`SSU2Session.cpp:1446-1451`).
+    pub const fn adjust_max_payload(&mut self, max_payload: usize) {
+        self.params.max_payload = max_payload;
+        if let Some(data) = self.data.as_mut() {
+            data.adjust_max_payload(max_payload);
+        }
+    }
+
     /// Таймеры соединения (connect-таймер, переотправка).
     #[must_use]
     pub const fn timers(&self) -> &SessionTimers {

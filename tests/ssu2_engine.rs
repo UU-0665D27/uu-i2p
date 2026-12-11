@@ -740,6 +740,73 @@ fn path_challenge_and_response_roundtrip() {
     );
 }
 
+/// `AdjustMaxPayloadSize ()` без аргумента (появление адреса собеседника,
+/// `SetRemoteIdentity`, `SSU2Session.cpp:1446-1451`) не сохраняет урезание
+/// от `Path Challenge`: i2pd пересчитывает размер сразу. База для
+/// восстановления по `Path Response` — уже новое значение.
+#[test]
+fn adjust_max_payload_overrides_challenge_reduction() {
+    let (mut alice, mut bob) = pair();
+    let address = AddressBlock {
+        port: 12345,
+        ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+    };
+    let challenge = 0x0102_0304_0506_0708u64;
+    let mut rng = Rolls(0);
+    let mut ctx = SendContext {
+        now: Duration::from_secs(1),
+        now_ms: 1000,
+        now_micros: 1,
+        rng: &mut rng,
+    };
+    let packet = alice
+        .send_path_challenge(&I2pdPolicy, &mut ctx, &address, challenge)
+        .expect("challenge");
+    assert_eq!(
+        alice.max_payload(),
+        I2pdPolicy.max_payload_size(false, I2pdPolicy.min_packet_size())
+    );
+
+    // Собеседник прислал RI с MTU 1300 → payload 1240, ещё до Path Response.
+    alice.adjust_max_payload(1240);
+    assert_eq!(
+        alice.max_payload(),
+        1240,
+        "AdjustMaxPayloadSize перезаписывает урезание Path Challenge"
+    );
+
+    let mut wire = packet;
+    let report = bob
+        .recv(
+            &mut wire,
+            &I2pdPolicy,
+            &I2pdCongestionPolicy,
+            Duration::from_secs(1),
+            NOW_SECS,
+        )
+        .expect("recv");
+    let data = report.path_challenge.expect("challenge reported");
+    let response = bob
+        .send_path_response(&I2pdPolicy, &mut ctx, &address, &data)
+        .expect("response");
+    let mut wire = response;
+    let report = alice
+        .recv(
+            &mut wire,
+            &I2pdPolicy,
+            &I2pdCongestionPolicy,
+            Duration::from_secs(1),
+            NOW_SECS,
+        )
+        .expect("recv");
+    assert!(report.path_response_accepted);
+    assert_eq!(
+        alice.max_payload(),
+        1240,
+        "после Path Response размер остаётся пересчитанным"
+    );
+}
+
 #[test]
 fn path_response_with_wrong_challenge_keeps_reduced_max_payload() {
     // Чужой `Path Response` не подтверждает путь: i2pd не зовёт
