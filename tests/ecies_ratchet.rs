@@ -1003,7 +1003,8 @@ fn symmetric_garlic_roundtrip_uses_tag_as_ad() {
     let clove = EciesGarlicClove::wrap_local(&uu_i2p::I2npMessage::new(
         I2npMessageType::Data,
         vec![1, 2, 3],
-    ));
+    ))
+    .unwrap();
     let wire = wrap_symmetric_message(&key, tag, &[clove]).expect("wrap");
 
     let tag_bytes: [u8; 8] = wire[..8].try_into().expect("tag");

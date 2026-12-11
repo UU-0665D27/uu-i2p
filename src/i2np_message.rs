@@ -184,15 +184,23 @@ impl I2npMessage {
     ///
     /// Соответствует `I2NPMessage::ToNTCP2()` в i2pd. `expiration`
     /// округляется вниз до секунд.
-    #[must_use]
-    pub fn to_ntcp2_bytes(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::NumericRange`], если секунды не влезают в `u32`
+    /// (год > ~2106): i2pd передаёт `uint64_t` в `htobe32buf`, то есть
+    /// молча усекает его до `uint32_t`.
+    pub fn to_ntcp2_bytes(&self) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(9 + self.payload.len());
         out.push(self.header.message_type.as_u8());
         out.extend_from_slice(&self.header.msg_id.to_be_bytes());
-        let exp_secs = u32::try_from(self.header.expiration_ms / 1000).unwrap_or(u32::MAX);
+        let exp_secs = crate::numeric::narrow::<u32, _>(
+            "i2np: expiration seconds",
+            self.header.expiration_ms / 1000,
+        )?;
         out.extend_from_slice(&exp_secs.to_be_bytes());
         out.extend_from_slice(&self.payload);
-        out
+        Ok(out)
     }
 
     /// Разбирает I2NP из **короткого** NTCP2-формата.

@@ -350,7 +350,7 @@ impl Poc {
 
         let store = DatabaseStore::new_lease_set2(self.dest_ident, self.dest_ls.to_buffer()?);
         let store_msg = I2npMessage::new(I2npMessageType::DatabaseStore, store.to_buffer()?);
-        let clove = EciesGarlicClove::wrap_local(&store_msg);
+        let clove = EciesGarlicClove::wrap_local(&store_msg)?;
         let wire = wrap_symmetric_message(&enc.session_key, tag, &[clove])?;
 
         let garlic = I2npMessage::new(I2npMessageType::Garlic, GarlicBody::new(wire).to_buffer()?);
@@ -455,11 +455,11 @@ impl Poc {
 
         let valid = DatabaseStore::new_lease_set(ls1_key, ls1_bytes);
         let valid_msg = I2npMessage::new(I2npMessageType::DatabaseStore, valid.to_buffer()?);
-        let valid_clove = EciesGarlicClove::wrap_local(&valid_msg);
+        let valid_clove = EciesGarlicClove::wrap_local(&valid_msg)?;
 
         let bad = DatabaseStore::new_lease_set(ls1_key, truncated);
         let bad_msg = I2npMessage::new(I2npMessageType::DatabaseStore, bad.to_buffer()?);
-        let bad_clove = EciesGarlicClove::wrap_local(&bad_msg);
+        let bad_clove = EciesGarlicClove::wrap_local(&bad_msg)?;
 
         // 3. Оба клова в одном garlic-payload'е: последний блок должен
         //    заканчиваться ровно на конце расшифрованного вектора.

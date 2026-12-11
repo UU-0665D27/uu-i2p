@@ -1,7 +1,21 @@
 #![no_main]
 
+//! Фаззинг `LeaseSet2` (type 3/5/7): разбор произвольных байт, повторная
+//! сериализация, проверка подписи.
+//!
+//! Behavior assert'ы:
+//!
+//! - повторная сериализация успешно разобранного `LeaseSet2` не может
+//!   вернуть [`I2PError::NumericRange`]: парсер держит `endDate` в
+//!   миллисекундах, но исходные секунды были `u32`, поэтому обратная
+//!   конверсия всегда влезает (i2pd усекает `uint64_t` в `htobe32`, но
+//!   на реальном диапазоне это незаметно);
+//! - если сериализация всё же падает, это протокольная ошибка
+//!   (`Malformed`/`InvalidLength`), а не числовая — числовая означала бы,
+//!   что мы нашли вход, на котором i2pd попадает в усечение.
+
 use libfuzzer_sys::fuzz_target;
-use uu_i2p::LeaseSet2;
+use uu_i2p::{I2PError, LeaseSet2};
 
 fuzz_target!(|data: &[u8]| {
     // Разбор `LeaseSet2` (type 3) из произвольных байт. Паники,
@@ -13,8 +27,17 @@ fuzz_target!(|data: &[u8]| {
     // Успешный разбор не должен падать при повторной сериализации и
     // разборе результата: проверяем, что `to_buffer`/`from_buffer`
     // согласованы.
-    if let Ok(bytes) = lease_set.to_buffer() {
-        let _ = LeaseSet2::from_buffer(&bytes);
+    match lease_set.to_buffer() {
+        Ok(bytes) => {
+            assert!(
+                LeaseSet2::from_buffer(&bytes).is_ok(),
+                "пере-сериализованный LeaseSet2 не разбирается обратно"
+            );
+        }
+        Err(I2PError::NumericRange { .. }) => {
+            panic!("LeaseSet2: NumericRange там, где i2pd усекает (см. AGENTS.md)");
+        }
+        Err(_) => {}
     }
 
     // Проверка подписи над исходными байтами тоже не должна паниковать:

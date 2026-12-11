@@ -81,7 +81,7 @@ mod tests {
 
         out.push(u8::try_from(leases.len()).unwrap());
         for l in leases {
-            out.extend_from_slice(&l.to_buffer_ls2());
+            out.extend_from_slice(&l.to_buffer_ls2().unwrap());
         }
 
         out.extend(std::iter::repeat_n(0xFF_u8, sig_len));
@@ -512,7 +512,9 @@ mod tests {
         signing_data.extend(std::iter::repeat_n(0xEE_u8, 32)); // key
         signing_data.push(1); // num_leases
         signing_data.extend_from_slice(
-            &Lease::new(IdentHash::from_array([0x11; 32]), 42, 1_700_000_000_000).to_buffer_ls2(),
+            &Lease::new(IdentHash::from_array([0x11; 32]), 42, 1_700_000_000_000)
+                .to_buffer_ls2()
+                .unwrap(),
         );
 
         let signature = signer.sign(&signing_bytes(&signing_data));
@@ -539,7 +541,9 @@ mod tests {
         signing_data.extend(std::iter::repeat_n(0xEE_u8, 32));
         signing_data.push(1);
         signing_data.extend_from_slice(
-            &Lease::new(IdentHash::from_array([0x11; 32]), 42, 1_700_000_000_000).to_buffer_ls2(),
+            &Lease::new(IdentHash::from_array([0x11; 32]), 42, 1_700_000_000_000)
+                .to_buffer_ls2()
+                .unwrap(),
         );
 
         let signature = signer.sign(&signing_bytes(&signing_data));

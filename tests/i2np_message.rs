@@ -466,7 +466,7 @@ mod tests {
             checksum: Some(0xAA),
         };
         let msg = I2npMessage::with_header(header, vec![1, 2, 3]);
-        let buf = msg.to_ntcp2_bytes();
+        let buf = msg.to_ntcp2_bytes().unwrap();
 
         // typeid + msgid + expiration(secs) + payload = 9 + 3.
         assert_eq!(buf.len(), 12);
@@ -488,7 +488,7 @@ mod tests {
         };
         let msg = I2npMessage::with_header(header, vec![0xAA; 5]);
 
-        let bytes = msg.to_ntcp2_bytes();
+        let bytes = msg.to_ntcp2_bytes().unwrap();
         let back = I2npMessage::from_ntcp2_bytes(&bytes).unwrap();
 
         // expiration округлилось до секунд — точное значение 1_700_000_000_000.
@@ -510,8 +510,26 @@ mod tests {
             checksum: None,
         };
         let msg = I2npMessage::with_header(header, vec![]);
-        let back = I2npMessage::from_ntcp2_bytes(&msg.to_ntcp2_bytes()).unwrap();
+        let back = I2npMessage::from_ntcp2_bytes(&msg.to_ntcp2_bytes().unwrap()).unwrap();
         assert_eq!(back.expiration_ms(), 1_700_000_000_000);
+    }
+
+    #[test]
+    fn ntcp2_bytes_expiration_overflow_is_numeric_range() {
+        // i2pd передаёт `m_ExpirationTimestamp / 1000` в `htobe32buf`,
+        // то есть усекает uint64_t до uint32_t.
+        let header = I2npHeader {
+            message_type: I2npMessageType::Data,
+            msg_id: 1,
+            expiration_ms: (u64::from(u32::MAX) + 1) * 1000,
+            size: 0,
+            checksum: None,
+        };
+        let msg = I2npMessage::with_header(header, vec![]);
+        assert!(matches!(
+            msg.to_ntcp2_bytes(),
+            Err(I2PError::NumericRange { .. })
+        ));
     }
 
     #[test]

@@ -151,17 +151,22 @@ impl Lease {
 
     /// Пишет `Lease` в формате `LeaseSet2` (type 3/5/7) — 40 байт.
     ///
-    /// `end_date_ms` делится на 1000 (округление вниз). Если результат
-    /// не влезает в `u32` (год > ~2106), пишется `u32::MAX` — i2pd
-    /// ведёт себя так же.
-    #[must_use]
-    pub fn to_buffer_ls2(&self) -> [u8; LEASE2_SIZE] {
+    /// `end_date_ms` делится на 1000 (округление вниз). i2pd передаёт
+    /// результат в `htobe32`, то есть неявно усекает `uint64_t` до
+    /// `uint32_t`; мы вместо усечения возвращаем
+    /// [`I2PError::NumericRange`] (см. `AGENTS.md`, «Числовые конверсии»).
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::NumericRange`], если секунды не влезают в `u32`
+    /// (год > ~2106).
+    pub fn to_buffer_ls2(&self) -> Result<[u8; LEASE2_SIZE]> {
         let secs = self.end_date_ms / 1000;
-        let secs_u32 = u32::try_from(secs).unwrap_or(u32::MAX);
+        let secs_u32 = crate::numeric::narrow::<u32, _>("lease: end date seconds", secs)?;
         let mut out = [0u8; LEASE2_SIZE];
         out[0..32].copy_from_slice(self.tunnel_gateway.as_bytes());
         write_u32_be(&mut out[32..], self.tunnel_id);
         write_u32_be(&mut out[36..], secs_u32);
-        out
+        Ok(out)
     }
 }

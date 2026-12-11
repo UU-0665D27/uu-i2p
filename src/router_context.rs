@@ -421,11 +421,17 @@ impl RouterContext {
             delivery: EciesDelivery::Local,
             message_type: message.message_type(),
             message_id: message.msg_id(),
-            expiration_secs: u32::try_from(message.expiration_ms() / 1000).unwrap_or(u32::MAX),
+            expiration_secs: crate::numeric::narrow::<u32, _>(
+                "router garlic: expiration seconds",
+                message.expiration_ms() / 1000,
+            )?,
             payload: message.payload().to_vec(),
         };
         let mut blocks = vec![
-            GarlicBlock::DateTime(u32::try_from(now_s).unwrap_or(u32::MAX)),
+            GarlicBlock::DateTime(crate::numeric::narrow::<u32, _>(
+                "router garlic: datetime",
+                now_s,
+            )?),
             GarlicBlock::EciesGarlicClove(clove),
         ];
         let len = serialize_blocks(&blocks)?.len();
@@ -660,7 +666,7 @@ impl RouterContext {
             bytes,
         )?;
         let store_msg = I2npMessage::from_body(I2npBody::DatabaseStore(store))?;
-        Ok(Some(EciesGarlicClove::wrap_local(&store_msg)))
+        Ok(Some(EciesGarlicClove::wrap_local(&store_msg)?))
     }
 
     /// Разбирает **роутерный** garlic: одноразовый `Noise_N`
@@ -743,7 +749,7 @@ impl RouterContext {
                 );
                 continue;
             }
-            let message = clove.to_i2np_message();
+            let message = clove.to_i2np_message()?;
             if from_tag {
                 match message.message_type() {
                     // `LeaseSetDestination::HandleDatabaseStoreMessage`
@@ -1320,14 +1326,17 @@ impl RouterContext {
         let header = I2npHeader::new(
             I2npMessageType::TunnelTest,
             test.body.msg_id,
-            u16::try_from(payload.len()).unwrap_or(u16::MAX),
+            crate::numeric::narrow_usize::<u16>("tunnel test: payload size", payload.len())?,
         );
         let message = I2npMessage::with_header(header, payload);
         let clove = EciesGarlicClove {
             delivery: EciesDelivery::Local,
             message_type: message.message_type(),
             message_id: message.msg_id(),
-            expiration_secs: u32::try_from(message.expiration_ms() / 1000).unwrap_or(u32::MAX),
+            expiration_secs: crate::numeric::narrow::<u32, _>(
+                "tunnel test clove: expiration seconds",
+                message.expiration_ms() / 1000,
+            )?,
             payload: message.payload().to_vec(),
         };
         let wire = self.wrap_symmetric_garlic(&key, tag, &[clove])?;
@@ -1402,13 +1411,18 @@ impl RouterContext {
     ///
     /// # Errors
     ///
-    /// [`I2PError::Malformed`], если не включён свой destination.
+    /// [`I2PError::Malformed`], если не включён свой destination;
+    /// [`I2PError::NumericRange`], если `mtu`/`rto_ms` не влезают в
+    /// wire-поля streaming-пакета (`uint16_t`/`uint8_t` секунд) —
+    /// i2pd в этих местах усекает.
     pub fn enable_streaming(&mut self, config: StreamConfig) -> Result<()> {
         let Some(destination) = self.local_destination.as_ref() else {
             return Err(I2PError::Malformed(
                 "router_context: streaming требует enable_local_destination",
             ));
         };
+        crate::numeric::narrow_usize::<u16>("stream: mtu", config.mtu)?;
+        crate::numeric::narrow::<u8, _>("stream: resend delay seconds", config.rto_ms / 1000)?;
         self.stream_manager = Some(StreamManager::new(destination.keys(), config));
         Ok(())
     }
@@ -1778,7 +1792,7 @@ impl RouterContext {
             cloves.push(clove);
         }
 
-        cloves.push(EciesGarlicClove::wrap_destination(&data_msg, *dest));
+        cloves.push(EciesGarlicClove::wrap_destination(&data_msg, *dest)?);
 
         let Some(ecies) = self.destination_ecies.as_mut() else {
             debug!("build_destination_garlic: destination не включён");

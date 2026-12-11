@@ -102,7 +102,7 @@ fn append_ack_limited(out: &mut Vec<u8>, ack: &Ssu2AckBlock, budget: usize) -> R
 ///
 /// [`I2PError::Malformed`], если тело блока не влезает в лимит блока.
 pub fn append_address(out: &mut Vec<u8>, address: &AddressBlock, max_size: usize) -> Result<()> {
-    let body = address.to_body();
+    let body = address.to_body()?;
     if max_size.saturating_sub(out.len()) < SSU2_BLOCK_HEADER_SIZE + body.len() {
         return Ok(());
     }
@@ -397,7 +397,7 @@ pub fn fragmented_message<P: Ssu2Policy>(
     rng: &mut impl RandomSource,
     policy: &P,
 ) -> Result<FragmentedPlan> {
-    let ntcp2 = msg.to_ntcp2_bytes();
+    let ntcp2 = msg.to_ntcp2_bytes()?;
     let ntcp2_len = ntcp2.len();
 
     // Влезает одним блоком — нарезка не нужна.
@@ -596,7 +596,7 @@ pub fn send_queue<P: Ssu2Policy>(
                 front.message.is_expired(cfg.now_ms)
                     || front.enqueue_time + I2NP_MESSAGE_LOCAL_EXPIRATION_TIMEOUT_TRANSIT_MICROS
                         < cfg.now_micros,
-                front.message.to_ntcp2_bytes(),
+                front.message.to_ntcp2_bytes()?,
             )
         };
         if expired {

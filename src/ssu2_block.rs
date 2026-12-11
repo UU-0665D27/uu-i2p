@@ -329,23 +329,32 @@ pub trait Ssu2Block<'a>: Sized {
     fn parse(body: &'a [u8]) -> Result<Self>;
 
     /// Пишет тело блока (без заголовка) в `out`.
-    fn write_body(&self, out: &mut Vec<u8>);
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NumericRange`], если значение поля не влезает в wire-тип
+    /// (i2pd в этом месте молча усекает; см. `AGENTS.md`).
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()>;
 
     /// Тело блока.
-    #[must_use]
-    fn to_body(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::write_body`].
+    fn to_body(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.write_body(&mut out);
-        out
+        self.write_body(&mut out)?;
+        Ok(out)
     }
 
     /// Дописывает блок (вместе с заголовком) в `out`.
     ///
     /// # Errors
     ///
-    /// [`Error::Malformed`], если тело длиннее [`SSU2_BLOCK_MAX_BODY_SIZE`].
+    /// [`Error::Malformed`], если тело длиннее [`SSU2_BLOCK_MAX_BODY_SIZE`];
+    /// [`Error::NumericRange`] — см. [`Self::write_body`].
     fn write(&self, out: &mut Vec<u8>) -> Result<()> {
-        write_block(out, Self::TYPE, &self.to_body())
+        write_block(out, Self::TYPE, &self.to_body()?)
     }
 }
 
@@ -375,8 +384,9 @@ impl<'a> Ssu2Block<'a> for DateTimeBlock {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&self.timestamp.to_be_bytes());
+        Ok(())
     }
 }
 
@@ -435,13 +445,14 @@ impl<'a> Ssu2Block<'a> for OptionsBlock {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&[self.tmin, self.tmax, self.rmin, self.rmax]);
         out.extend_from_slice(&self.tdmy.to_be_bytes());
         out.extend_from_slice(&self.rdmy.to_be_bytes());
         out.extend_from_slice(&self.tdelay.to_be_bytes());
         out.extend_from_slice(&self.rdelay.to_be_bytes());
         out.extend_from_slice(&self.more);
+        Ok(())
     }
 }
 
@@ -556,10 +567,11 @@ impl<'a> Ssu2Block<'a> for RouterInfoBlock<'a> {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.push(self.flags);
         out.push(self.frag);
         out.extend_from_slice(self.router_info);
+        Ok(())
     }
 }
 
@@ -585,8 +597,9 @@ impl<'a> Ssu2Block<'a> for I2npBlock {
         Ok(Self(I2npMessage::from_ntcp2_bytes(body)?))
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.0.to_ntcp2_bytes());
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(&self.0.to_ntcp2_bytes()?);
+        Ok(())
     }
 }
 
@@ -610,8 +623,9 @@ impl<'a> Ssu2Block<'a> for FirstFragmentBlock {
         Ok(Self(I2npMessage::from_ntcp2_bytes(body)?))
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.0.to_ntcp2_bytes());
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(&self.0.to_ntcp2_bytes()?);
+        Ok(())
     }
 }
 
@@ -666,10 +680,11 @@ impl<'a> Ssu2Block<'a> for FollowOnFragmentBlock<'a> {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.push(self.frag);
         out.extend_from_slice(&self.msg_id.to_be_bytes());
         out.extend_from_slice(self.data);
+        Ok(())
     }
 }
 
@@ -841,10 +856,11 @@ impl<'a> Ssu2Block<'a> for TerminationBlock<'a> {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&self.valid_packets.to_be_bytes());
         out.push(self.reason);
         out.extend_from_slice(self.additional);
+        Ok(())
     }
 }
 
@@ -866,13 +882,17 @@ fn coarse_endpoint_size(sz: u8) -> Result<usize> {
 }
 
 /// Пишет `asz`/`csz` (1 байт) + endpoint.
-fn write_endpoint(out: &mut Vec<u8>, endpoint: &AddressBlock) {
+///
+/// # Errors
+///
+/// См. [`Ssu2Block::write_body`].
+fn write_endpoint(out: &mut Vec<u8>, endpoint: &AddressBlock) -> Result<()> {
     let asz = match endpoint.ip {
         IpAddr::V4(_) => 6,
         IpAddr::V6(_) => 18,
     };
     out.push(asz);
-    endpoint.write_body(out);
+    endpoint.write_body(out)
 }
 
 /// Код ответа `RelayResponse` (значения из i2pd `SSU2RelayResponseCode`).
@@ -983,14 +1003,15 @@ impl<'a> Ssu2Block<'a> for RelayRequestBlock<'a> {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.push(self.flag);
         out.extend_from_slice(&self.nonce.to_be_bytes());
         out.extend_from_slice(&self.relay_tag.to_be_bytes());
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         out.push(self.version);
-        write_endpoint(out, &self.endpoint);
+        write_endpoint(out, &self.endpoint)?;
         out.extend_from_slice(self.signature);
+        Ok(())
     }
 }
 
@@ -1062,18 +1083,19 @@ impl<'a> Ssu2Block<'a> for RelayResponseBlock<'a> {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.push(self.flag);
         out.push(self.code);
         out.extend_from_slice(&self.nonce.to_be_bytes());
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         out.push(self.version);
         if let Some(endpoint) = &self.endpoint {
-            write_endpoint(out, endpoint);
+            write_endpoint(out, endpoint)?;
         } else {
             out.push(0); // csz
         }
         out.extend_from_slice(self.signature);
+        Ok(())
     }
 }
 
@@ -1135,15 +1157,16 @@ impl<'a> Ssu2Block<'a> for RelayIntroBlock<'a> {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.push(self.flag);
         out.extend_from_slice(&self.alice_hash);
         out.extend_from_slice(&self.nonce.to_be_bytes());
         out.extend_from_slice(&self.relay_tag.to_be_bytes());
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         out.push(self.version);
-        write_endpoint(out, &self.endpoint);
+        write_endpoint(out, &self.endpoint)?;
         out.extend_from_slice(self.signature);
+        Ok(())
     }
 }
 
@@ -1309,7 +1332,7 @@ impl<'a> Ssu2Block<'a> for PeerTestBlock<'a> {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.push(self.msg);
         out.push(self.code);
         out.push(self.flag);
@@ -1323,6 +1346,7 @@ impl<'a> Ssu2Block<'a> for PeerTestBlock<'a> {
             out.extend_from_slice(hash);
         }
         out.extend_from_slice(self.data);
+        Ok(())
     }
 }
 
@@ -1361,12 +1385,13 @@ impl<'a> Ssu2Block<'a> for AddressBlock {
         Ok(Self { port, ip })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&self.port.to_be_bytes());
         match self.ip {
             IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
             IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
         }
+        Ok(())
     }
 }
 
@@ -1388,7 +1413,9 @@ impl<'a> Ssu2Block<'a> for RelayTagRequestBlock {
         Ok(Self)
     }
 
-    fn write_body(&self, _out: &mut Vec<u8>) {}
+    fn write_body(&self, _out: &mut Vec<u8>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// `Relay Tag` (16): `u32` big-endian (ненулевой).
@@ -1413,8 +1440,9 @@ impl<'a> Ssu2Block<'a> for RelayTagBlock {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&self.relay_tag.to_be_bytes());
+        Ok(())
     }
 }
 
@@ -1443,11 +1471,12 @@ impl<'a> Ssu2Block<'a> for NewTokenBlock {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         let mut buf = [0u8; 12];
         write_u32_be(&mut buf[0..4], self.expires);
         write_u64_be(&mut buf[4..12], self.token);
         out.extend_from_slice(&buf);
+        Ok(())
     }
 }
 
@@ -1465,8 +1494,9 @@ impl<'a> Ssu2Block<'a> for PathChallengeBlock<'a> {
         Ok(Self { data: body })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(self.data);
+        Ok(())
     }
 }
 
@@ -1484,8 +1514,9 @@ impl<'a> Ssu2Block<'a> for PathResponseBlock<'a> {
         Ok(Self { data: body })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(self.data);
+        Ok(())
     }
 }
 
@@ -1511,8 +1542,9 @@ impl<'a> Ssu2Block<'a> for FirstPacketNumberBlock {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&self.first_packet_number.to_be_bytes());
+        Ok(())
     }
 }
 
@@ -1533,7 +1565,8 @@ impl<'a> Ssu2Block<'a> for PaddingBlock<'a> {
         Ok(Self { data: body })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(self.data);
+        Ok(())
     }
 }

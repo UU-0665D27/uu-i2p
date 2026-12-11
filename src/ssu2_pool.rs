@@ -78,6 +78,7 @@ use crate::config::{RouterConfig, Transport};
 use crate::crypto::I2PX25519Keys;
 use crate::error::{I2PError, Result};
 use crate::i2np_message::I2npMessage;
+use crate::net_util::is_reserved_range;
 use crate::netdb::{
     NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_EXPIRATION_TIMEOUT,
 };
@@ -128,6 +129,21 @@ type OutQueue = Vec<(SocketAddr, Vec<u8>)>;
 
 // --- локальные параметры -------------------------------------------------
 
+/// Проверять ли reserved-диапазоны в `PeerTest`.
+///
+/// Отдельный enum вместо `bool`, чтобы не превращать [`Ssu2Local`] в
+/// «мешок флагов» (и не глушить `clippy::struct_excessive_bools`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReservedCheck {
+    /// Проверять: на non-routable адрес Алисы msg 5 не отправляется.
+    /// Значение по умолчанию, как `reservedrange = true` в i2pd.
+    #[default]
+    Enabled,
+    /// Не проверять (`reservedrange = false`) — нужно netns-стендам
+    /// на приватных адресах.
+    Disabled,
+}
+
 /// Локальные параметры SSU2-транспорта: свои ключи и `RouterInfo`.
 ///
 /// Владение ключами (`I2PX25519Keys` не `Clone`) — на стороне вызывающего:
@@ -154,6 +170,10 @@ pub struct Ssu2Local {
     testing: bool,
     /// `m_Server.IsSyncClockFromPeers()`.
     sync_clock_from_peers: bool,
+    /// Проверять reserved-диапазоны (i2pd `Transports::IsCheckReserved`,
+    /// ключ `reservedrange`). Влияет на `PeerTest`: на non-routable
+    /// адрес Алисы msg 5 не отправляется (`5d082222`).
+    reserved: ReservedCheck,
 }
 
 impl Ssu2Local {
@@ -194,6 +214,11 @@ impl Ssu2Local {
             ipv6,
             testing: false,
             sync_clock_from_peers: false,
+            reserved: if cfg.allow_reserved_advertise() {
+                ReservedCheck::Disabled
+            } else {
+                ReservedCheck::Enabled
+            },
             keys: Some(cfg.keys().clone()),
         })
     }
@@ -220,6 +245,7 @@ impl Ssu2Local {
             ipv6,
             testing: false,
             sync_clock_from_peers: false,
+            reserved: ReservedCheck::Enabled,
             keys: None,
         })
     }
@@ -243,6 +269,24 @@ impl Ssu2Local {
     pub const fn with_sync_clock_from_peers(mut self, sync: bool) -> Self {
         self.sync_clock_from_peers = sync;
         self
+    }
+
+    /// Проверять reserved-диапазоны (i2pd `Transports::SetCheckReserved`,
+    /// ключ `reservedrange`). По умолчанию проверка включена, как в i2pd.
+    #[must_use]
+    pub const fn with_check_reserved(mut self, check: bool) -> Self {
+        self.reserved = if check {
+            ReservedCheck::Enabled
+        } else {
+            ReservedCheck::Disabled
+        };
+        self
+    }
+
+    /// Включена ли проверка reserved-диапазонов.
+    #[must_use]
+    pub const fn check_reserved(&self) -> bool {
+        matches!(self.reserved, ReservedCheck::Enabled)
     }
 
     /// Intro-ключ (`i=`).
@@ -304,6 +348,7 @@ impl std::fmt::Debug for Ssu2Local {
             .field("ri_len", &self.ri_bytes.len())
             .field("net_id", &self.net_id)
             .field("ipv6", &self.ipv6)
+            .field("check_reserved", &self.check_reserved())
             .finish_non_exhaustive()
     }
 }
@@ -2163,6 +2208,9 @@ impl PoolState {
                     let address = find_ssu2_address(&alice_ri, signed.endpoint.is_ipv6()).ok();
                     if signed.endpoint.ip().is_unspecified()
                         || signed.endpoint.port() == 0
+                        // Не шлём msg 5 на non-routable адрес (`5d082222`).
+                        || (self.local.check_reserved()
+                            && is_reserved_range(signed.endpoint.ip()))
                         || address.is_none_or(|a| !a.is_peer_testing())
                     {
                         code = Ssu2PeerTestCode::CharlieUnsupportedAddress;

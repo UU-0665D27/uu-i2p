@@ -46,6 +46,7 @@ use crate::{
     IdentHash,
     error::{I2PError, Result},
     identity::IdentityEx,
+    numeric::narrow,
     private_keys::I2PPrivateKeys,
     streaming::{
         FLAG_CLOSE, FLAG_FROM_INCLUDED, FLAG_MAX_PACKET_SIZE_INCLUDED, FLAG_NO_ACK,
@@ -424,7 +425,13 @@ impl Stream {
 
     fn send_syn(&mut self, now_ms: u64) {
         let mut options = std::mem::take(&mut self.identity);
-        let mtu = u16::try_from(self.config.mtu).unwrap_or(u16::MAX);
+        // i2pd пишет `mtu` в `uint16_t` опции пакета и молча усекает;
+        // мы вместо этого сбрасываем поток (см. `AGENTS.md`,
+        // «Числовые конверсии»).
+        let Ok(mtu) = crate::numeric::narrow_usize::<u16>("stream: mtu", self.config.mtu) else {
+            self.status = StreamStatus::Reset;
+            return;
+        };
         options.extend_from_slice(&mtu.to_be_bytes());
         let flags = FLAG_SYNCHRONIZE | FLAG_FROM_INCLUDED | FLAG_MAX_PACKET_SIZE_INCLUDED;
         let seqn = self.next_seqn;
@@ -542,9 +549,8 @@ impl Stream {
         packet.seqn = seqn;
         packet.ack_through = self.last_received.unwrap_or(0);
         packet.nacks = self.missing_sequence_numbers();
-        packet.resend_delay = u8::try_from(self.config.rto_ms / 1000)
-            .unwrap_or(u8::MAX)
-            .max(1);
+        packet.resend_delay =
+            narrow::<u8, _>("stream: resend delay seconds", self.config.rto_ms / 1000)?.max(1);
         packet.flags = flags;
         packet.options = options;
         packet.payload = payload;

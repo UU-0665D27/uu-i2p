@@ -99,8 +99,12 @@ impl ShortTunnelBuildBody {
             return Err(I2PError::Malformed("short tunnel build: too many records"));
         }
         let mut out = Vec::with_capacity(self.wire_size());
-        // len <= 8, приведение без потерь
-        out.push(u8::try_from(self.records.len()).unwrap_or(u8::MAX));
+        // len <= 8 проверен выше, но конверсию всё равно делаем явной:
+        // i2pd пишет `uint8_t` и усекает (см. `AGENTS.md`).
+        out.push(crate::numeric::narrow_usize::<u8>(
+            "short tunnel build: records count",
+            self.records.len(),
+        )?);
         for rec in &self.records {
             out.extend_from_slice(&rec.to_bytes());
         }

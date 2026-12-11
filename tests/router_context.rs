@@ -1295,7 +1295,7 @@ fn tag_garlic_reply_is_unwrapped_once() {
         .wrap_symmetric_garlic(
             &keys.key,
             keys.tag_u64(),
-            &[EciesGarlicClove::wrap_local(&reply)],
+            &[EciesGarlicClove::wrap_local(&reply).expect("clove")],
         )
         .expect("wrap");
     // i2pd почти всегда дописывает padding после clove'а.
@@ -1338,7 +1338,7 @@ fn tag_garlic_for_unknown_tag_yields_nothing() {
         .wrap_symmetric_garlic(
             &keys.key,
             keys.tag_u64(),
-            &[EciesGarlicClove::wrap_local(&reply)],
+            &[EciesGarlicClove::wrap_local(&reply).expect("clove")],
         )
         .expect("wrap");
     // i2pd почти всегда дописывает padding после clove'а.
@@ -2499,7 +2499,7 @@ fn request_lease_set_sends_ecies_lookup_and_completes_on_tag_reply() {
         .wrap_symmetric_garlic(
             &reply_key,
             u64::from_le_bytes(tag_bytes),
-            &[EciesGarlicClove::wrap_local(&store_msg)],
+            &[EciesGarlicClove::wrap_local(&store_msg).expect("clove")],
         )
         .expect("tag garlic");
     let reply = I2npMessage::new(
@@ -2891,7 +2891,8 @@ fn destination_data_for_foreign_destination_is_ignored() {
     let wire = wrap_data_message(b"for someone else", 1, 2).expect("wrap Data");
     let msg = I2npMessage::new(I2npMessageType::Data, wire);
     let foreign = IdentHash::from_array([0x77; 32]);
-    let clove = uu_i2p::garlic_block::EciesGarlicClove::wrap_destination(&msg, foreign);
+    let clove =
+        uu_i2p::garlic_block::EciesGarlicClove::wrap_destination(&msg, foreign).expect("clove");
     let garlic = alice.send_blocks(bob_static, 0, &[clove]).expect("garlic");
     let envelope = GarlicBody::new(garlic).to_buffer().expect("GarlicBody");
     bob.handle_garlic(&envelope).expect("Bob handles NS");

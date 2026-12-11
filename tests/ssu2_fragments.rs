@@ -43,6 +43,7 @@ fn first_fragment_alone_is_incomplete() {
     let mut msgs = IncompleteMessages::new();
     assert!(
         msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+            .unwrap()
             .is_none()
     );
     assert_eq!(msgs.len(), 1);
@@ -56,6 +57,7 @@ fn first_then_last_completes() {
     let mut msgs = IncompleteMessages::new();
     assert!(
         msgs.handle_first_fragment(&first_block(&data[..30]), T0)
+            .unwrap()
             .is_none()
     );
 
@@ -91,6 +93,7 @@ fn follow_on_before_first_fragment() {
 
     let msg = msgs
         .handle_first_fragment(&first_block(&data[..20]), T1)
+        .unwrap()
         .expect("first finishes the message");
     assert_eq!(msg.payload(), body.as_slice());
     assert!(msgs.is_empty(), "набор должен опустеть");
@@ -108,6 +111,7 @@ fn out_of_order_fragments_fill_later() {
     let mut msgs = IncompleteMessages::new();
     assert!(
         msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+            .unwrap()
             .is_none()
     );
 
@@ -179,6 +183,7 @@ fn first_fragment_arriving_last_normalizes_assembled_message() {
 
     let msg = msgs
         .handle_first_fragment(&first_block(&data[..20]), T1)
+        .unwrap()
         .expect("первый фрагмент завершает сборку");
     assert_eq!(msg.msg_id(), MSG_ID);
     assert_eq!(msg.header().message_type as u8, TYPE_DATABASE_STORE);
@@ -198,6 +203,7 @@ fn last_fragment_stops_concatenation() {
     let mut msgs = IncompleteMessages::new();
     assert!(
         msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+            .unwrap()
             .is_none()
     );
 
@@ -235,7 +241,8 @@ fn duplicate_follow_on_is_ignored() {
     let d2 = &data[40..];
 
     let mut msgs = IncompleteMessages::new();
-    msgs.handle_first_fragment(&first_block(&data[..20]), T0);
+    msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+        .unwrap();
 
     let f1 = FollowOnFragmentBlock {
         frag: follow_on_frag_byte(1, false),
@@ -269,9 +276,11 @@ fn duplicate_first_fragment_overwrites() {
     let data = ntcp2(TYPE_DATABASE_STORE, MSG_ID, &body);
 
     let mut msgs = IncompleteMessages::new();
-    msgs.handle_first_fragment(&first_block(&data[..20]), T0);
+    msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+        .unwrap();
     // Второй первый фрагмент (длиннее) перезаписывает накопленное.
-    msgs.handle_first_fragment(&first_block(&data[..25]), T0);
+    msgs.handle_first_fragment(&first_block(&data[..25]), T0)
+        .unwrap();
 
     let rest = FollowOnFragmentBlock {
         frag: follow_on_frag_byte(1, true),
@@ -318,7 +327,8 @@ fn fragment_num_at_limit_is_rejected() {
 fn fragment_num_below_limit_is_accepted() {
     let data = ntcp2(TYPE_DATABASE_STORE, MSG_ID, &payload(40));
     let mut msgs = IncompleteMessages::new();
-    msgs.handle_first_fragment(&first_block(&data[..20]), T0);
+    msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+        .unwrap();
 
     let block = FollowOnFragmentBlock {
         frag: follow_on_frag_byte(3, true),
@@ -339,8 +349,10 @@ fn messages_are_independent() {
     let b = ntcp2(TYPE_DATABASE_STORE, other_id, &payload(40));
 
     let mut msgs = IncompleteMessages::new();
-    msgs.handle_first_fragment(&first_block(&a[..20]), T0);
-    msgs.handle_first_fragment(&first_block(&b[..20]), T0);
+    msgs.handle_first_fragment(&first_block(&a[..20]), T0)
+        .unwrap();
+    msgs.handle_first_fragment(&first_block(&b[..20]), T0)
+        .unwrap();
     assert_eq!(msgs.len(), 2);
 
     let last_a = FollowOnFragmentBlock {
@@ -361,7 +373,8 @@ fn cleanup_removes_stale_only() {
     let timeout = SSU2_INCOMPLETE_MESSAGES_CLEANUP_TIMEOUT;
     let data = ntcp2(TYPE_DATABASE_STORE, MSG_ID, &payload(40));
     let mut msgs = IncompleteMessages::new();
-    msgs.handle_first_fragment(&first_block(&data[..20]), T0);
+    msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+        .unwrap();
 
     msgs.cleanup(T0 + timeout, timeout);
     assert!(msgs.contains(MSG_ID), "на границе ещё живой");
@@ -389,6 +402,7 @@ fn fill(msgs: &mut IncompleteMessages, n: usize) {
         stream[1..5].copy_from_slice(&id.to_be_bytes());
         assert!(
             msgs.handle_first_fragment(&first_block(&stream[..20]), T0)
+                .unwrap()
                 .is_none()
         );
     }
@@ -405,6 +419,7 @@ fn new_message_is_dropped_when_limit_is_full_and_nothing_is_stale() {
     let data = ntcp2(TYPE_DATABASE_STORE, 0x00ff_ffff, &payload(40));
     assert!(
         msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+            .unwrap()
             .is_none()
     );
     assert!(!msgs.contains(0x00ff_ffff), "новый msg_id отброшен");
@@ -421,6 +436,7 @@ fn stale_messages_are_evicted_before_dropping_new_one() {
     let data = ntcp2(TYPE_DATABASE_STORE, 0x00ff_ffff, &payload(40));
     assert!(
         msgs.handle_first_fragment(&first_block(&data[..20]), now)
+            .unwrap()
             .is_none()
     );
     assert!(msgs.contains(0x00ff_ffff), "после эвикции новый принят");
@@ -437,6 +453,7 @@ fn known_msg_id_is_accepted_even_at_limit() {
     let data = ntcp2(TYPE_DATABASE_STORE, 1, &payload(40));
     assert!(
         msgs.handle_first_fragment(&first_block(&data[..20]), T0)
+            .unwrap()
             .is_none()
     );
     assert!(msgs.contains(1));

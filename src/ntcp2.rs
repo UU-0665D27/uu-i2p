@@ -2805,7 +2805,7 @@ impl Ntcp2Session {
     /// - [`Error::Malformed`] — I2NP-сообщение слишком велико или
     ///   не сериализуется.
     pub async fn send_i2np(&mut self, msg: &I2npMessage) -> Result<()> {
-        let payload = msg.to_ntcp2_bytes();
+        let payload = msg.to_ntcp2_bytes()?;
         let blocks = vec![
             Ntcp2Block::DateTime { ts: now_secs_u32() },
             Ntcp2Block::I2npMessage(payload.clone()),
@@ -3022,7 +3022,7 @@ impl Ntcp2SessionWrite {
     ///
     /// См. [`Self::send_blocks`].
     pub async fn send_i2np(&mut self, msg: &I2npMessage) -> Result<()> {
-        let payload = msg.to_ntcp2_bytes();
+        let payload = msg.to_ntcp2_bytes()?;
         debug!(i2np_len = payload.len(), "Ntcp2SessionWrite::send_i2np");
         let blocks = vec![
             Ntcp2Block::DateTime { ts: now_secs_u32() },

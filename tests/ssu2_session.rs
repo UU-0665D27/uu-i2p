@@ -142,7 +142,7 @@ fn ack_block_with_gap_matches_i2pd_encoding() {
     assert_eq!(a.acnt, 1);
     assert_eq!(a.ranges, vec![AckRange { nack: 1, ack: 6 }]);
     // ackThrough=8, acnt=1, диапазон (1, 6).
-    assert_eq!(a.to_body(), hex("00000008010106"));
+    assert_eq!(a.to_body().unwrap(), hex("00000008010106"));
     for p in [0, 1, 2, 3, 4, 5, 7, 8] {
         assert!(a.contains(p), "missing {p}");
     }

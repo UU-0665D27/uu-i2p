@@ -222,7 +222,7 @@ impl LeaseSet2 {
 
         out.push(num_leases);
         for lease in leases {
-            out.extend_from_slice(&lease.to_buffer_ls2());
+            out.extend_from_slice(&lease.to_buffer_ls2()?);
         }
 
         Ok(out)

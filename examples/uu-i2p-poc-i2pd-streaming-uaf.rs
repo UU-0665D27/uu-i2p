@@ -363,7 +363,7 @@ impl Poc {
 
         let store = DatabaseStore::new_lease_set2(self.dest_ident, self.dest_ls.to_buffer()?);
         let store_msg = I2npMessage::new(I2npMessageType::DatabaseStore, store.to_buffer()?);
-        let clove = EciesGarlicClove::wrap_local(&store_msg);
+        let clove = EciesGarlicClove::wrap_local(&store_msg)?;
         let wire = wrap_symmetric_message(&enc.session_key, tag, &[clove])?;
 
         let garlic = I2npMessage::new(I2npMessageType::Garlic, GarlicBody::new(wire).to_buffer()?);
@@ -504,7 +504,7 @@ impl Poc {
     fn data_clove(packet: &[u8], ctx: &StreamCtx) -> Result<EciesGarlicClove> {
         let data = wrap_data_message(packet, ctx.from_port, ctx.to_port)?;
         let msg = I2npMessage::new(I2npMessageType::Data, data);
-        Ok(EciesGarlicClove::wrap_local(&msg))
+        EciesGarlicClove::wrap_local(&msg)
     }
 
     /// Достаёт SYN из кловов NS и строит [`StreamCtx`].

@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use uu_i2p::{
     error::I2PError,
     ssu2_ack::{
-        AckLimits, AckRange, Ssu2AckBlock, SSU2_ACK_MIN_BODY_SIZE, SSU2_MAX_NUM_ACK_PACKETS,
-        SSU2_MAX_NUM_ACK_RANGES, SSU2_MAX_NUM_ACNT,
+        AckLimits, AckRange, SSU2_ACK_MIN_BODY_SIZE, SSU2_MAX_NUM_ACK_PACKETS,
+        SSU2_MAX_NUM_ACK_RANGES, SSU2_MAX_NUM_ACNT, Ssu2AckBlock,
     },
     ssu2_block::{Blocks, Ssu2Block, Ssu2BlockType},
 };
@@ -122,8 +122,8 @@ fn roundtrip_write_parse() {
         acnt: 2,
         ranges: vec![AckRange { nack: 1, ack: 2 }, AckRange { nack: 2, ack: 3 }],
     };
-    assert_eq!(ack.to_body(), hex::<9>("0000000a0201020203"));
-    assert_eq!(Ssu2AckBlock::parse(&ack.to_body()).unwrap(), ack);
+    assert_eq!(ack.to_body().unwrap(), hex::<9>("0000000a0201020203"));
+    assert_eq!(Ssu2AckBlock::parse(&ack.to_body().unwrap()).unwrap(), ack);
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn from_received_spec_example() {
         ack.ranges,
         vec![AckRange { nack: 1, ack: 2 }, AckRange { nack: 2, ack: 3 }]
     );
-    assert_eq!(ack.to_body(), hex::<9>("0000000a0201020203"));
+    assert_eq!(ack.to_body().unwrap(), hex::<9>("0000000a0201020203"));
 }
 
 #[test]

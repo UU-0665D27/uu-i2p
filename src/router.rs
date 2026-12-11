@@ -2318,7 +2318,7 @@ impl Router {
                 let wire = self.context.wrap_symmetric_garlic(
                     &garlic.key,
                     garlic.tag_u64(),
-                    &[EciesGarlicClove::wrap_local(&message)],
+                    &[EciesGarlicClove::wrap_local(&message)?],
                 )?;
                 let payload = GarlicBody::new(wire).to_buffer()?;
                 let inner = I2npMessage::new(I2npMessageType::Garlic, payload);
@@ -2769,7 +2769,10 @@ impl Router {
             delivery: EciesDelivery::Local,
             message_type: reply.message_type(),
             message_id: reply.msg_id(),
-            expiration_secs: u32::try_from(reply.expiration_ms() / 1000).unwrap_or(u32::MAX),
+            expiration_secs: crate::numeric::narrow::<u32, _>(
+                "build reply clove: expiration seconds",
+                reply.expiration_ms() / 1000,
+            )?,
             payload: reply.payload().to_vec(),
         };
         let wire = self.context.wrap_symmetric_garlic(

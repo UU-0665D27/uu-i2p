@@ -205,16 +205,17 @@ impl LocalDestination {
         // `published timestamp` обязан возрастать, иначе флудфилл
         // отбросит LS как не более новый (`Destination.cpp:1628-1632`).
         let published = now_s.max(u64::from(self.last_published_timestamp).saturating_add(1));
-        let published = u32::try_from(published).unwrap_or(u32::MAX);
+        let published =
+            crate::numeric::narrow::<u32, _>("leaseset2: published timestamp", published)?;
         let max_end_ms = desired
             .iter()
             .map(|lease| lease.end_date_ms)
             .max()
             .unwrap_or(0);
-        let expires = u32::try_from(max_end_ms / 1000)
-            .unwrap_or(u32::MAX)
-            .saturating_sub(published);
-        let expires = u16::try_from(expires).unwrap_or(u16::MAX);
+        // i2pd: `expires = (int)expirationTime - publishedTimestamp` и
+        // `htobe16buf`, то есть знак и разрядность не проверяются.
+        let expires = (max_end_ms / 1000).saturating_sub(u64::from(published));
+        let expires = crate::numeric::narrow::<u16, _>("leaseset2: expires", expires)?;
 
         let lease_set = LeaseSet2::builder()
             .published_timestamp(published)

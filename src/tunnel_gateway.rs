@@ -179,7 +179,13 @@ impl TunnelGatewayBuffer {
         // первый фрагмент
         di[0] |= FLAG_FRAGMENTED;
         di.extend_from_slice(&msg_id.to_be_bytes());
-        di.extend_from_slice(&u16::try_from(first_size).unwrap_or(u16::MAX).to_be_bytes());
+        di.extend_from_slice(
+            &crate::numeric::narrow_usize::<u16>(
+                "tunnel gateway: first fragment size",
+                first_size,
+            )?
+            .to_be_bytes(),
+        );
         let cur = self.current.get_or_insert_with(Vec::new);
         cur.extend_from_slice(di);
         cur.extend_from_slice(&msg[..first_size]);
@@ -199,7 +205,13 @@ impl TunnelGatewayBuffer {
             let mut cur = Vec::with_capacity(size + FOLLOW_ON_HEADER_SIZE);
             cur.push(flag);
             cur.extend_from_slice(&msg_id.to_be_bytes());
-            cur.extend_from_slice(&u16::try_from(size).unwrap_or(u16::MAX).to_be_bytes());
+            cur.extend_from_slice(
+                &crate::numeric::narrow_usize::<u16>(
+                    "tunnel gateway: follow-on fragment size",
+                    size,
+                )?
+                .to_be_bytes(),
+            );
             cur.extend_from_slice(&msg[sent..sent + size]);
             self.current = Some(cur);
             if !is_last || self.remaining() == 0 {

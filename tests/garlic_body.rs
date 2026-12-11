@@ -204,7 +204,7 @@ fn body_garlic_via_i2np_ntcp2_bytes_roundtrip() {
     let body = I2npBody::Garlic(GarlicBody::new(payload));
     let msg = I2npMessage::from_body(body.clone()).unwrap();
 
-    let ntcp2_bytes = msg.to_ntcp2_bytes();
+    let ntcp2_bytes = msg.to_ntcp2_bytes().unwrap();
     let parsed_msg = I2npMessage::from_ntcp2_bytes(&ntcp2_bytes).unwrap();
     let parsed_body = parsed_msg.parse_body().unwrap();
     assert_eq!(parsed_body, body);

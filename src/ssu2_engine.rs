@@ -51,7 +51,7 @@ use std::time::Duration;
 
 use tracing::{debug, trace, warn};
 
-use crate::error::I2PError;
+use crate::error::{I2PError, Result};
 use crate::i2np_message::I2npMessage;
 use crate::ssu2_ack::Ssu2AckBlock;
 use crate::ssu2_block::{
@@ -625,7 +625,7 @@ impl Ssu2DataSession {
             );
         }
         for event in collector.events {
-            self.apply_event(event, policy, congestion, now, now_secs, &mut report);
+            self.apply_event(event, policy, congestion, now, now_secs, &mut report)?;
         }
         trace!(
             packet_num = header.packet_num,
@@ -637,6 +637,11 @@ impl Ssu2DataSession {
     }
 
     /// Применяет одно событие блока к состоянию сессии.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::NumericRange`] — блок `First Fragment` несёт
+    /// `expiration`, не влезающий в `u32` секунд (i2pd усекает его).
     fn apply_event<P: Ssu2Policy, C: Ssu2CongestionPolicy>(
         &mut self,
         event: BlockEvent,
@@ -645,13 +650,13 @@ impl Ssu2DataSession {
         now: Duration,
         now_secs: u64,
         report: &mut RecvReport,
-    ) {
+    ) -> Result<()> {
         trace!(block = ?event_kind(&event), "apply_event: dispatching block");
         match event {
             BlockEvent::I2np(body) => self.accept_i2np_body(&body, report),
             BlockEvent::FirstFragment(body) => {
                 if let Ok(block) = FirstFragmentBlock::parse(&body)
-                    && let Some(msg) = self.incomplete.handle_first_fragment(&block, now)
+                    && let Some(msg) = self.incomplete.handle_first_fragment(&block, now)?
                 {
                     self.accept_i2np(msg, report);
                 }
@@ -731,6 +736,7 @@ impl Ssu2DataSession {
             BlockEvent::RelayIntro(body) => report.pending.push(PendingBlock::RelayIntro(body)),
             BlockEvent::PeerTest(body) => report.pending.push(PendingBlock::PeerTest(body)),
         }
+        Ok(())
     }
 
     /// Применяет блок `Address` (наш внешний адрес глазами пира).

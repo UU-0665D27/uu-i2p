@@ -19,6 +19,37 @@ fn roundtrip_block(block: &GarlicBlock) {
     assert_eq!(&parsed, block);
 }
 
+#[test]
+fn wrap_local_expiration_overflow_is_numeric_range() {
+    let header = uu_i2p::I2npHeader {
+        message_type: I2npMessageType::Data,
+        msg_id: 1,
+        expiration_ms: (u64::from(u32::MAX) + 1) * 1000,
+        size: 0,
+        checksum: None,
+    };
+    let msg = uu_i2p::I2npMessage::with_header(header, vec![]);
+    assert!(matches!(
+        EciesGarlicClove::wrap_local(&msg),
+        Err(I2PError::NumericRange { .. })
+    ));
+}
+
+#[test]
+fn to_i2np_message_payload_overflow_is_numeric_range() {
+    let clove = EciesGarlicClove {
+        delivery: EciesDelivery::Local,
+        message_type: I2npMessageType::Data,
+        message_id: 1,
+        expiration_secs: 1,
+        payload: vec![0u8; usize::from(u16::MAX) + 1],
+    };
+    assert!(matches!(
+        clove.to_i2np_message(),
+        Err(I2PError::NumericRange { .. })
+    ));
+}
+
 // ---- constants ----------------------------------------------------
 
 #[test]

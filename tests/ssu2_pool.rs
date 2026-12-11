@@ -102,7 +102,10 @@ async fn make_node_full(advertised_port: Option<u16>, ban: Option<Arc<BanList>>)
     let ri_bytes = ri.to_buffer().expect("serialize own RouterInfo");
     let local = Ssu2Local::new(static_keys, intro, ri_bytes.clone(), DEFAULT_NET_ID, false)
         .expect("Ssu2Local")
-        .with_private_keys(keys);
+        .with_private_keys(keys)
+        // Loopback — reserved-адрес; иначе `PeerTest` msg 5 не пойдёт
+        // (i2pd `Transports::IsInReservedRange`, фикс `5d082222`).
+        .with_check_reserved(false);
     info!(
         %addr,
         published_port = port,

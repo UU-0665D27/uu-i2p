@@ -98,6 +98,11 @@ pub struct Ssu2AckBlock {
 }
 
 /// Приводит значение к `u8`, насыщая на `255`.
+///
+/// Это не усечение: i2pd сам ограничивает `acnt`/диапазоны константой
+/// [`SSU2_MAX_NUM_ACNT`] (255) перед записью в `uint8_t`
+/// (`SSU2Session.cpp:3101-3208`), поэтому насыщение повторяет его
+/// `std::min (..., SSU2_MAX_NUM_ACNT)`.
 fn clamp_u8(v: u64) -> u8 {
     u8::try_from(v).unwrap_or(u8::MAX)
 }
@@ -304,12 +309,13 @@ impl<'a> Ssu2Block<'a> for Ssu2AckBlock {
         })
     }
 
-    fn write_body(&self, out: &mut Vec<u8>) {
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&self.ack_through.to_be_bytes());
         out.push(self.acnt);
         for r in &self.ranges {
             out.push(r.nack);
             out.push(r.ack);
         }
+        Ok(())
     }
 }

@@ -1331,6 +1331,86 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   свой RI собирается заново ([`crate::RouterContext::build_own_database_store`]),
   поэтому гонка не воспроизводится.
 
+## 29. `URL::parse`: host не валидируется (`]`/`[`/`@` внутри), `%` не раскодируется, порт 0 = дефолтный (логика / мелкое)
+
+- Файл: `libi2pd/HTTP.cpp:104-200`, `i2p::http::URL::parse`; используется в
+  `libi2pd_client/HTTPProxy.cpp` и в reseed (`libi2pd/Reseed.cpp`,
+  `reseed.proxy`).
+- Что не так: парсер режет строку по `://`, первому `/`, первому `@` и
+  первому `:`/`/`, но не проверяет, что осталось в host. Поэтому
+  принимаются заведомо кривые адреса:
+  - `http://a]b:1` → host `a]b` (закрывающая скобка без открывающей);
+  - `http://a@b@c:1` → user `a`, host `b@c` (второй `@` остаётся в host);
+  - `http://[::1]/x` → host `::1`, порт дефолтный — ок, а `http://[::1]` →
+    host `::1`; но `[` не в начале host (`http://a[b:1`) — host `a[b`;
+  - `host:0` → `strtoul` даёт 0, `port == 0` трактуется вызывающим кодом
+    как «порт по умолчанию» (`GetPort()` подставляет 80/1080), т.е. явный
+    `:0` молча превращается в обычный порт;
+  - `%XX` в user/pass/host **не раскодируется** — `%40` остаётся `%40`,
+    а не `@`; для `Proxy-Authorization` это даёт другую строку, чем ждёт
+    пользователь.
+- Триггер: любой `reseed.proxy`/HTTP-прокси с таким URL; на практике —
+  опечатка или попытка передать пароль с `@`/`%` без кодирования.
+- Последствие: подключение к не тому хосту (`b@c`), неверные учётные
+  данные, либо тихое использование дефолтного порта вместо явного `0`.
+  Крэша/OOB нет — чисто семантика.
+- Фикс в i2pd: не будет. Разработчик (`orignal`) знает об этом классе
+  проблем в своём HTTP-коде и собирается заменить реализацию на
+  `boost.http` (см. отдельный стенд с фаззингом boost.http), а текущий
+  `URL::parse` оставлен как есть. На `3.0.0-289-gb0e0f321` поведение
+  прежнее; у нас оно повторено один в один.
+- Разбор/репро: собрал `/tmp/opencode/url_parse_test.cpp` против
+  `libi2pd.a` и прогнал набор строк — результаты выше. Наш
+  `src/reseed_proxy.rs` повторяет это один в один (тест
+  `tests/reseed_proxy.rs`), чтобы фаззинг искал расхождения с i2pd, а не
+  с «правильным» URL-парсером.
+
+## 30. Молчаливые числовые усечения в I2NP/LeaseSet2/garlic (категория: логика / UB)
+
+- Файлы и места (все — неявное сужение `uint64`/`size_t` в более узкий
+  тип, без проверки диапазона):
+  - `libi2pd/I2NPProtocol.h:242-247` (`I2NPMessage::ToNTCP2`):
+    `htobe32buf (..., bufbe64toh (expiration) / 1000LL)`, а
+    `htobe32buf` объявлен как `void htobe32buf(void*, uint32_t)`
+    (`libi2pd/I2PEndian.h:149`) — `uint64_t` усекается до `uint32_t`.
+    То же в `libi2pd/SSU2Session.cpp:3227,3240` и
+    `libi2pd/NTCP2.cpp:1437` (они зовут `ToNTCP2`).
+  - `libi2pd/ECIESX25519AEADRatchetSession.cpp:1319-1341`
+    (`CreateGarlicClove`): `uint16_t cloveSize = payloadLength + 9 + 1`
+    (payloadLength уже `uint16_t`, `+10` может переполнить) и
+    `htobe32buf (buf + 5, GetExpiration () / 1000)` — снова
+    `uint64_t` → `uint32_t`.
+  - `libi2pd/LeaseSet.cpp:928-962` (`LocalLeaseSet2`): `auto expires =
+    (int)expirationTime - publishedTimestamp;` — `expirationTime`
+    (`uint32_t`) кастуется в `int` (после 2038 года это уже
+    implementation-defined), разность с `uint64_t` идёт в
+    `htobe16buf` — усечение до `uint16_t`.
+  - Наш прежний код повторял это через `u32::try_from(...).unwrap_or(u32::MAX)`,
+    `u16::try_from(...).unwrap_or(u16::MAX)`, `u64 → u16` и т.п.
+- Триггер: сообщение/Lease` с `expiration`/`endDate` за границей целевого
+  типа (год > 2106 для `u32` секунд, `expires > 65535` секунд для LS2,
+  payload > 64 КиБ для I2NP-заголовка). На обычном времени не видно, на
+  фаззинге — тихое искажение поля, а не отказ.
+- Последствие: i2pd отправляет на провод усечённое время/размер;
+  принимающая сторона видит «просроченное» или «слишком позднее»
+  сообщение, размер блока не сходится с payload'ом. OOB нет, но
+  поведение зависит от реализации C++ (UB в `(int)`), а не от протокола.
+- Фикс в i2pd: нет; это класс `uint64_t → uint32_t/uint16_t`, апстрим
+  его не трогает. У нас заведён [`I2PError::NumericRange`]
+  (`src/error.rs`, `src/numeric.rs`): функция, выполняющая конверсию,
+  возвращает ошибку, а вызывающий (вплоть до фаззера) решает, что с ней
+  делать. Правило записано в `AGENTS.md`, «Числовые конверсии».
+- Разбор/репро: `cargo test --test numeric`, тесты
+  `tests/lease.rs::ls2_end_date_overflow_is_numeric_range`,
+  `tests/i2np_message.rs::ntcp2_bytes_expiration_overflow_is_numeric_range`,
+  `tests/garlic_block.rs::{wrap_local_expiration_overflow_is_numeric_range,
+  to_i2np_message_payload_overflow_is_numeric_range}`; фаззер
+  `LeaseSet2` считает `NumericRange` при пере-сериализации находкой.
+- Отдельно: `SSU2Session.cpp:3101-3208` (`CreateAckBlock`) усекает `acnt`
+  до `uint8_t` **намеренно** — перед записью стоит
+  `std::min (..., SSU2_MAX_NUM_ACNT)`; у нас это
+  `ssu2_ack::clamp_u8`, и это не баг.
+
 ## Шаблон новой записи
 
 ```markdown

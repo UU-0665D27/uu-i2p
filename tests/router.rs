@@ -512,11 +512,9 @@ fn wrap_router_garlic(router_static_public: &[u8; 32], message: &I2npMessage) ->
         garlic_block::{EciesGarlicClove, GarlicBlock, serialize_blocks},
     };
 
-    let blocks = serialize_blocks(
-        &[GarlicBlock::EciesGarlicClove(EciesGarlicClove::wrap_local(
-            message,
-        ))],
-    )
+    let blocks = serialize_blocks(&[GarlicBlock::EciesGarlicClove(
+        EciesGarlicClove::wrap_local(message).expect("clove"),
+    )])
     .expect("serialize blocks");
 
     let ephemeral = I2PX25519Keys::generate();

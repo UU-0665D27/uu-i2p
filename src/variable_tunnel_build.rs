@@ -145,7 +145,10 @@ impl VariableTunnelBuildBody {
             ));
         }
         let mut out = Vec::with_capacity(self.wire_size());
-        out.push(u8::try_from(self.records.len()).unwrap_or(u8::MAX));
+        out.push(crate::numeric::narrow_usize::<u8>(
+            "variable tunnel build: records count",
+            self.records.len(),
+        )?);
         for rec in &self.records {
             out.extend_from_slice(&rec.to_bytes());
         }

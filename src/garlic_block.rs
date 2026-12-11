@@ -302,15 +302,13 @@ impl EciesGarlicClove {
     ///
     /// Удобно для случая «послать одно I2NP-сообщение через garlic».
     /// `expiration_secs` берётся из `msg.expiration_ms() / 1000`.
-    #[must_use]
-    pub fn wrap_local(msg: &I2npMessage) -> Self {
-        Self {
-            delivery: EciesDelivery::Local,
-            message_type: msg.message_type(),
-            message_id: msg.msg_id(),
-            expiration_secs: u32::try_from(msg.expiration_ms() / 1000).unwrap_or(u32::MAX),
-            payload: msg.payload().to_vec(),
-        }
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::NumericRange`], если секунды не влезают в `u32`
+    /// (`CreateGarlicClove` в i2pd молча усекает `uint64_t`).
+    pub fn wrap_local(msg: &I2npMessage) -> Result<Self> {
+        Self::wrap_for(msg, EciesDelivery::Local)
     }
 
     /// Оборачивает [`I2npMessage`] в clove с delivery
@@ -321,15 +319,26 @@ impl EciesGarlicClove {
     /// `eGarlicDeliveryTypeDestination << 5` и хеш **получателя**
     /// (`ECIESX25519AEADRatchetSession.cpp:1319-1345`). Получатель
     /// берёт clove только если это его собственный `IdentHash`.
-    #[must_use]
-    pub fn wrap_destination(msg: &I2npMessage, destination: IdentHash) -> Self {
-        Self {
-            delivery: EciesDelivery::Destination(destination),
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::wrap_local`].
+    pub fn wrap_destination(msg: &I2npMessage, destination: IdentHash) -> Result<Self> {
+        Self::wrap_for(msg, EciesDelivery::Destination(destination))
+    }
+
+    /// Общая часть [`Self::wrap_local`]/[`Self::wrap_destination`].
+    fn wrap_for(msg: &I2npMessage, delivery: EciesDelivery) -> Result<Self> {
+        Ok(Self {
+            delivery,
             message_type: msg.message_type(),
             message_id: msg.msg_id(),
-            expiration_secs: u32::try_from(msg.expiration_ms() / 1000).unwrap_or(u32::MAX),
+            expiration_secs: crate::numeric::narrow::<u32, _>(
+                "garlic clove: expiration seconds",
+                msg.expiration_ms() / 1000,
+            )?,
             payload: msg.payload().to_vec(),
-        }
+        })
     }
 
     /// Восстанавливает [`I2npMessage`] из clove'а.
@@ -337,17 +346,24 @@ impl EciesGarlicClove {
     /// `msg_id` и `expiration_ms` берутся из clove'а, `payload` —
     /// из clove'а. `checksum` устанавливается в `None` (в garlic
     /// checksum не используется).
-    #[must_use]
-    pub fn to_i2np_message(&self) -> I2npMessage {
-        let size = u16::try_from(self.payload.len()).unwrap_or(u16::MAX);
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::NumericRange`], если payload не влезает в `u16`
+    /// поля `size` I2NP-заголовка: i2pd кладёт `size_t` в `uint16_t`
+    /// (`I2NPMessage` size) и усекает его.
+    pub fn to_i2np_message(&self) -> Result<I2npMessage> {
         let header = crate::i2np::I2npHeader {
             message_type: self.message_type,
             msg_id: self.message_id,
             expiration_ms: u64::from(self.expiration_secs) * 1000,
-            size,
+            size: crate::numeric::narrow_usize::<u16>(
+                "garlic clove: i2np payload size",
+                self.payload.len(),
+            )?,
             checksum: None,
         };
-        I2npMessage::with_header(header, self.payload.clone())
+        Ok(I2npMessage::with_header(header, self.payload.clone()))
     }
 }
 // --- типы блоков ---------------------------------------------------------

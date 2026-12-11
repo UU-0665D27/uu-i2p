@@ -57,7 +57,7 @@ fn quick_ack_without_datetime() {
     let b = blocks(&out.payload);
     assert_eq!(b.len(), 2);
     assert_eq!(b[0].0, Ssu2BlockType::Ack);
-    assert_eq!(b[0].1, ack.to_body());
+    assert_eq!(b[0].1, ack.to_body().unwrap());
     assert_eq!(b[1].0, Ssu2BlockType::Padding);
     assert_eq!(last, 0, "без DateTime счётчик не двигается");
 }
@@ -180,9 +180,9 @@ fn path_challenge_layout() {
         ]
     );
     assert_eq!(b[0].1, 99u32.to_be_bytes().to_vec());
-    assert_eq!(b[1].1, addr.to_body());
+    assert_eq!(b[1].1, addr.to_body().unwrap());
     assert_eq!(b[2].1, 0x1122_3344_5566_7788u64.to_be_bytes().to_vec());
-    assert_eq!(b[3].1, ack.to_body());
+    assert_eq!(b[3].1, ack.to_body().unwrap());
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn path_response_layout() {
             Ssu2BlockType::Padding,
         ]
     );
-    assert_eq!(b[1].1, addr.to_body());
+    assert_eq!(b[1].1, addr.to_body().unwrap());
     assert_eq!(b[2].1, data.to_vec());
 }
 
@@ -295,7 +295,7 @@ fn reassemble(
             match kind {
                 Ssu2BlockType::FirstFragment => {
                     let block = FirstFragmentBlock::parse(&body).expect("first fragment");
-                    if let Some(msg) = incomplete.handle_first_fragment(&block, now) {
+                    if let Some(msg) = incomplete.handle_first_fragment(&block, now).unwrap() {
                         return Some(msg);
                     }
                 }
@@ -344,7 +344,7 @@ fn fragmented_message_splits_and_reassembles() {
     assert_eq!(plan.packets.len(), 3);
     assert_eq!(
         blocks(&plan.packets[0].payload),
-        vec![(Ssu2BlockType::Ack, empty_ack().to_body())]
+        vec![(Ssu2BlockType::Ack, empty_ack().to_body().unwrap())]
     );
     assert_eq!(
         blocks(&plan.packets[1].payload)[0].0,

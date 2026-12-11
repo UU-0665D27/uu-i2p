@@ -2,6 +2,10 @@
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use uu_i2p::{
+        I2PAddress, I2PPrivateKeys, I2PTag, MAX_RI_BUFFER_SIZE, RouterInfo,
+        router_info::FullRouterInfo,
+    };
+    use uu_i2p::{
         error::I2PError,
         ssu2_block::{
             AddressBlock, Blocks, DateTimeBlock, FirstFragmentBlock, FirstPacketNumberBlock,
@@ -13,10 +17,6 @@ mod tests {
             Ssu2RelayResponseCode, Ssu2TerminationReason, TerminationBlock, follow_on_frag_byte,
             write_block, write_raw_block,
         },
-    };
-    use uu_i2p::{
-        router_info::FullRouterInfo, I2PAddress, I2PPrivateKeys, I2PTag, RouterInfo,
-        MAX_RI_BUFFER_SIZE,
     };
 
     // ---- hex helper -----------------------------------------------------
@@ -234,8 +234,8 @@ mod tests {
         let b = DateTimeBlock {
             timestamp: 0xDEAD_BEEF,
         };
-        assert_eq!(b.to_body(), hex::<4>("deadbeef"));
-        assert_eq!(DateTimeBlock::parse(&b.to_body()).unwrap(), b);
+        assert_eq!(b.to_body().unwrap(), hex::<4>("deadbeef"));
+        assert_eq!(DateTimeBlock::parse(&b.to_body().unwrap()).unwrap(), b);
         assert_eq!(DateTimeBlock::TYPE, Ssu2BlockType::DateTime);
     }
 
@@ -265,8 +265,11 @@ mod tests {
             rdelay: 0x0B0C,
             more: vec![0xAA, 0xBB],
         };
-        assert_eq!(b.to_body(), hex::<14>("0102030405060708090a0b0caabb"));
-        assert_eq!(OptionsBlock::parse(&b.to_body()).unwrap(), b);
+        assert_eq!(
+            b.to_body().unwrap(),
+            hex::<14>("0102030405060708090a0b0caabb")
+        );
+        assert_eq!(OptionsBlock::parse(&b.to_body().unwrap()).unwrap(), b);
     }
 
     #[test]
@@ -296,7 +299,7 @@ mod tests {
         assert_eq!(b.fragment_number(), 0);
         assert_eq!(b.num_fragments(), 1);
         assert_eq!(b.router_info, &[0xDE, 0xAD]);
-        assert_eq!(b.to_body(), vec![0x03, 0x01, 0xDE, 0xAD]);
+        assert_eq!(b.to_body().unwrap(), vec![0x03, 0x01, 0xDE, 0xAD]);
     }
 
     #[test]
@@ -431,7 +434,7 @@ mod tests {
         let b = I2npBlock::parse(&body).unwrap();
         assert_eq!(b.0.msg_id(), 0x1122_3344);
         assert_eq!(b.0.payload(), b"hello");
-        assert_eq!(b.to_body(), body);
+        assert_eq!(b.to_body().unwrap(), body);
         assert_eq!(I2npBlock::TYPE, Ssu2BlockType::I2npMessage);
     }
 
@@ -451,7 +454,7 @@ mod tests {
         let body = i2np_body(0x0102_0304, 7, b"part");
         let b = FirstFragmentBlock::parse(&body).unwrap();
         assert_eq!(b.0.payload(), b"part");
-        assert_eq!(b.to_body(), body);
+        assert_eq!(b.to_body().unwrap(), body);
         assert_eq!(FirstFragmentBlock::TYPE, Ssu2BlockType::FirstFragment);
     }
 
@@ -479,7 +482,7 @@ mod tests {
         assert!(b.is_last());
         assert_eq!(b.msg_id, 0xCAFE_BABE);
         assert_eq!(b.data, b"more");
-        assert_eq!(b.to_body(), body);
+        assert_eq!(b.to_body().unwrap(), body);
     }
 
     #[test]
@@ -506,7 +509,7 @@ mod tests {
         assert_eq!(b.reason, 7);
         assert_eq!(b.reason_kind(), Some(Ssu2TerminationReason::ClockSkew));
         assert_eq!(b.additional, b"details");
-        assert_eq!(b.to_body(), body);
+        assert_eq!(b.to_body().unwrap(), body);
     }
 
     #[test]
@@ -548,7 +551,7 @@ mod tests {
             port: 0x1234,
             ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         };
-        let body = b.to_body();
+        let body = b.to_body().unwrap();
         assert_eq!(body.len(), 6);
         assert_eq!(body, vec![0x12, 0x34, 10, 0, 0, 1]);
         assert_eq!(AddressBlock::parse(&body).unwrap(), b);
@@ -561,7 +564,7 @@ mod tests {
             port: 0xABCD,
             ip: IpAddr::V6(ip),
         };
-        let body = b.to_body();
+        let body = b.to_body().unwrap();
         assert_eq!(body.len(), 18);
         assert_eq!(AddressBlock::parse(&body).unwrap(), b);
     }
@@ -596,8 +599,8 @@ mod tests {
         let b = RelayTagBlock {
             relay_tag: 0x0102_0304,
         };
-        assert_eq!(b.to_body(), hex::<4>("01020304"));
-        assert_eq!(RelayTagBlock::parse(&b.to_body()).unwrap(), b);
+        assert_eq!(b.to_body().unwrap(), hex::<4>("01020304"));
+        assert_eq!(RelayTagBlock::parse(&b.to_body().unwrap()).unwrap(), b);
         assert!(matches!(
             RelayTagBlock::parse(&[0u8; 3]),
             Err(I2PError::InvalidLength { expected: 4, .. })
@@ -610,8 +613,8 @@ mod tests {
             expires: 0x1122_3344,
             token: 0x0102_0304_0506_0708,
         };
-        assert_eq!(b.to_body(), hex::<12>("112233440102030405060708"));
-        assert_eq!(NewTokenBlock::parse(&b.to_body()).unwrap(), b);
+        assert_eq!(b.to_body().unwrap(), hex::<12>("112233440102030405060708"));
+        assert_eq!(NewTokenBlock::parse(&b.to_body().unwrap()).unwrap(), b);
         assert!(matches!(
             NewTokenBlock::parse(&[0u8; 11]),
             Err(I2PError::InvalidLength {
@@ -625,11 +628,11 @@ mod tests {
     fn path_challenge_and_response_roundtrip() {
         let data = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         let c = PathChallengeBlock { data: &data };
-        assert_eq!(c.to_body(), data.to_vec());
+        assert_eq!(c.to_body().unwrap(), data.to_vec());
         assert_eq!(PathChallengeBlock::parse(&data).unwrap(), c);
 
         let r = PathResponseBlock { data: &data };
-        assert_eq!(r.to_body(), data.to_vec());
+        assert_eq!(r.to_body().unwrap(), data.to_vec());
         assert_eq!(PathResponseBlock::parse(&data).unwrap(), r);
     }
 
@@ -638,8 +641,11 @@ mod tests {
         let b = FirstPacketNumberBlock {
             first_packet_number: 0x0000_0007,
         };
-        assert_eq!(b.to_body(), hex::<4>("00000007"));
-        assert_eq!(FirstPacketNumberBlock::parse(&b.to_body()).unwrap(), b);
+        assert_eq!(b.to_body().unwrap(), hex::<4>("00000007"));
+        assert_eq!(
+            FirstPacketNumberBlock::parse(&b.to_body().unwrap()).unwrap(),
+            b
+        );
         assert!(matches!(
             FirstPacketNumberBlock::parse(&[0u8; 3]),
             Err(I2PError::InvalidLength { expected: 4, .. })
@@ -650,7 +656,7 @@ mod tests {
     fn padding_roundtrip() {
         let data = [0u8; 8];
         let b = PaddingBlock { data: &data };
-        assert_eq!(b.to_body(), data.to_vec());
+        assert_eq!(b.to_body().unwrap(), data.to_vec());
         assert_eq!(PaddingBlock::parse(&data).unwrap(), b);
     }
 
@@ -685,7 +691,7 @@ mod tests {
         assert_eq!(b.endpoint.port, 0x1234);
         assert_eq!(b.endpoint.ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         assert_eq!(b.signature, &signature);
-        assert_eq!(b.to_body(), body);
+        assert_eq!(b.to_body().unwrap(), body);
         assert_eq!(RelayRequestBlock::TYPE, Ssu2BlockType::RelayRequest);
 
         // Проводная сборка/разбор через Blocks.
@@ -712,7 +718,7 @@ mod tests {
             endpoint,
             signature: &[],
         };
-        let body = b.to_body();
+        let body = b.to_body().unwrap();
         assert_eq!(body.len(), 15 + 18);
         assert_eq!(RelayRequestBlock::parse(&body).unwrap(), b);
     }
@@ -773,7 +779,7 @@ mod tests {
         assert_eq!(b.version, 2);
         assert_eq!(b.endpoint.unwrap().port, 0xABCD);
         assert_eq!(b.signature, &sig_and_token);
-        assert_eq!(b.to_body(), body);
+        assert_eq!(b.to_body().unwrap(), body);
         assert_eq!(RelayResponseBlock::TYPE, Ssu2BlockType::RelayResponse);
     }
 
@@ -788,7 +794,7 @@ mod tests {
             endpoint: None,
             signature: &[0xAA; 64],
         };
-        let body = b.to_body();
+        let body = b.to_body().unwrap();
         assert_eq!(body.len(), 12 + 64);
         assert_eq!(body[11], 0); // csz
         let parsed = RelayResponseBlock::parse(&body).unwrap();
@@ -836,7 +842,7 @@ mod tests {
             },
             signature: &signature,
         };
-        let body = b.to_body();
+        let body = b.to_body().unwrap();
         assert_eq!(body.len(), 47 + 6 + 3);
         assert_eq!(body[46], 6); // asz
         assert_eq!(RelayIntroBlock::parse(&body).unwrap(), b);
@@ -874,7 +880,7 @@ mod tests {
         assert_eq!(b.flag, 0);
         assert_eq!(b.router_hash, None);
         assert_eq!(b.data, &data);
-        assert_eq!(b.to_body(), body);
+        assert_eq!(b.to_body().unwrap(), body);
         assert_eq!(PeerTestBlock::TYPE, Ssu2BlockType::PeerTest);
     }
 
@@ -889,7 +895,7 @@ mod tests {
         assert_eq!(b.msg, 2);
         assert_eq!(b.router_hash, Some(hash));
         assert_eq!(b.data, &data);
-        assert_eq!(b.to_body(), body);
+        assert_eq!(b.to_body().unwrap(), body);
         assert!(PeerTestBlock::has_router_hash(2));
         assert!(PeerTestBlock::has_router_hash(4));
         assert!(!PeerTestBlock::has_router_hash(1));

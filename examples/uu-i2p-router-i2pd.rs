@@ -854,7 +854,7 @@ async fn main() {
     let script = run_script(Arc::clone(&counters), options);
     let loop_task =
         tokio::spawn(
-            async move { run_router(router, pools, &ri_bytes, own, options, script).await },
+            async move { Box::pin(run_router(router, pools, &ri_bytes, own, options, script)).await },
         );
 
     // Ждём `Established`: его приносит наблюдатель из цикла роутера.

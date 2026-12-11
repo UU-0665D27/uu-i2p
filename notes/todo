@@ -2106,6 +2106,46 @@ LS2 с crypto type >= 5 наш `src/ecies_ratchet.rs` не откроет сес
    `~/.local/opt/i2pd-reseed` при `ssu2.version = 3/4` и
    `ntcp2.version = 3/4/5`.
 
+39. **Числовые усечения: `NumericRange` + PeerTest на reserved-адрес.**
+
+i2pd молча сужает числа в нескольких протокольных местах (см.
+`notes/i2pd-bugs.md`, п. 30): `htobe32buf(uint64_t expiration/1000)`
+(`I2NPProtocol.h:242-247`), `htobe32buf(GetExpiration()/1000)` и
+`uint16_t cloveSize = payloadLength + 10` в `CreateGarlicClove`
+(`ECIESX25519AEADRatchetSession.cpp:1319-1341`), `(int)expirationTime -
+publishedTimestamp` → `htobe16buf` в `LocalLeaseSet2`
+(`LeaseSet.cpp:928-962`), `uint8_t` счётчики записей в tunnel build.
+Вместо `unwrap_or(MAX)`/`as` теперь `I2PError::NumericRange` и
+`src/numeric.rs::narrow`; ошибка поднимается до вызывающего.
+
+Затронуто: `i2np_message::to_ntcp2_bytes`, `garlic_block`
+(`wrap_local`/`wrap_destination`/`to_i2np_message`), `lease`
+(`to_buffer_ls2`), `local_destination` (published/expires),
+`router`/`router_context` (garlic/tunnel test), `ssu2_block`
+(`write_body`/`to_body`/`append_address` → `Result`), `ssu2_ack`,
+`ssu2_fragments::handle_first_fragment`, `ssu2_engine::apply_event`,
+`ssu2_send`, `stream` (mtu/resend delay), `tunnel_gateway`,
+`short_tunnel_build`, `variable_tunnel_build`.
+
+Фаззер `LeaseSet2` получил behavior assert: `NumericRange` при
+пере-сериализации успешно разобранного LS2 — находка (на реальном
+диапазоне секунды `u32` влезают обратно), а не «ожидаемый отказ».
+
+Заодно `5d082222`: SSU2 PeerTest msg 2 не отправляет msg 5, если
+endpoint Алисы в reserved-диапазоне (`SSU2Session.cpp:2704`,
+`IsInReservedRange`). Гейт — `reservedrange` (`check_reserved`),
+иначе netns-стенд на `10.66.0.0/24` перестаёт видеть результат теста.
+`reserved` в `Ssu2Local` — enum, чтобы не глушить
+`clippy::struct_excessive_bools`.
+
+Тесты: `tests/numeric.rs`, `tests/net_util.rs`,
+`tests/lease.rs::ls2_end_date_overflow_is_numeric_range`,
+`tests/i2np_message.rs::ntcp2_bytes_expiration_overflow_is_numeric_range`,
+`tests/garlic_block.rs::{wrap_local_expiration_overflow_is_numeric_range,
+to_i2np_message_payload_overflow_is_numeric_range}`;
+`tests/ssu2_pool.rs::peer_test_between_three_pools` теперь поднимает
+узлы с `with_check_reserved(false)` (loopback — reserved).
+
 ## Грепы следующей итерации
 
 ```sh
@@ -2666,6 +2706,12 @@ Basic-авторизация; разбор ответов; успех/отказ
 ## Грепы следующей итерации
 
 ```sh
+# NumericRange: где ещё остались насыщающие конверсии
+grep -rn "unwrap_or(u16::MAX)\|unwrap_or(u32::MAX)\|unwrap_or(u8::MAX)\|unwrap_or(usize::MAX)" src | head -40
+grep -rn "narrow_usize\|numeric::narrow" src | head -40
+# PeerTest на reserved-адрес (5d082222)
+grep -n "IsInReservedRange" -B4 -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
+grep -n "check_reserved\|ReservedCheck" -A6 src/ssu2_pool.rs
 # профили пиров (следующая итерация): IsReal/IsUnreachable/IsLowRate
 grep -n "class RouterProfile\|IsReal\|IsUnreachable\|IsLowRate\|GetLastUpdateTime\|SaveProfile" -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Profiling.h
 grep -n "RouterProfile::" -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Profiling.cpp | head -120

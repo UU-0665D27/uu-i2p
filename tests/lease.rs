@@ -61,7 +61,7 @@ mod tests {
     #[test]
     fn ls2_roundtrip_with_whole_seconds() {
         let lease = Lease::new(ident(0x42), 0x1234_5678, 1_700_000_000_000);
-        let bytes = lease.to_buffer_ls2();
+        let bytes = lease.to_buffer_ls2().unwrap();
         assert_eq!(bytes.len(), LEASE2_SIZE);
         let back = Lease::parse_ls2(&bytes).unwrap();
         assert_eq!(back, lease);
@@ -70,7 +70,7 @@ mod tests {
     #[test]
     fn ls2_end_date_is_seconds_in_wire() {
         let lease = Lease::new(ident(0x42), 0x1234_5678, 1_700_000_000_000);
-        let buf = lease.to_buffer_ls2();
+        let buf = lease.to_buffer_ls2().unwrap();
         // 1_700_000_000 в big-endian u32 = 0x6553F100
         assert_eq!(&buf[36..40], &[0x65, 0x53, 0xF1, 0x00]);
     }
@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn ls2_to_ls1_round_trip_preserves_fields() {
         let orig = Lease::new(ident(0x99), 42, 1_700_000_000_000);
-        let bytes = orig.to_buffer_ls2();
+        let bytes = orig.to_buffer_ls2().unwrap();
         let back = Lease::parse_ls2(&bytes).unwrap();
         assert_eq!(back.tunnel_gateway, orig.tunnel_gateway);
         assert_eq!(back.tunnel_id, orig.tunnel_id);
@@ -166,11 +166,22 @@ mod tests {
     }
 
     #[test]
+    fn ls2_end_date_overflow_is_numeric_range() {
+        // Секунды не влезают в u32 (год > 2106): i2pd усекает их в
+        // `htobe32`, мы обязаны вернуть NumericRange.
+        let lease = Lease::new(ident(0x42), 1, (u64::from(u32::MAX) + 1) * 1000);
+        assert!(matches!(
+            lease.to_buffer_ls2(),
+            Err(I2PError::NumericRange { .. })
+        ));
+    }
+
+    #[test]
     fn ls2_sub_second_precision_lost() {
         // end_date_ms не кратен 1000 — при round-trip через LS2
         // миллисекунды «оседают» на границу секунды.
         let orig = Lease::new(ident(1), 1, 1_700_000_000_500);
-        let back = Lease::parse_ls2(&orig.to_buffer_ls2()).unwrap();
+        let back = Lease::parse_ls2(&orig.to_buffer_ls2().unwrap()).unwrap();
         assert_eq!(back.end_date_ms, 1_700_000_000_000);
     }
 }

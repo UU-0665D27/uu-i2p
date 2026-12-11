@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use tracing::{debug, warn};
 
+use crate::error::Result;
 use crate::i2np_message::I2npMessage;
 use crate::ssu2_block::{FirstFragmentBlock, FollowOnFragmentBlock};
 
@@ -170,14 +171,21 @@ impl IncompleteMessages {
 
     /// `HandleFirstFragment`.
     ///
-    /// `Some` — сборка завершилась сразу: сообщение уже было в наборе и всех
-    /// недостающих продолжений хватило (это перезапись первого фрагмента, в
-    /// i2pd `msg` заменяется целиком).
+    /// `Ok(Some)` — сборка завершилась сразу: сообщение уже было в наборе и
+    /// всех недостающих продолжений хватило (это перезапись первого фрагмента,
+    /// в i2pd `msg` заменяется целиком). `Ok(None)` — фрагмент принят, но
+    /// сообщение ещё не собрано либо отброшено по лимиту.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::NumericRange`], если `expiration` первого фрагмента не
+    /// влезает в `u32` секунд (i2pd усекает его в `htobe32buf`). На проводе
+    /// это недостижимо: `expiration` там и так `u32`.
     pub fn handle_first_fragment(
         &mut self,
         block: &FirstFragmentBlock,
         now: Duration,
-    ) -> Option<I2npMessage> {
+    ) -> Result<Option<I2npMessage>> {
         let msg_id = block.0.msg_id();
         let found = self.incomplete.contains_key(&msg_id);
         if !found && !self.admit_new(now) {
@@ -185,9 +193,9 @@ impl IncompleteMessages {
                 msg_id,
                 "handle_first_fragment: incomplete limit reached, fragment dropped"
             );
-            return None;
+            return Ok(None);
         }
-        let ntcp2 = block.0.to_ntcp2_bytes();
+        let ntcp2 = block.0.to_ntcp2_bytes()?;
         let entry = self
             .incomplete
             .entry(msg_id)
@@ -197,9 +205,9 @@ impl IncompleteMessages {
         entry.last_insert_time = now;
         let complete = found && entry.concat_out_of_sequence();
         if complete {
-            self.take_complete(msg_id)
+            Ok(self.take_complete(msg_id))
         } else {
-            None
+            Ok(None)
         }
     }
 
