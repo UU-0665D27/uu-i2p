@@ -2193,6 +2193,29 @@ i2pd: `HandleCloveI2NPMessage` сразу отбрасывает clove с тип
 `tests/router_context.rs::handle_garlic_rejects_nested_garlic_clove`
 (под старым кодом мусорный вложенный garlic дал бы `Err`).
 
+43. **Разбор остальных коммитов i2pd `c536494c..b0e0f321`.**
+
+- `9f30548f` (SSU2: повтор `TokenRequest` по таймеру; `headerXLen`
+  вместо жёстких 48) — у нас уже правильно: `ssu2_conn` хранит
+  `sent_handshake` как готовые пакеты целиком (`remember_handshake`),
+  `TokenRequest` туда попадает, а `headerX`-буфера нет, поэтому
+  лишних 32 байт при повторе не уходит. Действий не нужно.
+- `147c6938` (SOCKS-сервер: `AUTHNUM == 0` → `AUTH_UNACCEPTABLE`) —
+  SOCKS-сервера у нас нет (есть только клиент в `reseed_proxy.rs`),
+  не применимо. Учесть при реализации `tcp_bind_os`/SOCKS-прокси.
+- `7c1b52b4` (b32/b33: обрезанный адрес оставлял хвост ключа
+  неинициализированным) — не применимо: `Tag::from_base32`/
+  `I2PHash::from_base32` идут через `base32::decode_to::<N>` и требуют
+  точную длину; b33/AddressBook/Blinding не реализованы.
+- `77d589b6` (`ssu2.mtu4`/`ssu2.mtu6`: не сужать `int` из `GetMTU` до
+  `uint16_t`) — не применимо: опций MTU и `GetMTU` нет, `max_payload`
+  считается от `SSU2_MAX_PACKET_SIZE`. Учесть, когда появится
+  `ssu2.mtu4/6` и определение MTU интерфейса (это же нужно для
+  `AdjustMaxPayloadSize` от локального адреса, сейчас 1500 всегда).
+- `e83c2b92`, `5ab332dd`, `4bf3dbf1` — реализованы (итерации 42–44).
+  `2c218561` (Profiling stan: длительность сессий по транспортам),
+  `dfe1ddd7` — по-прежнему отложены: профилей/`limits.zombies` ещё нет.
+
 ## Грепы следующей итерации
 
 ```sh
