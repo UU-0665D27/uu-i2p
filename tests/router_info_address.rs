@@ -175,20 +175,36 @@ mod tests {
 
     #[test]
     fn same_subnet_v6_56_positive() {
-        let a =
-            I2PAddress::ntcp2_published("2001:db8:1:2:3:4:5:6".parse().unwrap(), 1, key(1), [0; 16]);
-        let b =
-            I2PAddress::ntcp2_published("2001:db8:1:2:3:4:5:7".parse().unwrap(), 2, key(2), [0; 16]);
+        let a = I2PAddress::ntcp2_published(
+            "2001:db8:1:2:3:4:5:6".parse().unwrap(),
+            1,
+            key(1),
+            [0; 16],
+        );
+        let b = I2PAddress::ntcp2_published(
+            "2001:db8:1:2:3:4:5:7".parse().unwrap(),
+            2,
+            key(2),
+            [0; 16],
+        );
         assert!(a.is_same_subnet(&b));
     }
 
     #[test]
     fn same_subnet_v6_56_negative() {
-        let a =
-            I2PAddress::ntcp2_published("2001:db8:1:2:3:4:5:6".parse().unwrap(), 1, key(1), [0; 16]);
+        let a = I2PAddress::ntcp2_published(
+            "2001:db8:1:2:3:4:5:6".parse().unwrap(),
+            1,
+            key(1),
+            [0; 16],
+        );
         // отличие в сегменте 3 (байт 5), а он входит в /56
-        let c =
-            I2PAddress::ntcp2_published("2001:db8:2:0:0:0:0:0".parse().unwrap(), 3, key(3), [0; 16]);
+        let c = I2PAddress::ntcp2_published(
+            "2001:db8:2:0:0:0:0:0".parse().unwrap(),
+            3,
+            key(3),
+            [0; 16],
+        );
         assert!(!a.is_same_subnet(&c));
     }
     #[test]
@@ -213,10 +229,18 @@ mod tests {
     /// → одна /56-подсеть.
     #[test]
     fn same_subnet_v6_56_boundary_byte7_is_outside() {
-        let a =
-            I2PAddress::ntcp2_published("2001:db8:1:2:3:4:5:6".parse().unwrap(), 1, key(1), [0; 16]);
-        let b =
-            I2PAddress::ntcp2_published("2001:db8:1:3:0:0:0:0".parse().unwrap(), 2, key(2), [0; 16]);
+        let a = I2PAddress::ntcp2_published(
+            "2001:db8:1:2:3:4:5:6".parse().unwrap(),
+            1,
+            key(1),
+            [0; 16],
+        );
+        let b = I2PAddress::ntcp2_published(
+            "2001:db8:1:3:0:0:0:0".parse().unwrap(),
+            2,
+            key(2),
+            [0; 16],
+        );
         assert!(
             a.is_same_subnet(&b),
             "byte 7 is outside /56, addresses must be in the same subnet"
@@ -230,8 +254,10 @@ mod tests {
     /// → разные /56.
     #[test]
     fn same_subnet_v6_56_boundary_byte6_is_inside() {
-        let a = I2PAddress::ntcp2_published("2001:db8:1:0200::".parse().unwrap(), 1, key(1), [0; 16]);
-        let c = I2PAddress::ntcp2_published("2001:db8:1:0300::".parse().unwrap(), 2, key(2), [0; 16]);
+        let a =
+            I2PAddress::ntcp2_published("2001:db8:1:0200::".parse().unwrap(), 1, key(1), [0; 16]);
+        let c =
+            I2PAddress::ntcp2_published("2001:db8:1:0300::".parse().unwrap(), 2, key(2), [0; 16]);
         assert!(
             !a.is_same_subnet(&c),
             "byte 6 is inside /56, addresses must be in different subnets"

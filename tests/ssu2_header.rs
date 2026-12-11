@@ -1,13 +1,13 @@
 #[cfg(test)]
 mod tests {
-    use rand::{rngs::StdRng, SeedableRng};
+    use rand::{SeedableRng, rngs::StdRng};
     use uu_i2p::{
         error::I2PError,
         ssu2_header::{
-            header_mask, obfuscate_cover_header, obfuscate_extended_header, obfuscate_header,
-            ConnectionId, LongHeader, ShortHeader, Ssu2MessageType,
-            SSU2_FLAG_IMMEDIATE_ACK_REQUESTED, SSU2_MAX_PACKET_SIZE_IPV4,
-            SSU2_MAX_PACKET_SIZE_IPV6, SSU2_MIN_PACKET_SIZE, SSU2_VERSION,
+            ConnectionId, LongHeader, SSU2_FLAG_IMMEDIATE_ACK_REQUESTED, SSU2_MAX_PACKET_SIZE_IPV4,
+            SSU2_MAX_PACKET_SIZE_IPV6, SSU2_MIN_PACKET_SIZE, SSU2_VERSION, ShortHeader,
+            Ssu2MessageType, header_mask, obfuscate_cover_header, obfuscate_extended_header,
+            obfuscate_header,
         },
     };
 

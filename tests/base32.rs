@@ -36,7 +36,10 @@ mod tests {
 
     #[test]
     fn invalid_char_lowercase() {
-        assert!(matches!(decode("MZXW6"), Err(I2PError::InvalidBase32(b'M'))));
+        assert!(matches!(
+            decode("MZXW6"),
+            Err(I2PError::InvalidBase32(b'M'))
+        ));
     }
 
     #[test]

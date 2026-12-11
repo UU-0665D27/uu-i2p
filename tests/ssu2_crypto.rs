@@ -2,11 +2,11 @@
 mod tests {
     use sha2::{Digest, Sha256};
     use uu_i2p::{
+        NoiseSymmetricState,
         ssu2_crypto::{
             aead_nonce, derive_data_phase_keys, init_noise_ssu2_state, sess_create_header_key,
             session_confirmed_header_key,
         },
-        NoiseSymmetricState,
     };
 
     // ---- hex helper -----------------------------------------------------

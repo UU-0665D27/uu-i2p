@@ -852,10 +852,9 @@ async fn main() {
     } = local;
     let options = RunOptions::from_args(&args);
     let script = run_script(Arc::clone(&counters), options);
-    let loop_task =
-        tokio::spawn(
-            async move { Box::pin(run_router(router, pools, &ri_bytes, own, options, script)).await },
-        );
+    let loop_task = tokio::spawn(async move {
+        Box::pin(run_router(router, pools, &ri_bytes, own, options, script)).await
+    });
 
     // Ждём `Established`: его приносит наблюдатель из цикла роутера.
     match tokio::time::timeout(Duration::from_secs(ESTABLISH_TIMEOUT_SECS), established).await {
