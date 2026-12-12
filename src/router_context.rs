@@ -84,6 +84,7 @@ use crate::{
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tracing::{debug, info, trace, warn};
@@ -2226,9 +2227,9 @@ impl RouterContext {
     /// затем — `netdb`. Это соответствует поведению i2pd: свой RI
     /// всегда доступен, даже если его нет в netDb.
     #[must_use]
-    pub fn find_router(&self, ident: &IdentHash) -> Option<&FullRouterInfo> {
+    pub fn find_router(&self, ident: &IdentHash) -> Option<Arc<FullRouterInfo>> {
         if ident == self.own_ident_hash() {
-            Some(&self.own_ri)
+            Some(Arc::new(self.own_ri.clone()))
         } else {
             self.netdb.get(ident)
         }
@@ -3055,7 +3056,7 @@ impl RouterContext {
             lookup.lookup_type,
             LookupType::RouterInfo | LookupType::Normal
         ) && let Some(ri) = self.netdb.get(&lookup.key)
-            && self.netdb.is_reachable(ri)
+            && self.netdb.is_reachable(ri.as_ref())
         {
             let ri_bytes = ri.to_buffer()?;
             let ds = DatabaseStore::new_router_info(lookup.key, &ri_bytes, 0, None)?;

@@ -2350,7 +2350,7 @@ impl Router {
                 None => (None, false, false),
                 Some(ri) => (
                     Some(ri.to_buffer()?),
-                    self.context.netdb().is_reachable(ri),
+                    self.context.netdb().is_reachable(ri.as_ref()),
                     // i2pd `PostMessages`: слишком старый и не
                     // high-bandwidth роутер — не звоним.
                     ri.body().version.unwrap_or(0) >= NETDB_MIN_ALLOWED_VERSION

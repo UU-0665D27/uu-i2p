@@ -301,18 +301,18 @@ impl Store {
             // i2pd удаляет с диска, но оставляет в памяти
             // (`NetDb.cpp:727-731`). Если он позже «оживёт», `saved`
             // уже пуст и файл запишется заново.
-            if !netdb.is_reachable(ri) {
-                if self.saved.remove(ident).is_some() {
-                    let path = path_for(&self.root, ident);
+            if !netdb.is_reachable(ri.as_ref()) {
+                if self.saved.remove(&ident).is_some() {
+                    let path = path_for(&self.root, &ident);
                     remove_file(&path);
                     report.removed += 1;
                 }
                 continue;
             }
-            if self.saved.get(ident) == Some(&ri.body().timestamp) {
+            if self.saved.get(&ident) == Some(&ri.body().timestamp) {
                 continue;
             }
-            match self.save(ri) {
+            match self.save(ri.as_ref()) {
                 Ok(()) => report.saved += 1,
                 Err(error) => {
                     tracing::warn!(

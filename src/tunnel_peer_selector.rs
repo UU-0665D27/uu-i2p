@@ -57,16 +57,17 @@ use crate::{
     router_info::FullRouterInfo,
     tunnel_pool::{HopRequest, RouterPeer, TCSR_START_VALUE, TunnelPeerSelector},
 };
+use std::sync::Arc;
 
 /// Сколько раз `SelectNextHop` пробует выбрать хопа, прежде чем сдаться
 /// (`TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS`, `TunnelPool.h:37`).
 pub const TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS: usize = 3;
 
 /// Селектор хопов поверх netDb.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct NetDbPeerSelector<'a> {
     netdb: &'a NetDb,
-    own: &'a FullRouterInfo,
+    own: Arc<FullRouterInfo>,
     now_ms: u64,
     now_s: u64,
     high_bandwidth: bool,
@@ -86,10 +87,10 @@ impl<'a> NetDbPeerSelector<'a> {
     /// `now_ms` нужен для правила `IsHighCongestion`: высокая загрузка
     /// (`E`) действует 15 минут от timestamp'а RI.
     #[must_use]
-    pub const fn new(netdb: &'a NetDb, own: &'a FullRouterInfo, now_ms: u64) -> Self {
+    pub fn new(netdb: &'a NetDb, own: &FullRouterInfo, now_ms: u64) -> Self {
         Self {
             netdb,
-            own,
+            own: Arc::new(own.clone()),
             now_ms,
             now_s: now_ms / 1000,
             high_bandwidth: false,
@@ -137,11 +138,11 @@ impl<'a> NetDbPeerSelector<'a> {
     }
 
     /// Предыдущий хоп: собственный RI или запись из netDb.
-    fn prev(&self, prev: Option<&IdentHash>) -> Option<&'a FullRouterInfo> {
+    fn prev(&self, prev: Option<&IdentHash>) -> Option<Arc<FullRouterInfo>> {
         match prev {
-            Some(ident) if ident == self.own.ident_hash() => Some(self.own),
+            Some(ident) if ident == self.own.ident_hash() => Some(Arc::clone(&self.own)),
             Some(ident) => self.netdb.get(ident),
-            None => Some(self.own),
+            None => Some(Arc::clone(&self.own)),
         }
     }
 
@@ -243,12 +244,12 @@ impl TunnelPeerSelector for NetDbPeerSelector<'_> {
         // выбранный хоп, даже если профиль говорит `IsBad`: лучше плохой
         // хоп, чем пустой путь.
         let mut check_is_real = self.check_is_real;
-        let mut hop: Option<&FullRouterInfo> = None;
+        let mut hop: Option<Arc<FullRouterInfo>> = None;
         for _ in 0..TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS {
-            let candidates: Vec<&FullRouterInfo> = self
+            let candidates: Vec<Arc<FullRouterInfo>> = self
                 .netdb
                 .iter()
-                .filter(|(_, ri)| self.eligible(ri, prev, request, check_is_real))
+                .filter(|(_, ri)| self.eligible(ri.as_ref(), prev.as_ref(), request, check_is_real))
                 .map(|(_, ri)| ri)
                 .collect();
             if candidates.is_empty() {
@@ -261,8 +262,8 @@ impl TunnelPeerSelector for NetDbPeerSelector<'_> {
             }
             // Повторы возможны: i2pd тоже не исключает уже проверенных.
             let index = usize::try_from(rng.next_u32()).unwrap_or(0) % candidates.len();
-            let candidate = candidates[index];
-            hop = Some(candidate);
+            let candidate = Arc::clone(&candidates[index]);
+            hop = Some(Arc::clone(&candidate));
             if self.netdb.profile_is_bad(
                 candidate.ident_hash(),
                 self.now_s,
@@ -271,9 +272,9 @@ impl TunnelPeerSelector for NetDbPeerSelector<'_> {
             ) {
                 continue;
             }
-            return Self::peer(candidate);
+            return Self::peer(candidate.as_ref());
         }
-        hop.and_then(Self::peer)
+        hop.and_then(|ri| Self::peer(ri.as_ref()))
     }
 
     fn find_peer(&self, ident: &IdentHash) -> Option<RouterPeer> {
@@ -281,6 +282,6 @@ impl TunnelPeerSelector for NetDbPeerSelector<'_> {
         if !ri.is_ecies() {
             return None;
         }
-        Self::peer(ri)
+        Self::peer(ri.as_ref())
     }
 }

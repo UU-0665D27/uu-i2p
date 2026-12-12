@@ -515,7 +515,7 @@ mod tests {
             db.insert(make_ri(s, 100, false));
         }
         for (h, ri) in db.iter() {
-            assert_eq!(db.get(h).unwrap().ident_hash(), ri.ident_hash());
+            assert_eq!(db.get(&h).unwrap().ident_hash(), ri.ident_hash());
         }
     }
 
@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(db.closest_routers(&ident(0), 5).len(), 2);
         assert_eq!(db.closest_floodfills(&ident(0), 5).len(), 1);
         for (h, _) in db.iter() {
-            assert_eq!(db.unreachable(h), Some(false));
+            assert_eq!(db.unreachable(&h), Some(false));
         }
     }
 
@@ -644,7 +644,7 @@ mod tests {
         db.insert(make_ri(1, 100, false));
         db.insert(make_ri(2, 100, false));
         db.insert(make_ri(3, 100, false));
-        let all: Vec<IdentHash> = db.iter().map(|(h, _)| *h).collect();
+        let all: Vec<IdentHash> = db.iter().map(|(h, _)| h).collect();
 
         let target = ident(0x77);
         let now = 1_700_000_000_000u64;
@@ -796,7 +796,7 @@ mod tests {
         let now = 1_700_000_000_000u64;
         let now_s = now / 1000;
         let mut db = db_over_threshold(now);
-        let peer = *db.iter().next().map(|(ident, _)| ident).unwrap();
+        let peer = db.iter().next().map(|(ident, _)| ident).unwrap();
         db.update_profile(&peer, now_s, |profile| {
             profile.set_unreachable(true, now_s);
         });
@@ -825,7 +825,7 @@ mod tests {
         let now = 1_700_000_000_000u64;
         let now_s = now / 1000;
         let mut db = db_over_threshold(now);
-        let peer = *db.iter().next().map(|(ident, _)| ident).unwrap();
+        let peer = db.iter().next().map(|(ident, _)| ident).unwrap();
         // Пометка старше `PEER_PROFILE_UNREACHABLE_INTERVAL`.
         db.update_profile(&peer, now_s, |profile| {
             profile.set_unreachable(true, now_s.saturating_sub(500));
@@ -943,7 +943,7 @@ mod tests {
         assert!(!report.checked, "uptime меньше 10 минут");
         assert_eq!(report.expired, 0, "без проверки никто не истекает");
         assert!(
-            db.iter().all(|(_, ri)| db.is_reachable(ri)),
+            db.iter().all(|(_, ri)| db.is_reachable(ri.as_ref())),
             "флаги не тронуты"
         );
     }
@@ -969,15 +969,17 @@ mod tests {
         assert_eq!(report.expired, 2);
         assert_eq!(report.unreachable, 2);
         assert_eq!(
-            db.iter().filter(|(_, ri)| db.is_reachable(ri)).count(),
+            db.iter()
+                .filter(|(_, ri)| db.is_reachable(ri.as_ref()))
+                .count(),
             db.len() - 2
         );
 
         // Подключение к одному из помеченных снимает флаг
         // (`NetDb.cpp:724`), второй остаётся недостижимым.
-        let first = *db
+        let first = db
             .iter()
-            .find(|(_, ri)| !db.is_reachable(ri))
+            .find(|(_, ri)| !db.is_reachable(ri.as_ref()))
             .map(|(ident, _)| ident)
             .unwrap();
         let connected: HashSet<IdentHash> = std::iter::once(first).collect();
@@ -992,7 +994,12 @@ mod tests {
         // Второй ранее помеченный остаётся, и на его место истекает
         // ещё одна старая запись (проверка останавливается на 90).
         assert_eq!(report.unreachable, 2);
-        assert_eq!(db.iter().filter(|(_, ri)| !db.is_reachable(ri)).count(), 2);
+        assert_eq!(
+            db.iter()
+                .filter(|(_, ri)| !db.is_reachable(ri.as_ref()))
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1018,11 +1025,11 @@ mod tests {
     #[test]
     fn too_few_routers_revives_expired() {
         let now = 1_700_000_000_000u64;
-        let mut ri = make_ri(1, now - 27 * 60 * 60 * 1000, false);
+        let ri = make_ri(1, now - 27 * 60 * 60 * 1000, false);
         let ident_ri = *ri.ident_hash();
-        ri.set_unreachable(true);
         let mut db = NetDb::new();
         db.insert(ri);
+        db.set_unreachable(&ident_ri, true, now / 1000);
 
         let own = ident(0);
         let connected = HashSet::new();

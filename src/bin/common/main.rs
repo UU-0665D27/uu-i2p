@@ -424,7 +424,7 @@ async fn reseed_if_needed(
     let routers = context.netdb().len();
     let floodfills = context.netdb().floodfills().count();
     let has_usable_peer = context.netdb().iter().any(|(ident, ri)| {
-        *ident != own && context.netdb().is_reachable(ri) && ri.has_valid_addresses()
+        ident != own && context.netdb().is_reachable(ri.as_ref()) && ri.has_valid_addresses()
     });
     if !reseed::needs_reseed(&config.reseed, routers, floodfills, has_usable_peer) {
         info!(

@@ -3516,3 +3516,66 @@ grep -n "Duplicated\|IsDuplicated\|isOlder" -B10 -A10 \
 grep -n "AddRouterInfo\|GetProfile" -B4 -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
 grep -rn "TunnelBuildThrottle\|is_throttled_build\|refresh_own_ri_if_due" -B4 -A12 src/
 ```
+
+# Итерация 2026-12-12 (52): хранение netDb через трейт (WANTS.txt п.2)
+
+## План
+
+WANTS.txt п.2: пользователь библиотеки сам решает, где хранить пиров и
+их профили — в памяти, файлом на пира, одной БД (sqlite) или во внешнем
+API (S3). Значит, `NetDb` не должен держать `HashMap` у себя.
+
+Заодно это нужно транспортам: проверка `SessionConfirmed` смотрит
+timestamp сохранённого RI и профиль пира (`Duplicated`), а пул живёт в
+своей задаче и не может брать `&NetDb`.
+
+## Что сделано
+
+- `src/netdb_storage.rs` (новый): трейт `NetDbStorage` (`Send + Sync`) —
+  `get/snapshot/contains/len/put/insert/remove/clear/retain` для RI и
+  `profile/has_profile/profile_count/update_profile/
+  update_existing_profile/retain_profiles/remove_profile/
+  mark_duplicated` для профилей. `get` возвращает `Arc<FullRouterInfo>`,
+  поэтому читатель не держит блокировку хранилища;
+- `MemoryStorage` — реализация по умолчанию, повторяет прежнюю мапу;
+  `insert` атомарен под одной записью и следует `RouterInfo::IsNewer`
+  (равный timestamp не заменяет);
+- `NetDb` хранит `Arc<dyn NetDbStorage>`; `NetDb::with_storage` —
+  конструктор для пользовательского хранилища, `NetDb::storage()` отдаёт
+  тот же `Arc` транспортам;
+- динамический флаг `RouterInfo::m_IsUnreachable` вынесен из
+  `FullRouterInfo` в `NetDb` (`HashSet<IdentHash>` под `Mutex`): это
+  runtime-состояние, в wire-формат не входит и внешнему хранилищу не
+  место;
+- методы, отдававшие ссылки на RI, теперь возвращают `Arc`
+  (`get/iter/floodfills/closest_to/closest_floodfills/closest_routers`);
+  `RouterContext::find_router` — тоже `Arc` (для своего RI — копия);
+- `NetDbPeerSelector` держит свой RI в `Arc` и больше не `Copy`.
+
+## Тесты
+
+- `tests/netdb_storage.rs` (новый): `CountingStorage` доказывает, что
+  RI, профили и `mark_duplicated` идут через подставленный трейт;
+  `MemoryStorage::insert` держит правило `IsNewer`; `NetDb::new`
+  работает на памяти;
+- обновлены `tests/netdb.rs` (динамический флаг ставится через
+  `NetDb::set_unreachable`, а не через RI) и `tests/router_context.rs`.
+
+## Не сделано
+
+- готовых реализаций «файл на пира»/sqlite/S3 нет: `netdb_store.rs`
+  по-прежнему синхронизирует память с диском (`SaveUpdated`), это не
+  `NetDbStorage`. Пользователь подставляет свою реализацию;
+- `TransportPool` ещё не получает `Arc<dyn NetDbStorage>` — это шаг
+  следующей итерации (`SessionConfirmed`/`Duplicated`).
+
+## Грепы следующей итерации
+
+```sh
+grep -rn "NetDbStorage\|MemoryStorage\|with_storage\|netdb_storage" -B4 -A12 src/ tests/
+grep -n "Duplicated\|IsDuplicated\|isOlder" -B10 -A10 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NTCP2.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
+grep -n "GetProfile\|AddRouterInfo\|FindRouter" -B4 -A14 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -rn "check_session_confirmed_router_info\|attach_netdb\|TransportPool" -B6 -A20 src/
+```

@@ -918,7 +918,7 @@ fn database_store_completes_pending_lookup() {
     // Приходит DatabaseStore с этим же RI — запрос завершается.
     // (Второй раз вставляем тот же RI — insert вернёт Stale,
     // но complete всё равно должен сработать.)
-    let ri = ctx.netdb().get(&target).unwrap().clone();
+    let ri = ctx.netdb().get(&target).unwrap();
     let ri_bytes = ri.to_buffer().unwrap();
     let ds = DatabaseStore::new_router_info(target, &ri_bytes, 0, None).unwrap();
     let payload = ds.to_buffer().unwrap();

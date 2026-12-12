@@ -39,6 +39,7 @@ pub mod net_mtu;
 pub mod net_util;
 pub mod netdb;
 pub mod netdb_requests;
+pub mod netdb_storage;
 pub mod netdb_store;
 pub mod ntcp2;
 pub mod ntcp2_pool;

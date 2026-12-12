@@ -3,6 +3,14 @@
 //! Соответствует `NetDb` из i2pd: мапа `IdentHash → RouterInfo` плюс
 //! Kademlia-выборка ближайших по XOR-метрике (для поиска floodfill'ов).
 //!
+//! ## Где хранятся пиры
+//!
+//! [`crate::netdb_storage::NetDbStorage`] — шов WANTS.txt п.2: место
+//! хранения RI и профилей выбирает пользователь библиотеки (память,
+//! файл на пира, sqlite, внешнее API). По умолчанию —
+//! [`crate::netdb_storage::MemoryStorage`]. `NetDb` не знает, как
+//! устроено хранилище, и работает через трейт.
+//!
 //! ## Что хранится
 //!
 //! [`FullRouterInfo`] — identity + body + signature. Мы храним **полный**
@@ -57,13 +65,14 @@
 use crate::IdentHash;
 use crate::config::DEFAULT_NET_ID;
 use crate::ident_metrics::create_routing_key;
+use crate::netdb_storage::{MemoryStorage, NetDbStorage};
 use crate::profiling::{PEER_PROFILE_EXPIRATION_TIMEOUT, RouterProfile};
 use crate::router_info::FullRouterInfo;
 use crate::timestamp::{date_string, now_ms};
 use rand::Rng;
 use rand::seq::SliceRandom;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Политика «этот RI недостижим» для выбора из netDb.
@@ -255,7 +264,7 @@ pub const NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL: Duration = Duration::from
 /// i2pd держит `std::vector<std::shared_ptr<RouterInfo>>
 /// m_ExploratorySelection` прямо в `NetDb`. Нам достаточно
 /// `IdentHash`: выборка всё равно живёт до следующего обновления
-/// (как и в i2pd), поэтому искать RI в `entries` на каждом запросе
+/// (как и в i2pd), поэтому искать RI в хранилище на каждом запросе
 /// не нужно.
 #[derive(Debug, Default)]
 struct ExploratorySelection {
@@ -345,7 +354,9 @@ pub struct ExpirationReport {
 /// - Порядок итерации не гарантирован (это `HashMap`).
 #[derive(Debug)]
 pub struct NetDb {
-    entries: HashMap<IdentHash, FullRouterInfo>,
+    /// RI и профили пиров. Шов WANTS.txt п.2: пользователь может
+    /// подставить своё хранилище (диск, sqlite, внешнее API).
+    storage: Arc<dyn NetDbStorage>,
     reachability: Box<dyn Reachability>,
     /// Кэш exploratory-выборки (`m_ExploratorySelection` в i2pd).
     ///
@@ -354,13 +365,12 @@ pub struct NetDb {
     /// с `mutable`-полем), а `NetDb` живёт в `RouterContext` без
     /// `&mut` на пути ответа на `DatabaseLookup`.
     exploratory: Mutex<ExploratorySelection>,
-    /// Профили пиров (`g_Profiles` / `RouterInfo::m_Profile` в i2pd).
+    /// Динамический флаг `RouterInfo::m_IsUnreachable` по `IdentHash`.
     ///
-    /// Отдельная мапа, а не поле `RouterInfo`: наш RI неизменяем.
-    /// `Mutex` — по той же причине, что и у `exploratory`: профиль
-    /// создаётся и меняется на пути выбора пира, где у нас только
-    /// `&self` (в i2pd это `GetProfile()` с `mutable`-полем).
-    profiles: Mutex<HashMap<IdentHash, RouterProfile>>,
+    /// В i2pd это поле самого `RouterInfo`, но в wire-формат оно не
+    /// входит и в хранилище пиров (WANTS п.2) ему не место: внешний
+    /// store не обязан уметь runtime-флаги. Поэтому держим отдельно.
+    unreachable: Mutex<HashSet<IdentHash>>,
 }
 
 impl Default for NetDb {
@@ -380,11 +390,21 @@ impl NetDb {
     /// Пустое хранилище с явной политикой достижимости.
     #[must_use]
     pub fn with_reachability(reachability: impl Reachability + 'static) -> Self {
+        Self::with_storage(reachability, Arc::new(MemoryStorage::new()))
+    }
+
+    /// Пустое хранилище с явной политикой достижимости и хранилищем
+    /// пиров (WANTS.txt п.2).
+    #[must_use]
+    pub fn with_storage(
+        reachability: impl Reachability + 'static,
+        storage: Arc<dyn NetDbStorage>,
+    ) -> Self {
         Self {
-            entries: HashMap::new(),
+            storage,
             reachability: Box::new(reachability),
             exploratory: Mutex::new(ExploratorySelection::default()),
-            profiles: Mutex::new(HashMap::new()),
+            unreachable: Mutex::new(HashSet::new()),
         }
     }
 
@@ -392,6 +412,23 @@ impl NetDb {
     #[must_use]
     pub fn with_net_id(net_id: i32) -> Self {
         Self::with_reachability(I2pdReachability::new(net_id))
+    }
+
+    /// Хранилище пиров (тот же `Arc`, что отдан транспортам).
+    #[must_use]
+    pub fn storage(&self) -> Arc<dyn NetDbStorage> {
+        Arc::clone(&self.storage)
+    }
+
+    /// Динамический флаг недостижимости RI.
+    fn is_unreachable_flag(&self, ident: &IdentHash) -> bool {
+        self.lock_unreachable().contains(ident)
+    }
+
+    fn lock_unreachable(&self) -> MutexGuard<'_, HashSet<IdentHash>> {
+        self.unreachable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Достижим ли RI: нет динамического флага и
@@ -403,7 +440,7 @@ impl NetDb {
     /// `unreachable = false`).
     #[must_use]
     pub fn is_reachable(&self, ri: &FullRouterInfo) -> bool {
-        !ri.is_unreachable_flag() && !self.reachability.is_unreachable(ri)
+        !self.is_unreachable_flag(ri.ident_hash()) && !self.reachability.is_unreachable(ri)
     }
 
     /// Ставит/снимает динамический флаг недостижимости и синхронизирует
@@ -420,7 +457,7 @@ impl NetDb {
     /// (`r->SetFloodfill ()`) не реализовано: `// TODO(floodfill)`,
     /// у нас нет отдельного признака «объявлен, но выключен».
     pub fn set_unreachable(&mut self, ident: &IdentHash, unreachable: bool, now_s: u64) -> bool {
-        if !self.entries.contains_key(ident) {
+        if !self.storage.contains(ident) {
             return false;
         }
         let changed = self.set_unreachable_flag(ident, unreachable);
@@ -434,10 +471,12 @@ impl NetDb {
     ///
     /// i2pd `RouterInfo::SetUnreachable`: так [`Self::expire_router_infos`]
     /// помечает RI (`NetDb.cpp:704`), не трогая профиль.
-    fn set_unreachable_flag(&mut self, ident: &IdentHash, unreachable: bool) -> bool {
-        self.entries
-            .get_mut(ident)
-            .is_some_and(|ri| ri.set_unreachable(unreachable))
+    fn set_unreachable_flag(&self, ident: &IdentHash, unreachable: bool) -> bool {
+        if unreachable {
+            self.lock_unreachable().insert(*ident)
+        } else {
+            self.lock_unreachable().remove(ident)
+        }
     }
 
     /// Есть ли в хранилище RI с таким `IdentHash`, и если есть —
@@ -446,23 +485,30 @@ impl NetDb {
     /// `None` — записи нет.
     #[must_use]
     pub fn unreachable(&self, ident: &IdentHash) -> Option<bool> {
-        self.entries.get(ident).map(|ri| !self.is_reachable(ri))
-    }
-
-    /// Захватывает мапу профилей, переживая отравление мьютекса.
-    ///
-    /// Профиль — статистика: после паники в другом потоке худшее, что
-    /// может случиться, — неточные счётчики. Ронять из-за этого роутер
-    /// (или фаззер) не нужно, поэтому `PoisonError` игнорируется, как и
-    /// у [`Self::exploratory`].
-    fn lock_profiles(&self) -> MutexGuard<'_, HashMap<IdentHash, RouterProfile>> {
-        self.profiles.lock().unwrap_or_else(PoisonError::into_inner)
+        self.storage
+            .get(ident)
+            .map(|ri| !self.is_reachable(ri.as_ref()))
     }
 
     /// Есть ли профиль для этого пира (`RouterInfo::HasProfile`).
     #[must_use]
     pub fn has_profile(&self, ident: &IdentHash) -> bool {
-        self.lock_profiles().contains_key(ident)
+        self.storage.has_profile(ident)
+    }
+
+    /// Помечен ли пир `Duplicated` (`RouterProfile::IsDuplicated`).
+    #[must_use]
+    pub fn profile_is_duplicated(&self, ident: &IdentHash) -> bool {
+        self.storage.profile_is_duplicated(ident)
+    }
+
+    /// Помечает пира `Duplicated` (`RouterProfile::Duplicated`).
+    ///
+    /// i2pd зовёт это из проверки `SessionConfirmed`, когда присланный
+    /// RI старее сохранённого и не совпал по адресу
+    /// (`NTCP2.cpp:1107`, `SSU2Session.cpp:1418`).
+    pub fn mark_duplicated(&self, ident: &IdentHash, now_s: u64) {
+        self.storage.mark_duplicated(ident, now_s);
     }
 
     /// Применяет обновление к профилю пира, создавая его при
@@ -472,23 +518,28 @@ impl NetDb {
     /// немедленным применением: `GetRouterProfile` создаёт профиль и
     /// выставляет `last_access_time`, затем вызывается `update`.
     /// Возвращает результат `update`.
+    ///
+    /// # Panics
+    ///
+    /// Если реализация [`NetDbStorage`] нарушила контракт и не вызвала
+    /// замыкание `update` ровно один раз.
     pub fn update_profile<R>(
         &self,
         ident: &IdentHash,
         now_s: u64,
         update: impl FnOnce(&mut RouterProfile) -> R,
     ) -> R {
-        let mut profiles = self.lock_profiles();
-        let profile = profiles
-            .entry(*ident)
-            .or_insert_with(|| RouterProfile::new(now_s));
-        profile.set_last_access_time(now_s);
-        let result = update(profile);
-        // Явно отпускаем мьютекс до возврата: вызывающий под ним ничего
-        // не ждёт, а класть результат `drop` мьютекса на конец scope
-        // (`clippy::significant_drop_tightening`) незачем.
-        drop(profiles);
-        result
+        // Трейт хранилища объект-безопасен, поэтому замыкание приходит
+        // как `&mut dyn FnMut`, а результат забираем из захваченной
+        // переменной. Контракт трейта: вызов ровно один.
+        let mut update = Some(update);
+        let mut result = None;
+        self.storage.update_profile(ident, now_s, &mut |profile| {
+            if let Some(update) = update.take() {
+                result = Some(update(profile));
+            }
+        });
+        result.expect("netdb storage must call update_profile closure")
     }
 
     /// «Реальная» ли история пира (`RouterProfile::IsReal`).
@@ -507,9 +558,11 @@ impl NetDb {
     /// (`NetDb.cpp:703`). Побочно сбрасывает устаревшую пометку.
     #[must_use]
     pub fn profile_is_unreachable(&self, ident: &IdentHash, now_s: u64) -> bool {
-        self.lock_profiles()
-            .get_mut(ident)
-            .is_some_and(|profile| profile.is_unreachable(now_s))
+        let mut result = false;
+        self.storage.update_existing_profile(ident, &mut |profile| {
+            result = profile.is_unreachable(now_s);
+        });
+        result
     }
 
     /// Стоит ли пропустить пира по профилю (`RouterProfile::IsBad`).
@@ -525,9 +578,11 @@ impl NetDb {
         tunnel_creation_success_rate: f64,
         rng: &mut dyn Rng,
     ) -> bool {
-        self.lock_profiles()
-            .get_mut(ident)
-            .is_some_and(|profile| profile.is_bad(now_s, tunnel_creation_success_rate, rng))
+        let mut result = false;
+        self.storage.update_existing_profile(ident, &mut |profile| {
+            result = profile.is_bad(now_s, tunnel_creation_success_rate, rng);
+        });
+        result
     }
 
     /// Удаляет профили, не обновлявшиеся
@@ -537,30 +592,29 @@ impl NetDb {
     /// Возвращает число удалённых профилей. `now_s` — секунды с epoch,
     /// как у `last_update_time` профиля.
     pub fn delete_obsolete_profiles(&mut self, now_s: u64) -> usize {
-        let mut profiles = self.lock_profiles();
-        let before = profiles.len();
-        profiles.retain(|_, profile| {
+        let before = self.storage.profile_count();
+        self.storage.retain_profiles(&mut |_, profile| {
             now_s.saturating_sub(profile.last_update_time()) < PEER_PROFILE_EXPIRATION_TIMEOUT
         });
-        before - profiles.len()
+        before - self.storage.profile_count()
     }
 
     /// Количество роутеров в хранилище.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.storage.len()
     }
 
     /// Хранилище пусто?
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.storage.is_empty()
     }
 
     /// Есть ли RI с указанным `IdentHash`.
     #[must_use]
     pub fn contains(&self, ident: &IdentHash) -> bool {
-        self.entries.contains_key(ident)
+        self.storage.contains(ident)
     }
 
     /// Добавляет `RouterInfo` в хранилище.
@@ -589,17 +643,12 @@ impl NetDb {
     /// [`crate::router_context::RouterContext::handle_database_store`].
     pub fn insert(&mut self, ri: FullRouterInfo) -> bool {
         let ident = *ri.ident_hash();
-        if let Some(existing) = self.entries.get_mut(&ident) {
-            if ri.body().timestamp > existing.body().timestamp {
-                *existing = ri;
-                true
-            } else {
-                false
-            }
-        } else {
-            self.entries.insert(ident, ri);
-            true
+        let changed = self.storage.insert(Arc::new(ri));
+        if changed {
+            // Новый RI приходит с `m_IsUnreachable = false`.
+            self.lock_unreachable().remove(&ident);
         }
+        changed
     }
 
     /// Принимает `RouterInfo`, пришедший из сети.
@@ -624,61 +673,58 @@ impl NetDb {
         let ident = *ri.ident_hash();
         let reachable = self.is_reachable(&ri);
 
-        if let Some(existing) = self.entries.get(&ident) {
+        if let Some(existing) = self.storage.get(&ident) {
             if ri.body().timestamp <= existing.body().timestamp {
                 return InsertOutcome::Stale;
             }
             if !reachable {
-                self.entries.remove(&ident);
+                self.storage.remove(&ident);
+                self.lock_unreachable().remove(&ident);
                 return InsertOutcome::Rejected;
             }
-            self.entries.insert(ident, ri);
+            self.storage.put(Arc::new(ri));
+            self.lock_unreachable().remove(&ident);
             return InsertOutcome::Updated;
         }
 
         if !reachable {
             return InsertOutcome::Rejected;
         }
-        self.entries.insert(ident, ri);
+        self.storage.put(Arc::new(ri));
         InsertOutcome::Inserted
     }
 
     /// Возвращает RI по `IdentHash`.
     #[must_use]
-    pub fn get(&self, ident: &IdentHash) -> Option<&FullRouterInfo> {
-        self.entries.get(ident)
-    }
-
-    /// Возвращает изменяемый RI по `IdentHash`.
-    ///
-    /// Изменение `body` без переподписи ломает инвариант «подпись
-    /// валидна» — caller должен понимать, что делает.
-    pub fn get_mut(&mut self, ident: &IdentHash) -> Option<&mut FullRouterInfo> {
-        self.entries.get_mut(ident)
+    pub fn get(&self, ident: &IdentHash) -> Option<Arc<FullRouterInfo>> {
+        self.storage.get(ident)
     }
 
     /// Удаляет RI, возвращает его, если был.
-    pub fn remove(&mut self, ident: &IdentHash) -> Option<FullRouterInfo> {
-        self.entries.remove(ident)
+    pub fn remove(&mut self, ident: &IdentHash) -> Option<Arc<FullRouterInfo>> {
+        self.lock_unreachable().remove(ident);
+        self.storage.remove(ident)
     }
 
     /// Удаляет всё.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.storage.clear();
+        self.lock_unreachable().clear();
     }
 
-    /// Итератор по всем записям. Порядок не гарантирован.
-    pub fn iter(&self) -> impl Iterator<Item = (&IdentHash, &FullRouterInfo)> {
-        self.entries.iter()
+    /// Снимок всех записей. Порядок не гарантирован.
+    pub fn iter(&self) -> impl Iterator<Item = (IdentHash, Arc<FullRouterInfo>)> {
+        self.storage.snapshot().into_iter()
     }
 
     /// Итератор по floodfill-роутерам.
     ///
     /// Floodfill — роутер с флагом `f` в caps. Эти роутеры участвуют
     /// в DHT: к ним идут `DatabaseLookup`, они хранят чужие RI и LS.
-    pub fn floodfills(&self) -> impl Iterator<Item = (&IdentHash, &FullRouterInfo)> {
-        self.entries
-            .iter()
+    pub fn floodfills(&self) -> impl Iterator<Item = (IdentHash, Arc<FullRouterInfo>)> {
+        self.storage
+            .snapshot()
+            .into_iter()
             .filter(|(_, ri)| ri.body().caps.is_floodfill())
     }
 
@@ -708,7 +754,7 @@ impl NetDb {
     /// `m_RouterInfos` всегда лежит свой RI (`NetDb::Start`,
     /// `NetDb.cpp:77-88`): к длине хранилища прибавляется единица.
     pub fn expire_router_infos(&mut self, facts: &ExpirationFacts<'_>) -> ExpirationReport {
-        let total = self.entries.len() + 1; // + свой RI, как в i2pd
+        let total = self.storage.len() + 1; // + свой RI, как в i2pd
         let total_floodfills = self.floodfills().count() + usize::from(facts.is_floodfill);
         let mut check_for_expiration =
             total > NETDB_MIN_ROUTERS && facts.uptime > NETDB_CHECK_FOR_EXPIRATION_UPTIME;
@@ -735,14 +781,14 @@ impl NetDb {
         };
         let mut deleted = 0usize;
         let mut deleted_floodfills = 0usize;
-        let mut plans = Vec::with_capacity(self.entries.len());
+        let mut plans = Vec::with_capacity(self.storage.len());
 
-        for (ident, ri) in &self.entries {
+        for (ident, ri) in self.storage.snapshot() {
             let body = ri.body();
             let is_floodfill = body.is_floodfill();
-            let was_unreachable = ri.is_unreachable_flag();
+            let was_unreachable = self.is_unreachable_flag(&ident);
             // `NetDb.cpp:703-704`: неистёкшая пометка профиля помечает RI.
-            let mut unreachable = was_unreachable || self.profile_is_unreachable(ident, now_s);
+            let mut unreachable = was_unreachable || self.profile_is_unreachable(&ident, now_s);
 
             // Снимаем флаг, если роутеров/флудфиллов мало или сеть офлайн.
             if unreachable
@@ -768,14 +814,14 @@ impl NetDb {
                         && !body.is_high_bandwidth()
                         && !is_floodfill
                         && (!facts.is_floodfill
-                            || xor_distance(&create_routing_key(ident, &date), facts.own)[0]
+                            || xor_distance(&create_routing_key(&ident, &date), facts.own)[0]
                                 >= 0x02)))
             {
                 unreachable = true;
             }
 
             // Подключённый или доверенный роутер всегда достижим.
-            if unreachable && (facts.connected.contains(ident) || facts.trusted.contains(ident)) {
+            if unreachable && (facts.connected.contains(&ident) || facts.trusted.contains(&ident)) {
                 unreachable = false;
             }
 
@@ -799,7 +845,7 @@ impl NetDb {
             if unreachable {
                 report.unreachable += 1;
             }
-            plans.push((*ident, unreachable));
+            plans.push((ident, unreachable));
         }
 
         for (ident, unreachable) in plans {
@@ -817,7 +863,7 @@ impl NetDb {
     where
         F: FnMut(&IdentHash, &FullRouterInfo) -> bool,
     {
-        self.entries.retain(|k, v| keep(k, v));
+        self.storage.retain(&mut |k, v| keep(k, v));
     }
 
     /// Возвращает `n` роутеров, ближайших к `target` по XOR-метрике.
@@ -839,18 +885,22 @@ impl NetDb {
     /// Kademlia-дерево (см. `KadDHT.cpp` в i2pd). Когда netDb
     /// перевалит за 10 000 — можно заменить на bucket-структуру.
     #[must_use]
-    pub fn closest_to<F>(&self, target: &IdentHash, n: usize, filter: F) -> Vec<&FullRouterInfo>
+    pub fn closest_to<F>(&self, target: &IdentHash, n: usize, filter: F) -> Vec<Arc<FullRouterInfo>>
     where
         F: Fn(&FullRouterInfo) -> bool,
     {
         if n == 0 {
             return Vec::new();
         }
-        let mut candidates: Vec<(&FullRouterInfo, [u8; 32])> = self
-            .entries
-            .values()
-            .filter(|ri| filter(ri))
-            .map(|ri| (ri, xor_distance(ri.ident_hash(), target)))
+        let mut candidates: Vec<(Arc<FullRouterInfo>, [u8; 32])> = self
+            .storage
+            .snapshot()
+            .into_iter()
+            .filter(|(_, ri)| filter(ri.as_ref()))
+            .map(|(_, ri)| {
+                let distance = xor_distance(ri.ident_hash(), target);
+                (ri, distance)
+            })
             .collect();
         // `[u8; 32]` лексикографически упорядочен по значению BE-числа,
         // так что `sort_unstable_by_key` даёт правильный порядок.
@@ -863,7 +913,7 @@ impl NetDb {
     ///
     /// Частный случай [`Self::closest_to`] с фильтром «floodfill».
     #[must_use]
-    pub fn closest_floodfills(&self, target: &IdentHash, n: usize) -> Vec<&FullRouterInfo> {
+    pub fn closest_floodfills(&self, target: &IdentHash, n: usize) -> Vec<Arc<FullRouterInfo>> {
         self.closest_floodfills_excluding(target, n, &HashSet::new())
     }
 
@@ -885,7 +935,7 @@ impl NetDb {
         target: &IdentHash,
         n: usize,
         excluded: &HashSet<IdentHash>,
-    ) -> Vec<&FullRouterInfo> {
+    ) -> Vec<Arc<FullRouterInfo>> {
         self.closest_to(target, n, |ri| {
             ri.body().caps.is_floodfill()
                 && !excluded.contains(ri.ident_hash())
@@ -899,7 +949,7 @@ impl NetDb {
     /// обход `m_RouterInfos` в i2pd (`NetDb.cpp:704`), которые
     /// отбрасывают `IsUnreachable` и неполные RI.
     #[must_use]
-    pub fn closest_routers(&self, target: &IdentHash, n: usize) -> Vec<&FullRouterInfo> {
+    pub fn closest_routers(&self, target: &IdentHash, n: usize) -> Vec<Arc<FullRouterInfo>> {
         self.closest_to(target, n, |ri| self.is_reachable(ri))
     }
 
@@ -961,7 +1011,7 @@ impl NetDb {
         now_ms: u64,
         check_is_real: bool,
     ) -> Vec<IdentHash> {
-        if n == 0 || self.entries.is_empty() {
+        if n == 0 || self.storage.is_empty() {
             return Vec::new();
         }
         let interval_ms = u64::try_from(NETDB_EXPLORATORY_SELECTION_UPDATE_INTERVAL.as_millis())
@@ -976,14 +1026,15 @@ impl NetDb {
         if stale {
             let now_secs = now_ms / 1000;
             let mut eligible: Vec<IdentHash> = self
-                .entries
-                .values()
-                .filter(|ri| {
+                .storage
+                .snapshot()
+                .into_iter()
+                .filter(|(_, ri)| {
                     !ri.body().caps.is_floodfill()
-                        && self.is_reachable(ri)
+                        && self.is_reachable(ri.as_ref())
                         && (!check_is_real || self.profile_is_real(ri.ident_hash(), now_secs))
                 })
-                .map(|ri| *ri.ident_hash())
+                .map(|(ident, _)| ident)
                 .collect();
             if eligible.len() > NETDB_MAX_EXPLORATORY_SELECTION_SIZE {
                 // i2pd: `std::sample` из eligible в случайные 500.
