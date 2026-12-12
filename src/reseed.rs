@@ -38,8 +38,9 @@
 //!
 //! ## Что не реализовано
 //!
-//! - `meshnets.yggdrasil`/`reseed.yggurls` — Yggdrasil-транспортов у
-//!   нас нет, конфиг отвергает `meshnets.yggdrasil = true`.
+//! - `reseed.yggurls` (`YggdrasilRequest`, `Reseed.cpp:837-895`) —
+//!   reseed через Yggdrasil; конфиг отвергает непустые `yggurls` при
+//!   `meshnets.yggdrasil = true`.
 
 use crate::netdb::NETDB_MAX_EXPIRATION_TIMEOUT;
 use crate::reseed_zip::{self, ZipArchive, ZipStop};

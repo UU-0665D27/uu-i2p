@@ -124,3 +124,10 @@ path = "fuzz_targets/Mtu.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "RouterInfo"
+path = "fuzz_targets/RouterInfo.rs"
+test = false
+doc = false
+bench = false

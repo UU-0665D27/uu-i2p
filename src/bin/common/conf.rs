@@ -50,6 +50,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use tracing::warn;
 use uu_i2p::reseed::ReseedOptions;
 
 /// `netId` основного I2P (`libi2pd/Config.cpp:56`).
@@ -311,6 +312,7 @@ impl Settings {
                 "ipv4 и ipv6 выключены — роутеру нечего слушать",
             ));
         }
+        let (yggdrasil, yggdrasil_address) = resolve_yggdrasil(&self.meshnets, self.ntcp2.enabled)?;
         if !self.ipv4
             && let Some(ip) = host
             && !ip.is_ipv6()
@@ -369,7 +371,7 @@ impl Settings {
             ));
         }
 
-        let reseed = resolve_reseed(&self.reseed, self.meshnets)?;
+        let reseed = resolve_reseed(&self.reseed, &self.meshnets)?;
 
         Ok(Config {
             datadir: self.datadir,
@@ -379,6 +381,8 @@ impl Settings {
             nat: self.nat,
             ipv4: self.ipv4,
             ipv6: self.ipv6,
+            yggdrasil,
+            yggdrasil_address,
             host,
             address4,
             address6,
@@ -422,7 +426,9 @@ pub struct Reseed {
     pub proxy: String,
     /// HTTPS-серверы через запятую.
     pub urls: String,
-    /// Yggdrasil-серверы (не поддержаны).
+    /// Yggdrasil-серверы reseed'а (`reseed.yggurls`). Читаются только
+    /// при `meshnets.yggdrasil`; сам reseed через Yggdrasil — следующая
+    /// итерация.
     pub yggurls: String,
     /// Следовать ли редиректам 301/302/307.
     pub followredirect: bool,
@@ -444,11 +450,14 @@ impl Default for Reseed {
 }
 
 /// Секция `[meshnets]`.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct MeshNets {
-    /// `meshnets.yggdrasil` — не поддержан.
+    /// `meshnets.yggdrasil` — включить Yggdrasil-транспорт (NTCP2 mesh).
     pub yggdrasil: bool,
+    /// `meshnets.yggaddress` — какой Yggdrasil-адрес публиковать.
+    /// Пусто — найти первый локальный (`GetYggdrasilAddress`).
+    pub yggaddress: String,
 }
 
 /// Секция `[persist]`.
@@ -651,6 +660,11 @@ pub struct Config {
     pub ipv4: bool,
     /// IPv6 включён.
     pub ipv6: bool,
+    /// `meshnets.yggdrasil` — публиковать NTCP2 mesh-адрес.
+    pub yggdrasil: bool,
+    /// `meshnets.yggaddress`; `None` — найти локальный при старте
+    /// (`GetYggdrasilAddress`, `util.cpp:700-790`).
+    pub yggdrasil_address: Option<Ipv6Addr>,
     /// `host` — внешний IP.
     pub host: Option<IpAddr>,
     /// `address4` — локальный IPv4 для bind.
@@ -842,26 +856,58 @@ fn parse_ip(key: &'static str, raw: &str) -> Result<Option<IpAddr>, Error> {
         .map_err(|_| Error::invalid(key, raw, "ожидается IP-адрес"))
 }
 
-/// Раскрывает ведущий `~` в домашний каталог.
+/// Разбирает `[meshnets]` (`Transports.cpp:1573-1593`).
 ///
-/// i2pd подставляет домашний каталог в `datadir = ~/.i2pd`; `home`
-/// передаётся снаружи, чтобы функция оставалась без обращения к env.
-///
-/// # Errors
-///
-/// [`Error::Invalid`], если путь начинается с `~`, а `home` неизвестен.
-/// Проверяет `[reseed]`/`[meshnets]` и собирает [`ReseedOptions`].
-///
-/// Yggdrasil-транспорта у нас нет (`meshnets.yggdrasil`) — такой
-/// конфиг отвергается. `reseed.proxy` разбирается по правилам
-/// `i2p::http::URL` (`Reseed.cpp:625-645`): плохой URL — ошибка, как и
-/// `Reseed: Bad proxy url` в i2pd.
-fn resolve_reseed(reseed: &Reseed, meshnets: MeshNets) -> Result<ReseedOptions, Error> {
-    if meshnets.yggdrasil {
-        return Err(Error::unsupported(
+/// Пустой `yggaddress` — `(true, None)`: адрес ищется при старте
+/// (`GetYggdrasilAddress`, `util.cpp:784-787`). Валидный, но не-Yggdrasil
+/// адрес i2pd не считает ошибкой: пишет warning и выключает mesh.
+/// Локальность проверяется в бинарнике (`IsLocalAddress`), потому что
+/// требует интерфейсов.
+fn resolve_yggdrasil(
+    meshnets: &MeshNets,
+    ntcp2_enabled: bool,
+) -> Result<(bool, Option<Ipv6Addr>), Error> {
+    if !meshnets.yggdrasil {
+        return Ok((false, None));
+    }
+    if !ntcp2_enabled {
+        return Err(Error::invalid(
             "meshnets.yggdrasil",
             "true",
-            "Yggdrasil-транспорт не реализован",
+            "Yggdrasil-адрес публикуется по NTCP2, включи ntcp2",
+        ));
+    }
+    let raw = meshnets.yggaddress.trim();
+    if raw.is_empty() {
+        // Адрес ищется при старте (`GetYggdrasilAddress`,
+        // `util.cpp:784-787`).
+        return Ok((true, None));
+    }
+    match parse_ip("meshnets.yggaddress", raw)? {
+        Some(IpAddr::V6(addr)) if uu_i2p::net_util::is_yggdrasil_v6(addr) => Ok((true, Some(addr))),
+        // i2pd: `Can't find Yggdrasil address`, `ygg = false`
+        // (`Transports.cpp:1579-1586`) — роутер продолжает работу.
+        _ => {
+            warn!(address = %raw, "conf: meshnets.yggaddress не из 0200::/7, mesh отключён");
+            Ok((false, None))
+        }
+    }
+}
+
+/// Проверяет `[reseed]` и собирает [`ReseedOptions`].
+///
+/// `reseed.proxy` разбирается по правилам `i2p::http::URL`
+/// (`Reseed.cpp:625-645`): плохой URL — ошибка, как и
+/// `Reseed: Bad proxy url` в i2pd. `reseed.yggurls` пока не поддержан:
+/// непустой список при включённом mesh — [`Error::Unsupported`].
+fn resolve_reseed(reseed: &Reseed, meshnets: &MeshNets) -> Result<ReseedOptions, Error> {
+    // i2pd читает `reseed.yggurls` только при включённом Yggdrasil
+    // (`Reseed.cpp:118-127`); сам reseed через ygg — следующая итерация.
+    if meshnets.yggdrasil && !reseed.yggurls.trim().is_empty() {
+        return Err(Error::unsupported(
+            "reseed.yggurls",
+            &reseed.yggurls,
+            "reseed через Yggdrasil ещё не реализован",
         ));
     }
     let proxy = match reseed.proxy.trim() {
@@ -894,6 +940,14 @@ fn split_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Раскрывает ведущий `~` в домашний каталог.
+///
+/// i2pd подставляет домашний каталог в `datadir = ~/.i2pd`; `home`
+/// передаётся снаружи, чтобы функция оставалась без обращения к env.
+///
+/// # Errors
+///
+/// [`Error::Invalid`], если путь начинается с `~`, а `home` неизвестен.
 pub fn expand_tilde(raw: &str, home: Option<&str>) -> Result<PathBuf, Error> {
     if raw == "~" || raw.starts_with("~/") {
         let Some(home) = home else {

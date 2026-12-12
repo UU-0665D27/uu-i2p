@@ -23,8 +23,10 @@
 //!
 //! - `router.info` не переиспользуется: caps/floodfill берутся из
 //!   конфигурации, а не из прошлого запуска;
-//! - `meshnets.yggdrasil` не поддержан (конфиг
-//!   отвергает непустые значения);
+//! - `meshnets.yggdrasil` публикует NTCP2 mesh-адрес и принимает
+//!   входящие на v6-listener'е, но второй listener под ygg, когда
+//!   включён `ipv4`, не поднимается (один пул — один listener);
+//!   `reseed.yggurls` — следующая итерация;
 //! - постквантовые версии транспортов не поддерживаются.
 
 mod conf;
@@ -34,6 +36,7 @@ use std::{
     error::Error as StdError,
     fs,
     io::ErrorKind,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -46,6 +49,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 use uu_i2p::{
     AppConfig, BanList, I2PX25519Keys, NetDbStore, Ntcp2Local, Ntcp2Transport, Router, RouterApp,
     RouterConfig, RouterContext, Ssu2Local, Ssu2Pool, TunnelPoolConfig,
+    net_iface::{self, SystemInterfaceAddresses},
     reseed::{self, HttpsReseedSource},
     router::SystemClock,
 };
@@ -179,6 +183,72 @@ fn init_logging(config: &conf::Config) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// Yggdrasil-адрес для публикации (`Transports.cpp:1568-1598`).
+///
+/// Явный `meshnets.yggaddress` должен быть локальным
+/// (`IsLocalAddress`); иначе i2pd пишет warning и выключает Yggdrasil.
+/// Пустой — берём первый локальный `0200::/7`
+/// (`GetYggdrasilAddress`, `util.cpp:784-787`).
+fn resolve_yggdrasil(config: &conf::Config) -> Option<Ipv6Addr> {
+    if !config.yggdrasil {
+        return None;
+    }
+    let interfaces = SystemInterfaceAddresses;
+    if let Some(addr) = config.yggdrasil_address {
+        if net_iface::has_address(&interfaces, addr) {
+            return Some(addr);
+        }
+        warn!(
+            %addr,
+            "common: meshnets.yggaddress не найден на интерфейсах, Yggdrasil отключён"
+        );
+        return None;
+    }
+    net_iface::find_yggdrasil_address(&interfaces).map_or_else(
+        || {
+            warn!("common: Yggdrasil не запущен, mesh отключён");
+            None
+        },
+        Some,
+    )
+}
+
+/// Поднимает сокеты транспортов (`InitTransports`, `Transports.cpp:1618-1689`).
+///
+/// SSU2 — UDP на `bind_addr`; NTCP2 — TCP. Если включён mesh и IPv4
+/// выключен, NTCP2-listener биндится на `[::]`, а не на `address6`:
+/// `NTCP2.cpp:1850-1873` выбирает `[::]` при `SupportsMesh()`, иначе
+/// Yggdrasil-соединения не дойдут. `address6` остаётся только для
+/// публикации.
+async fn bind_transport_sockets(
+    config: &conf::Config,
+    yggdrasil: Option<Ipv6Addr>,
+) -> Result<(Option<UdpSocket>, Option<TcpListener>), BoxError> {
+    let ssu2_socket = if config.ssu2.enabled {
+        let socket = UdpSocket::bind(config.bind_addr(config.ssu2)).await?;
+        info!(addr = %socket.local_addr()?, "common: SSU2 слушает UDP");
+        Some(socket)
+    } else {
+        None
+    };
+    let ntcp2_listener = if config.ntcp2.enabled {
+        let bind = if yggdrasil.is_some() && !config.ipv4 {
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                config.transport_port(config.ntcp2),
+            )
+        } else {
+            config.bind_addr(config.ntcp2)
+        };
+        let listener = TcpListener::bind(bind).await?;
+        info!(addr = %listener.local_addr()?, "common: NTCP2 слушает TCP");
+        Some(listener)
+    } else {
+        None
+    };
+    Ok((ssu2_socket, ntcp2_listener))
+}
+
 /// Поднимает сокеты, собирает конфиг роутера и отдаёт его приложению.
 async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp, BoxError> {
     let router_keys = keys::load_or_create_router(datadir)?;
@@ -194,20 +264,8 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
         None
     };
 
-    let ssu2_socket = if config.ssu2.enabled {
-        let socket = UdpSocket::bind(config.bind_addr(config.ssu2)).await?;
-        info!(addr = %socket.local_addr()?, "common: SSU2 слушает UDP");
-        Some(socket)
-    } else {
-        None
-    };
-    let ntcp2_listener = if config.ntcp2.enabled {
-        let listener = TcpListener::bind(config.bind_addr(config.ntcp2)).await?;
-        info!(addr = %listener.local_addr()?, "common: NTCP2 слушает TCP");
-        Some(listener)
-    } else {
-        None
-    };
+    let yggdrasil = resolve_yggdrasil(config);
+    let (ssu2_socket, ntcp2_listener) = bind_transport_sockets(config, yggdrasil).await?;
 
     let static_keys = I2PX25519Keys::from_private(ntcp2_keys.private(), Some(ntcp2_keys.public()));
     let mut builder = RouterConfig::builder()
@@ -217,7 +275,8 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
         .floodfill(config.floodfill)
         .zombies(config.zombies)
         .ssu2_mtu(config.ssu2_mtu4, config.ssu2_mtu6)
-        .allow_reserved_advertise(config.allow_reserved_advertise());
+        .allow_reserved_advertise(config.allow_reserved_advertise())
+        .yggdrasil_address(yggdrasil);
     if let (Some(socket), Some(ssu2)) = (&ssu2_socket, &ssu2_keys) {
         let addr = socket.local_addr()?;
         // Раздельные пары, как `m_NTCP2Keys`/`m_SSU2Keys` в i2pd.

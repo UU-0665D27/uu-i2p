@@ -46,6 +46,7 @@
 //! - логики cost'а (i2pd выводит его из transport + published);
 //! - валидации длин ключей (это делает вызывающий код).
 
+use crate::net_util::is_yggdrasil_address;
 use crate::{I2PTag, IdentHash};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -418,6 +419,15 @@ impl I2PAddress {
         (self.caps & caps::V6) != 0 || matches!(self.host, IpAddr::V6(a) if !a.is_unspecified())
     }
 
+    /// Yggdrasil-host (`IsYggdrasilAddress`, `util.cpp:675-684`).
+    ///
+    /// Проверяется только `host`, как в i2pd: у неопубликованного
+    /// адреса host unspecified, поэтому mesh-адресом он быть не может.
+    #[must_use]
+    pub const fn is_yggdrasil_host(&self) -> bool {
+        is_yggdrasil_address(self.host)
+    }
+
     /// Совпадает ли семейство с заданным IP.
     #[must_use]
     pub const fn is_compatible_with(&self, other: &IpAddr) -> bool {
@@ -471,8 +481,10 @@ impl I2PAddress {
 /// один в один повторять решения i2pd (`m_SupportedTransports`,
 /// `m_PublishedTransports`, `m_ReachableTransports`).
 ///
-/// Mesh-семейство (Yggdrasil, `eNTCP2V6Mesh`) объявлено, но у нас пока
-/// не выставляется: распознавания `200::/7` в порте нет.
+/// Mesh-семейство (Yggdrasil, `eNTCP2V6Mesh`) выставляется только
+/// published NTCP2-адресу с ygg-host — как в `RouterInfo.cpp:376`,
+/// `:1149`. В `IsV6()`/`IsPublished(false)` mesh не входит (i2pd
+/// `RouterInfo.h:267`, `RouterInfo.cpp:1092`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CompatibleTransports(u8);
 
@@ -577,18 +589,31 @@ impl I2PAddress {
         match self.transport_style {
             TransportStyle::Ntcp2 => {
                 if self.published {
-                    if self.host.is_ipv6() {
+                    if is_yggdrasil_address(self.host) {
+                        // `RouterInfo.cpp:376`: published v6-host с
+                        // Yggdrasil-адресом — mesh, не обычный IPv6.
+                        CompatibleTransports::NTCP2_V6_MESH
+                    } else if self.host.is_ipv6() {
                         CompatibleTransports::NTCP2_V6
                     } else {
                         CompatibleTransports::NTCP2_V4
                     }
-                } else if self.is_v4() {
-                    CompatibleTransports::NTCP2_V4
-                } else if self.is_v6() {
-                    CompatibleTransports::NTCP2_V6
                 } else {
-                    // i2pd: «most likely, since we don't have host».
-                    CompatibleTransports::NTCP2_V4
+                    // i2pd (`RouterInfo.cpp:387-397`): у неопубликованного
+                    // адреса семейства берутся из `caps`; без `caps` —
+                    // «most likely» v4. Оба бита могут стоять сразу.
+                    let mut mask = CompatibleTransports::NONE;
+                    if self.is_v4() {
+                        mask |= CompatibleTransports::NTCP2_V4;
+                    }
+                    if self.is_v6() {
+                        mask |= CompatibleTransports::NTCP2_V6;
+                    }
+                    if mask.is_empty() {
+                        CompatibleTransports::NTCP2_V4
+                    } else {
+                        mask
+                    }
                 }
             }
             TransportStyle::Ssu2 => {

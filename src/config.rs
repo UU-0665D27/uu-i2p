@@ -31,13 +31,14 @@ use crate::{
     crypto::I2PX25519Keys,
     error::{I2PError, Result},
     net_mtu::{self, InterfaceMtu, MTU_MAX, MTU_MIN, SystemInterfaceMtu},
+    net_util::is_yggdrasil_v6,
     private_keys::I2PPrivateKeys,
     router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps, ri_caps},
     router_info_address::I2PAddress,
     signature::{CryptoKeyType, SigningKeyType},
 };
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
@@ -221,6 +222,9 @@ pub struct RouterConfig {
     ssu2_mtu6: u16,
     /// Источник MTU интерфейса (i2pd `GetMTU`).
     mtu_source: Arc<dyn InterfaceMtu>,
+    /// `meshnets.yggaddress` — Yggdrasil-адрес, который публикуется
+    /// отдельным NTCP2-адресом (`eNTCP2V6Mesh`).
+    yggdrasil_address: Option<Ipv6Addr>,
 }
 
 impl RouterConfig {
@@ -327,6 +331,18 @@ impl RouterConfig {
     #[must_use]
     pub const fn ssu2_mtu6(&self) -> u16 {
         self.ssu2_mtu6
+    }
+
+    /// `meshnets.yggaddress` — публикуемый Yggdrasil-адрес.
+    ///
+    /// Это отдельный NTCP2-адрес (`eNTCP2V6Mesh`), а не listen-endpoint:
+    /// i2pd добавляет его в RI через `SetSupportsMesh`
+    /// (`RouterContext.cpp:1055-1082`), публикует
+    /// (`Transports.cpp:1609-1613`) и не считает обычным IPv6
+    /// (`RouterInfo.h:267`).
+    #[must_use]
+    pub const fn yggdrasil_address(&self) -> Option<Ipv6Addr> {
+        self.yggdrasil_address
     }
 
     /// Семейство IPv6 у SSU2-адреса endpoint'а: у опубликованного — по
@@ -450,6 +466,32 @@ impl RouterConfig {
             builder = builder.add_address(address);
         }
 
+        // `meshnets.yggaddress`: отдельный NTCP2-адрес в слоте
+        // `eNTCP2V6MeshIdx` (`RouterContext::SetSupportsMesh`,
+        // `RouterContext.cpp:1055-1082`). Если такой host уже
+        // опубликован обычным endpoint'ом, второй записи не добавляем —
+        // как проверка `eNTCP2V6MeshIdx` в i2pd.
+        if let Some(ygg) = self.yggdrasil_address
+            && !self
+                .listen
+                .iter()
+                .any(|ep| ep.transport == Transport::Ntcp2 && ep.advertise == Some(IpAddr::V6(ygg)))
+        {
+            // `build()` гарантировал NTCP2-endpoint; порт берём тот же,
+            // что у него (i2pd `PublishNTCP2Address (port, ...)`).
+            let port = self
+                .listen
+                .iter()
+                .find(|ep| ep.transport == Transport::Ntcp2)
+                .map_or(0, |ep| ep.bind.port());
+            builder = builder.add_address(I2PAddress::ntcp2_published(
+                IpAddr::V6(ygg),
+                port,
+                ntcp2_s,
+                self.ntcp2_iv,
+            ));
+        }
+
         let mut caps = self.caps;
         if self.is_floodfill {
             caps.bits |= ri_caps::FLOODFILL;
@@ -481,6 +523,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("ssu2_mtu4", &self.ssu2_mtu4)
             .field("ssu2_mtu6", &self.ssu2_mtu6)
             .field("mtu_source", &self.mtu_source)
+            .field("yggdrasil_address", &self.yggdrasil_address)
             .finish_non_exhaustive()
     }
 }
@@ -515,6 +558,7 @@ pub struct RouterConfigBuilder {
     ssu2_mtu4: u16,
     ssu2_mtu6: u16,
     mtu_source: Option<Arc<dyn InterfaceMtu>>,
+    yggdrasil_address: Option<Ipv6Addr>,
 }
 
 impl std::fmt::Debug for RouterConfigBuilder {
@@ -545,9 +589,32 @@ impl std::fmt::Debug for RouterConfigBuilder {
             .field("ssu2_mtu4", &self.ssu2_mtu4)
             .field("ssu2_mtu6", &self.ssu2_mtu6)
             .field("mtu_source_set", &self.mtu_source.is_some())
+            .field("yggdrasil_address", &self.yggdrasil_address)
             .finish()
     }
 }
+/// Проверка `meshnets.yggaddress` для [`RouterConfigBuilder::build`].
+///
+/// i2pd включает mesh только при валидном локальном ygg-адресе
+/// (`Transports.cpp:1573-1593`); адрес публикуется в порт NTCP2
+/// (`RouterContext::SetSupportsMesh`, `RouterContext.cpp:1055-1082`).
+fn check_yggdrasil_address(ygg: Option<Ipv6Addr>, listen: &[ListenEndpoint]) -> Result<()> {
+    let Some(ygg) = ygg else {
+        return Ok(());
+    };
+    if !is_yggdrasil_v6(ygg) {
+        return Err(I2PError::Malformed(
+            "config: yggdrasil address is not in 0200::/7",
+        ));
+    }
+    if !listen.iter().any(|ep| ep.transport == Transport::Ntcp2) {
+        return Err(I2PError::Malformed(
+            "config: yggdrasil address requires an NTCP2 listen endpoint",
+        ));
+    }
+    Ok(())
+}
+
 impl RouterConfigBuilder {
     /// `netId`.
     #[must_use]
@@ -708,6 +775,17 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// `meshnets.yggaddress` — Yggdrasil-адрес для публикации.
+    ///
+    /// Создаёт отдельный NTCP2-адрес в RI (`eNTCP2V6Mesh`); для него
+    /// нужен хотя бы один NTCP2 listen-endpoint (его порт попадает в
+    /// адрес). `None` — Yggdrasil не публикуется.
+    #[must_use]
+    pub const fn yggdrasil_address(mut self, address: Option<Ipv6Addr>) -> Self {
+        self.yggdrasil_address = address;
+        self
+    }
+
     /// Валидирует и собирает [`RouterConfig`].
     ///
     /// # Errors
@@ -720,6 +798,8 @@ impl RouterConfigBuilder {
     ///   [`RouterConfigBuilder::allow_reserved_advertise`]); порт 0;
     /// - [`Error::Malformed`] — есть SSU2-endpoint, но не задан
     ///   `ssu2_intro_key`;
+    /// - [`Error::Malformed`] — `yggdrasil_address` не из `0200::/7`
+    ///   или нет NTCP2-endpoint'а (адрес публикуется в его порт);
     /// - [`Error::Malformed`] — два endpoint'а одного транспорта на одном
     ///   `bind` (такой сокет не открыть дважды; NTCP2 и SSU2 на одном
     ///   `IP:порт` — можно, это разные сокеты).
@@ -756,6 +836,8 @@ impl RouterConfigBuilder {
                 "config: at least one listen endpoint required",
             ));
         }
+
+        check_yggdrasil_address(self.yggdrasil_address, &self.listen)?;
 
         for ep in &self.listen {
             if let Some(ip) = ep.advertise {
@@ -817,6 +899,7 @@ impl RouterConfigBuilder {
             ssu2_mtu4: self.ssu2_mtu4,
             ssu2_mtu6: self.ssu2_mtu6,
             mtu_source,
+            yggdrasil_address: self.yggdrasil_address,
         })
     }
 }

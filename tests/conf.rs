@@ -579,16 +579,114 @@ fn reseed_proxy_is_parsed_like_i2pd() {
 }
 
 #[test]
-fn yggdrasil_is_rejected() {
-    let yggdrasil = Settings::load("[meshnets]\nyggdrasil = true", &[])
+fn yggdrasil_without_explicit_address_is_auto_detected_later() {
+    // Пустой `meshnets.yggaddress` — искать локальный при старте
+    // (`GetYggdrasilAddress`, `util.cpp:784-787`).
+    let config = Settings::load("[meshnets]\nyggdrasil = true", &[])
         .expect("разбор")
         .resolve()
-        .expect_err("Yggdrasil не поддержан");
+        .expect("Yggdrasil включён");
+    assert!(config.yggdrasil);
+    assert_eq!(config.yggdrasil_address, None);
+}
+
+#[test]
+fn yggdrasil_address_is_parsed() {
+    let config = Settings::load(
+        "[meshnets]\nyggdrasil = true\nyggaddress = 201:2:3:4::5",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    assert!(config.yggdrasil);
+    assert_eq!(
+        config.yggdrasil_address,
+        Some("201:2:3:4::5".parse::<std::net::Ipv6Addr>().unwrap())
+    );
+}
+
+#[test]
+fn yggdrasil_address_outside_0200_slash_7_disables_mesh() {
+    // i2pd: «Can't find Yggdrasil address», `ygg = false`, роутер
+    // продолжает работу (`Transports.cpp:1579-1586`).
+    for bad in ["2a00:1450::1", "::1", "1.2.3.4"] {
+        let config = Settings::load(
+            &format!("[meshnets]\nyggdrasil = true\nyggaddress = {bad}"),
+            &[],
+        )
+        .expect("разбор")
+        .resolve()
+        .expect("неверный ygg-адрес не фатален для i2pd");
+        assert!(!config.yggdrasil, "{bad}");
+        assert_eq!(config.yggdrasil_address, None, "{bad}");
+    }
+}
+
+#[test]
+fn unparsable_yggdrasil_address_is_an_error() {
+    // `boost::asio::ip::make_address` в i2pd бросает исключение —
+    // это фатально, в отличие от валидного не-ygg адреса.
+    let error = Settings::load("[meshnets]\nyggdrasil = true\nyggaddress = not-an-ip", &[])
+        .expect("разбор")
+        .resolve()
+        .expect_err("мусор вместо адреса");
     assert!(matches!(
-        yggdrasil,
-        Error::Unsupported {
+        error,
+        Error::Invalid {
+            key: "meshnets.yggaddress",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn yggdrasil_requires_ntcp2() {
+    let error = Settings::load(
+        "[meshnets]\nyggdrasil = true\n[ntcp2]\nenabled = false",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect_err("mesh публикуется только по NTCP2");
+    assert!(matches!(
+        error,
+        Error::Invalid {
             key: "meshnets.yggdrasil",
             ..
         }
     ));
+}
+
+#[test]
+fn yggurls_are_still_unsupported() {
+    let error = Settings::load(
+        "[meshnets]\nyggdrasil = true\n[reseed]\nyggurls = http://[200::1]:80/",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect_err("reseed через Yggdrasil не реализован");
+    assert!(matches!(
+        error,
+        Error::Unsupported {
+            key: "reseed.yggurls",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn yggurls_are_ignored_without_mesh() {
+    // i2pd читает `reseed.yggurls` всегда, но использует только при
+    // `SupportsMesh()` (`Reseed.cpp:118-127`); без mesh — молча мимо.
+    let config = Settings::load("[reseed]\nyggurls = http://[200::1]:80/", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("без Yggdrasil список не используется");
+    assert!(!config.yggdrasil);
+    assert!(
+        !config.reseed.urls.iter().any(|url| url.contains("200::1")),
+        "yggurls не смешиваются с urls"
+    );
 }

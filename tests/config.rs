@@ -637,6 +637,81 @@ mod tests {
         );
     }
 
+    // ---- meshnets.yggaddress -------------------------------------------
+
+    #[test]
+    fn yggdrasil_address_is_published_as_ntcp2_mesh() {
+        let (static_key, iv) = ntcp2();
+        let ygg: std::net::Ipv6Addr = "200::1".parse().unwrap();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .listen_unpublished("0.0.0.0:2827".parse().unwrap())
+            .yggdrasil_address(Some(ygg))
+            .build()
+            .unwrap();
+        assert_eq!(cfg.yggdrasil_address(), Some(ygg));
+
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        let mesh = ri.body().ntcp2_v6_mesh_address().expect("mesh-адрес в RI");
+        assert_eq!(mesh.host, IpAddr::V6(ygg));
+        assert_eq!(mesh.port, 2827, "порт NTCP2-endpoint'а");
+        assert!(mesh.published);
+
+        // `RouterInfo.cpp:376`: ygg-host — mesh, не обычный v6.
+        assert!(ri.body().is_mesh());
+        assert!(!ri.body().is_v6());
+        assert!(ri.body().has_valid_addresses());
+        // Обычный (неопубликованный v4) NTCP2-адрес остался на месте.
+        assert!(ri.body().ntcp2_v4_address().is_some());
+        assert!(ri.body().ntcp2_v6_address().is_none());
+    }
+
+    #[test]
+    fn yggdrasil_address_is_not_duplicated() {
+        // Если endpoint уже публикует этот ygg-host, отдельной записи
+        // нет — как проверка `eNTCP2V6MeshIdx` в `SetSupportsMesh`.
+        let (static_key, iv) = ntcp2();
+        let ygg: std::net::Ipv6Addr = "300::1".parse().unwrap();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .listen_published("[::]:2827".parse().unwrap(), IpAddr::V6(ygg))
+            .yggdrasil_address(Some(ygg))
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ri.body().addresses.len(), 1);
+        assert!(ri.body().ntcp2_v6_mesh_address().is_some());
+    }
+
+    #[test]
+    fn yggdrasil_address_outside_0200_slash_7_fails() {
+        let (static_key, iv) = ntcp2();
+        let r = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .listen_unpublished("0.0.0.0:2827".parse().unwrap())
+            .yggdrasil_address(Some("2a00:1450::1".parse().unwrap()))
+            .build();
+        assert!(matches!(r, Err(I2PError::Malformed(_))));
+    }
+
+    #[test]
+    fn yggdrasil_address_requires_ntcp2_endpoint() {
+        // Порт mesh-адреса берётся у NTCP2-endpoint'а; без него
+        // публиковать некуда.
+        let (static_key, iv) = ntcp2();
+        let r = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .ssu2_intro_key([0x11; 32])
+            .listen_ssu2_unpublished("0.0.0.0:2827".parse().unwrap())
+            .yggdrasil_address(Some("200::1".parse().unwrap()))
+            .build();
+        assert!(matches!(r, Err(I2PError::Malformed(_))));
+    }
+
     // ---- Debug ---------------------------------------------------------
     #[test]
     fn debug_does_not_panic() {

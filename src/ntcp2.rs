@@ -3119,11 +3119,17 @@ impl Ntcp2Session {
 /// у неопубликованного адреса его нет, поэтому i2pd для исходящих
 /// сессий берёт только опубликованный адрес
 /// (`Transports.cpp:618-627`, `GetPublishedNTCP2V4Address`).
+/// Yggdrasil-адрес (`eNTCP2V6Mesh`) в приоритете последний
+/// (`SetPriority`, `Transports.cpp:695-703`), поэтому обычный
+/// опубликованный адрес предпочитается mesh'у.
 fn find_ntcp2_address(ri: &FullRouterInfo) -> Option<&I2PAddress> {
+    let published =
+        |a: &&I2PAddress| a.is_ntcp2() && a.published && !a.host.is_unspecified() && a.port != 0;
     ri.body()
         .addresses
         .iter()
-        .find(|a| a.is_ntcp2() && a.published && !a.host.is_unspecified() && a.port != 0)
+        .find(|a| published(a) && !a.is_yggdrasil_host())
+        .or_else(|| ri.body().addresses.iter().find(published))
 }
 
 /// Текущее время в секундах since epoch.

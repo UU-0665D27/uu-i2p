@@ -6,7 +6,7 @@
 
 use std::net::IpAddr;
 
-use uu_i2p::net_util::is_reserved_range;
+use uu_i2p::net_util::{is_reserved_range, is_yggdrasil_address, is_yggdrasil_v6};
 
 fn v4(s: &str) -> IpAddr {
     s.parse::<std::net::Ipv4Addr>().expect("v4").into()
@@ -119,4 +119,30 @@ fn yggdrasil_is_reserved() {
     yes(v6("300::1"));
     // 0x2a — не Yggdrasil.
     no(v6("2a00::1"));
+}
+
+#[test]
+fn yggdrasil_address_is_first_byte_02_or_03() {
+    // `IsYggdrasilAddress` (`util.cpp:675-684`) смотрит только первый
+    // байт: `0x02` и `0x03` — Yggdrasil, соседние значения — нет.
+    assert!(is_yggdrasil_address(v6("200::1")));
+    assert!(is_yggdrasil_address(v6(
+        "3ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+    )));
+    assert!(is_yggdrasil_v6("200::1".parse().unwrap()));
+
+    for addr in ["1ff::1", "400::1", "2a00::1", "::1", "::"] {
+        assert!(!is_yggdrasil_address(v6(addr)), "{addr} не Yggdrasil");
+    }
+    // IPv4 Yggdrasil-адресом быть не может.
+    assert!(!is_yggdrasil_address(v4("2.0.0.1")));
+    assert!(!is_yggdrasil_address(v4("3.0.0.1")));
+}
+
+#[test]
+fn yggdrasil_is_not_a_special_case_of_unspecified() {
+    // `::` отсекается `is_unspecified` до проверки Yggdrasil, а
+    // `200::` — уже Yggdrasil (первый байт 0x02).
+    assert!(!is_yggdrasil_address(v6("::")));
+    assert!(is_yggdrasil_address(v6("200::")));
 }

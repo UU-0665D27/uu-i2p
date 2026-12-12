@@ -12,7 +12,8 @@ mod tests {
         i2np_message::I2npMessage,
         ntcp2::{Ntcp2Block, Ntcp2LocalConfig, Ntcp2Session, Ntcp2TerminationReason},
         ntcp2_pool::{
-            Ntcp2Timers, check_session_confirmed_router_info, published_static_key_mismatch,
+            Ntcp2Timers, accepts_incoming_ip, check_session_confirmed_router_info,
+            published_static_key_mismatch,
         },
         private_keys::I2PPrivateKeys,
         router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
@@ -853,5 +854,100 @@ mod tests {
         let other: Ipv6Addr = "2001:db8:1:3::1".parse().unwrap();
         let peer = SocketAddr::new(IpAddr::V6(other), 5555);
         assert!(check_session_confirmed_router_info(&ri, peer, &static_pub).is_err());
+    }
+
+    #[test]
+    fn accepts_incoming_ip_allows_yggdrasil_despite_reserved() {
+        // `0200::/7` reserved, но v6-acceptor i2pd пропускает ygg
+        // (`NTCP2.cpp:2075-2076`).
+        let ygg: IpAddr = "200::1".parse().unwrap();
+        assert!(accepts_incoming_ip(ygg, false));
+        // loopback остаётся закрыт, пока не включён `accept_reserved`.
+        assert!(!accepts_incoming_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), false));
+        // Публичный адрес проходит без флагов.
+        assert!(accepts_incoming_ip("8.8.8.8".parse().unwrap(), false));
+        // `reservedrange = false` пропускает всё.
+        assert!(accepts_incoming_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), true));
+    }
+
+    #[test]
+    fn session_confirmed_yggdrasil_uses_mesh_address() {
+        // `NTCP2.cpp:1090-1102`: ygg-соединение сверяется с
+        // `GetYggdrasilAddress()`, а не с обычным `GetNTCP2V6Address()`.
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let static_pub = *I2PX25519Keys::generate().public_key();
+        let ri = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V6("200::1".parse().unwrap()),
+            now_ms(),
+            971,
+            b"R",
+        );
+
+        // Сосед по ygg-сети: i2pd сравнивает 7 байт **после** первого,
+        // поэтому отличается и первый байт (регион), и хвост адреса.
+        let peer = SocketAddr::new(IpAddr::V6("300::2".parse().unwrap()), 5555);
+        assert!(
+            check_session_confirmed_router_info(&ri, peer, &static_pub).is_ok(),
+            "первые 7 байт после региона совпадают — тот же узел"
+        );
+    }
+
+    #[test]
+    fn session_confirmed_yggdrasil_compares_bytes_one_to_seven() {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let static_pub = *I2PX25519Keys::generate().public_key();
+        let ri = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V6("200::1".parse().unwrap()),
+            now_ms(),
+            971,
+            b"R",
+        );
+
+        // Второй байт адреса различается — это уже другая ygg-подсеть.
+        let peer = SocketAddr::new(IpAddr::V6("200:1::1".parse().unwrap()), 5555);
+        assert!(check_session_confirmed_router_info(&ri, peer, &static_pub).is_err());
+    }
+
+    #[test]
+    fn session_confirmed_plain_v6_does_not_use_mesh_address() {
+        // У RI есть только ygg-адрес; обычное v6-соединение не должно
+        // «подхватить» его вместо `GetNTCP2V6Address()`.
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let static_pub = *I2PX25519Keys::generate().public_key();
+        let ri = ri_with(
+            &keys,
+            static_pub,
+            IpAddr::V6("200::1".parse().unwrap()),
+            now_ms(),
+            971,
+            b"R",
+        );
+        let peer = SocketAddr::new(IpAddr::V6("2001:db8::1".parse().unwrap()), 5555);
+        assert!(check_session_confirmed_router_info(&ri, peer, &static_pub).is_err());
+    }
+
+    #[test]
+    fn yggdrasil_static_key_mismatch_marks_ban() {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let handshake_key = *I2PX25519Keys::generate().public_key();
+        let ri_key = *I2PX25519Keys::generate().public_key();
+        let ri = ri_with(
+            &keys,
+            ri_key,
+            IpAddr::V6("200::1".parse().unwrap()),
+            now_ms(),
+            971,
+            b"R",
+        );
+        let peer = SocketAddr::new(IpAddr::V6("200::2".parse().unwrap()), 5555);
+        assert!(check_session_confirmed_router_info(&ri, peer, &handshake_key).is_err());
+        assert!(
+            published_static_key_mismatch(&ri, peer, &handshake_key),
+            "published mesh + чужой s = бан"
+        );
     }
 }

@@ -515,6 +515,95 @@ mod tests {
         assert!(ri.ssu2_v6_address().is_some());
     }
 
+    #[test]
+    fn yggdrasil_ntcp2_address_is_mesh_not_v6() {
+        // `RouterInfo.cpp:376`: published NTCP2-v6 с host `0200::/7` —
+        // `eNTCP2V6Mesh`, а не `eNTCP2V6`.
+        let ygg = ntcp2_addr_published("200::1", 1234);
+        let body = build_body(1, &[ygg], &[]);
+        let ri = RouterInfo::parse_body(&body).unwrap();
+
+        let addr = ri.ntcp2_v6_mesh_address().expect("mesh-адрес");
+        assert_eq!(addr.host, "200::1".parse::<IpAddr>().unwrap());
+        assert!(addr.is_yggdrasil_host());
+        assert!(
+            ri.ntcp2_v6_address().is_none(),
+            "mesh-адрес не должен попадать в слот обычного v6"
+        );
+
+        assert!(ri.is_mesh());
+        assert!(
+            !ri.is_v6(),
+            "i2pd `IsV6()` mesh не включает (`RouterInfo.h:267`)"
+        );
+        assert!(
+            !ri.is_published(false),
+            "i2pd `IsPublished(false)` mesh не включает (`RouterInfo.cpp:1089-1093`)"
+        );
+        assert!(ri.has_valid_addresses());
+    }
+
+    #[test]
+    fn yggdrasil_and_plain_v6_live_in_separate_slots() {
+        let ygg = ntcp2_addr_published("300::1", 1234);
+        let plain = ntcp2_addr_published("2a00:1450::1", 5678);
+        let body = build_body(1, &[ygg, plain], &[]);
+        let ri = RouterInfo::parse_body(&body).unwrap();
+
+        assert_eq!(
+            ri.ntcp2_v6_address().map(|a| a.port),
+            Some(5678),
+            "обычный v6-адрес, не ygg"
+        );
+        assert_eq!(ri.ntcp2_v6_mesh_address().map(|a| a.port), Some(1234));
+
+        assert!(ri.is_v6());
+        assert!(ri.is_mesh());
+        assert!(ri.is_published(false));
+    }
+
+    #[test]
+    fn unpublished_ntcp2_is_not_yggdrasil() {
+        // У неопубликованного адреса host unspecified; mesh-классификация
+        // смотрит только на `host` (`IsYggdrasilAddress`, `util.cpp:675`).
+        let mut props = Vec::new();
+        props.extend(param(b"caps", b"6"));
+        props.extend(param(b"s", zero_b64(32).as_bytes()));
+        props.extend(param(b"v", b"2"));
+        let mut addr_bytes = vec![0u8];
+        addr_bytes.extend_from_slice(&0u64.to_be_bytes());
+        addr_bytes.extend_from_slice(&lp(b"NTCP2"));
+        addr_bytes.extend_from_slice(&u16::try_from(props.len()).unwrap().to_be_bytes());
+        addr_bytes.extend_from_slice(&props);
+
+        let body = build_body(1, &[addr_bytes], &[]);
+        let ri = RouterInfo::parse_body(&body).unwrap();
+        assert!(!ri.is_mesh());
+        assert!(ri.ntcp2_v6_mesh_address().is_none());
+        assert!(ri.is_v6(), "caps = 6 — обычный v6");
+    }
+
+    #[test]
+    fn unpublished_ntcp2_with_both_caps_is_v4_and_v6() {
+        // `RouterInfo.cpp:391-395`: `caps` может содержать оба бита,
+        // тогда маска получает и `eNTCP2V4`, и `eNTCP2V6`.
+        let mut props = Vec::new();
+        props.extend(param(b"caps", b"46"));
+        props.extend(param(b"s", zero_b64(32).as_bytes()));
+        props.extend(param(b"v", b"2"));
+        let mut addr_bytes = vec![0u8];
+        addr_bytes.extend_from_slice(&0u64.to_be_bytes());
+        addr_bytes.extend_from_slice(&lp(b"NTCP2"));
+        addr_bytes.extend_from_slice(&u16::try_from(props.len()).unwrap().to_be_bytes());
+        addr_bytes.extend_from_slice(&props);
+
+        let body = build_body(1, &[addr_bytes], &[]);
+        let ri = RouterInfo::parse_body(&body).unwrap();
+        assert!(ri.is_v4());
+        assert!(ri.is_v6());
+        assert!(!ri.is_mesh());
+    }
+
     // ---- FullRouterInfo -------------------------------------------------
 
     /// Собирает полный буфер: identity + body + signature.

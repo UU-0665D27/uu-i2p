@@ -1063,10 +1063,32 @@ impl RouterInfo {
         self.addresses.iter().find(|a| a.is_ntcp2() && a.is_v4())
     }
 
-    /// Первый NTCP2-адрес для v6.
+    /// Первый NTCP2-адрес для v6 (`GetNTCP2V6Address`,
+    /// `RouterInfo.cpp:1030-1033`).
+    ///
+    /// Yggdrasil-адрес сюда не входит: у него отдельный слот
+    /// `eNTCP2V6MeshIdx` и [`Self::ntcp2_v6_mesh_address`].
     #[must_use]
     pub fn ntcp2_v6_address(&self) -> Option<&I2PAddress> {
-        self.addresses.iter().find(|a| a.is_ntcp2() && a.is_v6())
+        self.addresses
+            .iter()
+            .find(|a| a.is_ntcp2() && a.is_v6() && !a.is_yggdrasil_host())
+    }
+
+    /// Yggdrasil-адрес NTCP2 (`GetYggdrasilAddress`,
+    /// `RouterInfo.cpp:1049-1052`).
+    #[must_use]
+    pub fn ntcp2_v6_mesh_address(&self) -> Option<&I2PAddress> {
+        self.addresses
+            .iter()
+            .find(|a| a.is_ntcp2() && a.is_yggdrasil_host())
+    }
+
+    /// Есть ли у роутера mesh-транспорт (`RouterInfo::IsMesh`).
+    #[must_use]
+    pub fn is_mesh(&self) -> bool {
+        self.supported_transports()
+            .intersects(CompatibleTransports::NTCP2_V6_MESH)
     }
 
     /// Первый SSU2-адрес для v4.

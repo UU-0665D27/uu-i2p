@@ -1503,9 +1503,9 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
 - Последствие: неопределённое поведение (чтение неинициализированной
   памяти) и потенциальная утечка одного байта стека в ядро; на практике
   крэша нет, но UBSan/MSan такое ловят.
-- Фикс в i2pd: не исправлено на `3.0.0-253-gbd9ad9fb`. Лечится
-  `ifreq ifr{};` (value-initialization) либо
-  `memset (&ifr, 0, sizeof (ifr))` перед `strncpy`.
+- Фикс в i2pd: исправлено в `a47aa661` («util: zero-initialize ifreq
+  before SIOCGIFMTU ioctl»), вошло в `3.0.0-295-gc483ec40`:
+  `ifreq ifr{};` (value-initialization).
 - Наш код (`src/net_mtu.rs::get_mtu_unix`) повторяет поведение, но
   структуру обнуляет: `MaybeUninit::<libc::ifreq>::zeroed()`, имя
   копируется `ptr::copy_nonoverlapping` — байт не читается и не течёт.
@@ -1515,6 +1515,44 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   `SystemInterfaceMtu`), сверка `util.cpp:568-580` на
   `3.0.0-253-gbd9ad9fb`; в наших прогонах стенда UBSan этого не ловил,
   потому что `.cc` i2pd собирается без MSan.
+
+## 34. Yggdrasil-адрес публикуется с глобальным `port`, а не с `ntcp2.port` (категория: логика)
+
+- Файл: `libi2pd/Transports.cpp:1615-1620`,
+  `libi2pd/RouterContext.cpp:1055-1082` (`SetSupportsMesh`),
+  `:417-461` (`PublishNTCP2Address`).
+- Что не так:
+  ```cpp
+  i2p::context.SetSupportsMesh (ygg, yggaddr);   // ntcp2.port -> port -> ...
+  ...
+  if (ygg)
+  {
+      i2p::context.PublishNTCP2Address (port, true, false, false, true, 2);
+      //                                       ^ глобальный port
+      i2p::context.UpdateNTCP2V6Address (yggaddr);
+  }
+  ```
+  `SetSupportsMesh` выбирает порт mesh-адреса как `ntcp2.port`, затем
+  глобальный `port`, затем порт уже существующего адреса, затем
+  случайный. Сразу после этого `PublishNTCP2Address` для mesh вызывает
+  `PublishNTCP2Address (addr, port, ...)`, где `port` — **глобальный**
+  `port`, и перезаписывает выбранное значение, если оно ненулевое.
+  Для v4/v6 используется `ntcp2Port` (`Transports.cpp:1641-1652`), для
+  mesh — общий `port`.
+- Триггер: `meshnets.yggdrasil = true`, `port` и `ntcp2.port` заданы
+  разными ненулевыми значениями. Тогда v6-acceptor слушает
+  `ntcp2.port` (адрес `eNTCP2V6`/mesh в одном массиве), а в RI
+  публикуется `port`.
+- Последствие: опубликованный Yggdrasil-адрес недостижим — входящие на
+  него не приходят на acceptor. Если `port = 0`, бага нет (порт из
+  `SetSupportsMesh` сохраняется).
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+- Наш код: `RouterConfig::build_router_info` берёт порт первого
+  NTCP2-listen-endpoint'а (`src/config.rs`), то есть фактический порт
+  listener'а. Это сознательное расхождение на уровне конфигурации:
+  повторять баг — значит публиковать недостижимый mesh-адрес.
+  Проверка — `tests/config.rs::yggdrasil_address_is_published_as_ntcp2_mesh`
+  (порт mesh-адреса равен порту NTCP2-endpoint'а).
 
 ## Шаблон новой записи
 

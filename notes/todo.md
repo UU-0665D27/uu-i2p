@@ -3069,3 +3069,104 @@ grep -n "fn session_mtu\|fn max_payload_for\|fn mtu\b\|fn handshake_config" -A16
 grep -rn "adjust_max_payload\|max_payload_before_challenge" -A8 src/ssu2_conn.rs src/ssu2_engine.rs
 grep -rn "Yggdrasil\|UpdateNTCP2V6Address" -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
 ```
+
+# Итерация 2026-12-12 (48): Yggdrasil — адрес в RI, mesh-классификация, NTCP2 по mesh
+
+## План
+
+Эталон:
+
+- `util.cpp:675-684` — `IsYggdrasilAddress`: IPv6, первый байт `0x02`/`0x03`;
+- `util.cpp:700-790` — `GetLocalIPV6Address`/`GetYggdrasilAddress`:
+  первый подходящий адрес из `getifaddrs`;
+- `RouterInfo.cpp:360-392`, `:1140-1160` — published NTCP2-v6 с
+  Yggdrasil-host попадает в `eNTCP2V6Mesh`, а не в `eNTCP2V6`;
+  `IsV6()`/`IsPublished(false)` mesh **не** считают;
+- `RouterInfo.cpp:677-743`, `:951-971`, `:1020-1052` — отдельный слот
+  `eNTCP2V6MeshIdx` (`AddNTCP2Address`, `EnableMesh`/`DisableMesh`,
+  `GetYggdrasilAddress`);
+- `RouterContext.cpp:1055-1098` — `SetSupportsMesh`:
+  `AddNTCP2Address(..., port)`; `RouterContext.cpp:1100-1114` —
+  `UpdateNTCP2V6Address` по ygg/v6;
+- `Transports.cpp:327-338` — `meshnets.yggdrasil` +
+  `meshnets.yggaddress`, `SetLocalAddress` только у NTCP2;
+  `:1568-1600` — проверка адреса (`IsLocalAddress`) и
+  `SetSupportsMesh`/`PublishNTCP2Address`;
+- `Config.cpp:399-400`, `:295-300` — ключи `meshnets.*`, `reseed.yggurls`;
+- `NTCP2.cpp:1090-1102` — выбор адреса в `SessionConfirmed`: ygg →
+  `GetYggdrasilAddress`, сравнение host по 7 байтам **после** первого;
+- `Transports.cpp:648-660` — `eNTCP2V6Mesh` не фильтруется
+  `IsInReservedRange` (ygg reserved, но нужен).
+
+Сделано в этой итерации:
+
+- `net_util::is_yggdrasil_address(IpAddr)` — публичное зеркало
+  `IsYggdrasilAddress`;
+- `net_iface`: шов `InterfaceAddresses` + `SystemInterfaceAddresses`
+  (`getifaddrs`, первый `0200::/7`) — автоопределение
+  `meshnets.yggaddress`, как `GetYggdrasilAddress`;
+- `I2PAddress::supported_transports` классифицирует published NTCP2-v6
+  с ygg-host как `NTCP2_V6_MESH`; `RouterInfo::{is_mesh,
+  ntcp2_v6_mesh_address}`, `ntcp2_v6_address` mesh **не** отдаёт;
+- `RouterConfig::yggdrasil_address` (и `conf::Config::{yggdrasil,
+  yggdrasil_address}`) публикует дополнительный NTCP2-адрес (порт
+  NTCP2-endpoint'а) и не дублирует уже опубликованный ygg-адрес;
+- NTCP2 pool: адрес в `SessionConfirmed` выбирается по ygg-признаку
+  удалённого endpoint'а; host ygg сравнивается по 7 байтам после
+  первого (как `memcmp (data+1, ..., 7)`);
+- `[meshnets] yggdrasil/yggaddress` в конфиге; при `ipv4 = false`
+  NTCP2-listener биндится на `[::]`, если mesh включён (i2pd
+  `NTCP2.cpp:1849-1852`), а `address6` остаётся только для публикации;
+- входящие с ygg не режет `reservedrange`
+  (`ntcp2_pool::accepts_incoming_ip`, i2pd `NTCP2.cpp:2075-2076`);
+  исходящий `find_ntcp2_address` предпочитает обычный адрес mesh'у
+  (`Transports.cpp:608-660`).
+
+Тесты и фаззинг:
+
+- `tests/net_util.rs` — границы `0200::/7` и IPv4;
+- `tests/net_iface.rs` — порядок интерфейсов, `IsLocalAddress`;
+- `tests/router_info.rs` — mesh-классификация, раздельные слоты,
+  `IsV6`/`IsPublished(false)` без mesh;
+- `tests/ntcp2_pool.rs` — ygg в `SessionConfirmed` (7 байт после
+  первого), mesh-only RI для обычного v6, `accepts_incoming_ip`;
+- `tests/config.rs` — публикация mesh-адреса, дубликат, ошибки;
+- `tests/conf.rs` — `[meshnets]`, `reseed.yggurls`;
+- `fuzz/fuzz_targets/RouterInfo.rs` — разбор RI + behavior assert'ы
+  классификации (2 058 523 + 671 236 исполнений после правки, 8 567
+  новых путей суммарно, артефактов нет); `Conf` — 223 640 + 180 076
+  исполнений без артефактов.
+
+Замечено в i2pd: mesh-адрес получает глобальный `port` вместо
+`ntcp2.port` (`notes/i2pd-bugs.md`, п. 34). У нас публикуется реальный
+порт listener'а — сознательное расхождение, чтобы адрес был достижим.
+
+Не сделано (следующая итерация):
+
+- `reseed.yggurls`/`YggdrasilRequest` (`Reseed.cpp:106-165`,
+  `:837-895`): plain HTTP без TLS, фильтр resolved-адресов по ygg,
+  общий список с `reseed.urls`; конфиг пока отвергает непустой
+  `reseed.yggurls` при `meshnets.yggdrasil = true`;
+- ygg-only роутер (`ipv4 = ipv6 = false`): i2pd биндит NTCP2 на ygg и
+  выключает SSU2 (`Transports.cpp:1656`); у нас пока требуется
+  `ipv4 || ipv6`;
+- второй NTCP2-listener под ygg, когда `ipv4 = true`: один пул держит
+  один listener, поэтому ygg-входящие идут только при v6-listener'е;
+- mesh при `ntcp2.enabled = false`: i2pd создаёт NTCP2-сервер из-за
+  `SupportsMesh` (`Transports.cpp:219-249`) и публикует адрес, у нас
+  конфиг требует `ntcp2` (следствие одного listener'а);
+- `UpdateNTCP2V6Address` для `ntcp2.addressv6` (в i2pd host меняется
+  после старта) и пересчёт MTU v6 при смене host
+  (`RouterContext.cpp:597`).
+
+## Грепы следующей итерации
+
+```sh
+grep -n "yggurls\|YggdrasilRequest\|ReseedFromServers\|GetYggdrasilAddress" -B8 -A25 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Reseed.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Config.cpp
+grep -n "IsYggdrasilAddress\|SupportsMesh\|IsLocalAddress" -B6 -A14 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "fn bootstrap\|struct ReseedOptions\|trait ReseedSource\|fn one_round" -A30 src/reseed.rs
+grep -n "struct HttpsReseedSource\|fn fetch\|redirect" -A25 src/reseed/https.rs
+grep -n "is_yggdrasil" -B4 -A10 src/net_util.rs src/net_iface.rs src/router_info_address.rs
+```

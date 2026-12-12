@@ -82,7 +82,7 @@ use crate::{
     IdentHash,
     error::{I2PError, Result},
     i2np_message::I2npMessage,
-    net_util::is_reserved_range,
+    net_util::{is_reserved_range, is_yggdrasil_address},
     netdb::{
         NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_EXPIRATION_TIMEOUT,
     },
@@ -591,6 +591,18 @@ impl std::fmt::Debug for Ntcp2Pool {
 
 // --- приём входящих ------------------------------------------------------
 
+/// Можно ли принять входящее с `peer`.
+///
+/// i2pd проверяет v4- и v6-acceptor по-разному
+/// (`NTCP2.cpp:2024-2032`, `:2067-2082`): v4 отвергает reserved-адреса,
+/// а v6 дополнительно пропускает Yggdrasil (`IsInReservedRange` считает
+/// `0200::/7` reserved). У нас один listener на оба семейства, поэтому
+/// берём объединение правил: ygg проходит всегда.
+#[must_use]
+pub fn accepts_incoming_ip(peer: IpAddr, accept_reserved: bool) -> bool {
+    accept_reserved || is_yggdrasil_address(peer) || !is_reserved_range(peer)
+}
+
 /// Задача-приёмник: `accept()` → handshake → [`install_session`].
 async fn run_listener(
     listener: TcpListener,
@@ -609,7 +621,7 @@ async fn run_listener(
                 continue;
             }
         };
-        if !local.accept_reserved() && is_reserved_range(peer.ip()) {
+        if !accepts_incoming_ip(peer.ip(), local.accept_reserved()) {
             debug!(%peer, "ntcp2 pool: входящее с reserved-адреса отвергнуто");
             continue;
         }
@@ -707,7 +719,7 @@ pub fn published_static_key_mismatch(
     let Ok(ri) = FullRouterInfo::from_buffer(ri_bytes) else {
         return false;
     };
-    let Some(addr) = ntcp2_address_of_family(&ri, remote.is_ipv6()) else {
+    let Some(addr) = ntcp2_address_of_family(&ri, remote.ip()) else {
         return false;
     };
     addr.published && *addr.s.as_bytes() != *static_key
@@ -727,9 +739,9 @@ pub fn published_static_key_mismatch(
 /// и профиль помечен `Duplicated`» сюда не входит: для неё нужен профиль,
 /// её делает вызывающий с доступом к netDb (`NTCP2.cpp:1078-1087`).
 ///
-/// Yggdrasil-адреса отдельно не разбираются: у нас нет их распознавания,
-/// поэтому для IPv6 сравниваются первые 8 байт (`/64`) — как i2pd для
-/// обычных адресов.
+/// Yggdrasil-адреса разбираются отдельно: для них выбирается
+/// mesh-адрес RI, а host сравнивается по 7 байтам после первого
+/// (`NTCP2.cpp:1090-1102`).
 ///
 /// # Errors
 ///
@@ -764,7 +776,7 @@ pub fn check_session_confirmed_router_info(
             "ntcp2 pool: RouterInfo version is too old",
         ));
     }
-    let addr = ntcp2_address_of_family(&ri, remote.is_ipv6()).ok_or(I2PError::Malformed(
+    let addr = ntcp2_address_of_family(&ri, remote.ip()).ok_or(I2PError::Malformed(
         "ntcp2 pool: no NTCP2 address of that family in remote RouterInfo",
     ))?;
     if addr.published && !published_host_matches(addr.host, remote.ip()) {
@@ -783,27 +795,34 @@ pub fn check_session_confirmed_router_info(
 /// NTCP2-адрес того же семейства, что и соединение.
 ///
 /// В i2pd: `GetNTCP2V4Address` для v4, `GetYggdrasilAddress` или
-/// `GetNTCP2V6Address` для v6 (`NTCP2.cpp:1090-1092`).
+/// `GetNTCP2V6Address` для v6 (`NTCP2.cpp:1090-1092`). Yggdrasil
+/// проверяется по адресу соединения, а не по RI: у роутера могут быть
+/// одновременно обычный v6 и mesh-адрес.
 fn ntcp2_address_of_family(
     ri: &FullRouterInfo,
-    ipv6: bool,
+    remote: IpAddr,
 ) -> Option<&crate::router_info_address::I2PAddress> {
-    if ipv6 {
-        ri.body().ntcp2_v6_address()
-    } else {
-        ri.body().ntcp2_v4_address()
+    match remote {
+        IpAddr::V4(_) => ri.body().ntcp2_v4_address(),
+        IpAddr::V6(_) if is_yggdrasil_address(remote) => ri.body().ntcp2_v6_mesh_address(),
+        IpAddr::V6(_) => ri.body().ntcp2_v6_address(),
     }
 }
 
 /// Совпадает ли опубликованный host с адресом соединения.
 ///
-/// IPv6 сравнивается по префиксу /64: адрес мог быть «temporary»
-/// (`NTCP2.cpp:1098-1102`).
+/// Обычный IPv6 сравнивается по префиксу /64: адрес мог быть «temporary»
+/// (`NTCP2.cpp:1098-1102`). Для Yggdrasil i2pd сравнивает 7 байт
+/// **после первого** (`memcmp (data + 1, ..., 7)`): первый байт — регион
+/// сети, внутри одного `/64` он может отличаться.
 fn published_host_matches(published: IpAddr, remote: IpAddr) -> bool {
     if published == remote {
         return true;
     }
     match (published, remote) {
+        (IpAddr::V6(a), IpAddr::V6(b)) if is_yggdrasil_address(remote) => {
+            a.octets()[1..8] == b.octets()[1..8]
+        }
         (IpAddr::V6(a), IpAddr::V6(b)) => a.octets()[..8] == b.octets()[..8],
         _ => false,
     }
@@ -1075,14 +1094,23 @@ struct MaintenanceEntry {
 
 // --- утилиты -------------------------------------------------------------
 
-/// Ищет опубликованный NTCP2-адрес в RI. Дублирует логику из
-/// `ntcp2.rs`, но здесь нужен именно `Result`, а не `Option` — чтобы
-/// дать точную ошибку.
+/// Ищет опубликованный NTCP2-адрес для исходящего соединения.
+///
+/// Дублирует логику из `ntcp2.rs`, но здесь нужен `Result`, чтобы
+/// вернуть точную ошибку. i2pd перебирает транспорты по приоритету
+/// (`SetPriority`, `Transports.cpp:693-711`): обычные
+/// `eNTCP2V4`/`eNTCP2V6` раньше `eNTCP2V6Mesh`. Если у роутера есть и
+/// обычный v6, и Yggdrasil, берём обычный: mesh — запасной путь для
+/// тех, кто иначе недостижим.
 fn find_ntcp2_address(ri: &FullRouterInfo) -> Result<&crate::router_info_address::I2PAddress> {
+    let published = |a: &&crate::router_info_address::I2PAddress| {
+        a.is_ntcp2() && a.published && !a.host.is_unspecified() && a.port != 0
+    };
     ri.body()
         .addresses
         .iter()
-        .find(|a| a.is_ntcp2() && a.published && !a.host.is_unspecified() && a.port != 0)
+        .find(|a| published(a) && !a.is_yggdrasil_host())
+        .or_else(|| ri.body().addresses.iter().find(published))
         .ok_or(I2PError::Malformed(
             "ntcp2 pool: no published NTCP2 address in remote RI",
         ))

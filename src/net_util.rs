@@ -17,7 +17,7 @@
 //!
 //! Как и в i2pd (`util.cpp:811`), unspecified-адрес (`0.0.0.0`/`::`)
 //! reserved **не** считается, хотя `0.0.0.0/8` и `::` есть в таблицах
-//! ниже: проверка `is_unspecified` стоит до них. Yggdrasil (`02xx::/7`,
+//! ниже: проверка `is_unspecified` стоит до них. Yggdrasil (`0200::/7`,
 //! первый байт `0x02`/`0x03`) reserved считается, как и в i2pd
 //! (`IsYggdrasilAddress`, `util.cpp:675-684`).
 
@@ -32,13 +32,23 @@ pub fn is_reserved_range(ip: IpAddr) -> bool {
     }
     match ip {
         IpAddr::V4(v4) => is_reserved_v4(v4),
-        IpAddr::V6(v6) => is_reserved_v6(v6) || is_yggdrasil(v6),
+        IpAddr::V6(v6) => is_reserved_v6(v6) || is_yggdrasil_v6(v6),
     }
 }
 
-/// Yggdrasil-адрес: первый байт `0x02` или `0x03`
+/// Yggdrasil-адрес: IPv6, первый байт `0x02` или `0x03`
 /// (`IsYggdrasilAddress`, `util.cpp:675-684`).
-const fn is_yggdrasil(ip: Ipv6Addr) -> bool {
+#[must_use]
+pub const fn is_yggdrasil_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(v6) => is_yggdrasil_v6(v6),
+    }
+}
+
+/// То же для уже разобранного IPv6 (`IsYggdrasilAddress`, `util.cpp:675-684`).
+#[must_use]
+pub const fn is_yggdrasil_v6(ip: Ipv6Addr) -> bool {
     matches!(ip.octets()[0], 0x02 | 0x03)
 }
 
