@@ -139,3 +139,10 @@ path = "fuzz_targets/ReseedServers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "Ntcp2Accept"
+path = "fuzz_targets/Ntcp2Accept.rs"
+test = false
+doc = false
+bench = false

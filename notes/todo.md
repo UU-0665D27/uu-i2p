@@ -3268,15 +3268,11 @@ URL без пути и с не-ASCII. Явный порт сохранён от�
 
 Не сделано (следующая итерация):
 
-- ygg-only роутер (`ipv4 = ipv6 = false`): i2pd биндит NTCP2 на ygg и
-  выключает SSU2 (`Transports.cpp:1656`); у нас пока требуется
-  `ipv4 || ipv6`, поэтому `reseed.yggurls` доступны только вместе с
-  обычным транспортом;
-- второй NTCP2-listener под ygg, когда `ipv4 = true`: один пул держит
-  один listener, поэтому ygg-входящие идут только при v6-listener'е;
-- mesh при `ntcp2.enabled = false`: i2pd создаёт NTCP2-сервер из-за
-  `SupportsMesh` (`Transports.cpp:219-249`) и публикует адрес, у нас
-  конфиг требует `ntcp2` (следствие одного listener'а);
+- ~~ygg-only роутер (`ipv4 = ipv6 = false`)~~ — сделано в
+  итерации 50;
+- ~~второй NTCP2-listener под ygg, когда `ipv4 = true`~~ — сделано в
+  итерации 50 (`Ntcp2Pool` принимает несколько listener'ов);
+- ~~mesh при `ntcp2.enabled = false`~~ — сделано в итерации 50;
 - `UpdateNTCP2V6Address` для `ntcp2.addressv6` (в i2pd host меняется
   после старта) и пересчёт MTU v6 при смене host
   (`RouterContext.cpp:597`);
@@ -3293,4 +3289,118 @@ grep -n "yggdrasil_address\|bind_transport_sockets\|ipv4" -A20 src/bin/common/ma
 grep -n "yggdrasil\|ntcp2_v6_mesh" -B4 -A12 src/config.rs
 grep -n "listener\|accepts_incoming_ip" -B6 -A18 src/ntcp2_pool.rs
 grep -rn "ReseedSupport\|bare_host\|explicit_port" -B3 -A12 src/reseed.rs src/reseed/client.rs src/reseed_http.rs
+```
+
+# Итерация 2026-12-12 (50): несколько NTCP2-listener'ов, ygg-only роутер
+
+## План
+
+Эталон:
+
+- `Transports.cpp:219-249` — NTCP2-сервер создаётся при
+  `enableNTCP2 || SupportsMesh ()`; SSU2 — только при `enableSSU2`;
+- `Transports.cpp:1568-1700` — `InitTransports`: проверка
+  `meshnets.yggaddress`, `SetSupportsV6/V4/Mesh`, публикация
+  NTCP2/SSU2-адресов, `ssu2` по умолчанию выключается при
+  `!ipv4 && !ipv6`, `SetStatus (eRouterStatusMesh)` для ygg-only;
+- `NTCP2.cpp:1802-1866` — `NTCP2Server::Start` создаёт acceptor на
+  каждый **опубликованный** NTCP2-адрес: v4 при `IsV4`, v6 при
+  `IsV6() && (SupportsV6() || SupportsMesh())`; v6 всегда
+  `v6_only(true)` + `reuse_address(true)`, bind — `address6` (если нет
+  mesh), иначе ygg-адрес (если нет `SupportsV6`), иначе `[::]`;
+- `RouterContext.cpp:100-200` — `NewRouterInfo`: v4-адрес при
+  `ipv4` (`address4` при `nat = false`, иначе `host`), v6-адрес при
+  `ipv6` (`address6`, `host` — только при `!ipv4`), отдельный
+  mesh-адрес;
+- `RouterContext.cpp:250-260` — `SelectRandomPort`: `[9111, 30777)`
+  без `IsPortInReservedRange` (`util.cpp:686-701`);
+- `RouterContext.cpp:1100-1114` — `UpdateNTCP2V6Address` вызывается
+  при смене адреса на ходу (в том числе из `Daemon`).
+
+Сделано:
+
+- `Ntcp2Pool::listen` можно вызывать несколько раз: пул хранит
+  `Vec<JoinHandle<()>>`, все acceptor'ы кормят общую карту сессий
+  (`m_NTCP2Acceptor`/`m_NTCP2V6Acceptor`, `NTCP2.cpp:1828-1858`);
+- `src/net_bind.rs` (`bind_tcp`): `IPV6_V6ONLY` + `SO_REUSEADDR` для
+  v6 через `socket2` — без этого `std::net::TcpListener::bind` на
+  `[::]` занимает IPv4-адреса (Linux `bindv6only = 0`) и второй
+  listener на `0.0.0.0` того же порта падает с `EADDRINUSE`
+  (`NTCP2.cpp:1834-1836`);
+- `bind_transport_sockets` (`src/bin/common/main.rs`) поднимает v4-,
+  v6- и mesh-acceptor'ы по правилам `NTCP2.cpp:1802-1866`; SSU2 не
+  слушается у ygg-only роутера (`Transports.cpp:1655-1657`);
+- `conf::Config::advertise_v4`/`advertise_v6` — раздельная публикация
+  семейств (`RouterContext.cpp:138-180`); `advertise` оставлен для
+  SSU2 (одно семейство, как раньше);
+- `conf::Config::selected_port` + `net_util::select_random_port` /
+  `is_reserved_port`: при `port = 0` один случайный порт используется
+  всеми listener'ами и адресами RI (`SelectRandomPort`,
+  `RouterContext.cpp:104-105`), иначе v4/v6 получали бы разные
+  эфемерные порты, а mesh-адрес расходился бы с реальным bind;
+- ygg-only роутер (`ipv4 = ipv6 = false` + `meshnets.yggdrasil`)
+  разрешён; `ntcp2.enabled = false` больше не запрещает mesh —
+  NTCP2-сервер создаётся из-за `SupportsMesh` (`Transports.cpp:219`);
+- если транспортов не осталось совсем (mesh включён, но адрес не
+  найден), бинарник падает с внятной ошибкой вместо «пустого»
+  роутера; i2pd в этом случае просто ничего не слушает.
+- `host` для IPv6 проверяется только при `ipv4 = false && ipv6 = true`:
+  при ygg-only он не используется (`RouterContext.cpp:150-180`).
+
+Тесты и фаззинг:
+
+- `tests/net_bind.rs` (новый): v4 и v6-listener'ы на одном порту,
+  v6-сокет не принимает v4-mapped соединение;
+- `tests/ntcp2_pool.rs`: `pool_accepts_on_two_listeners` — два
+  listener'а (`127.0.0.1` и `[::1]`) дают две сессии в одном пуле;
+- `tests/conf.rs`: mesh без `ntcp2.enabled`, ygg-only, разделение
+  `advertise_v4`/`advertise_v6` (включая `host` только при
+  `!ipv4`), `published = false` скрывает оба семейства, `port = 0`
+  заменяется случайным I2P-портом;
+- `tests/config.rs`: RI с двумя опубликованными NTCP2-адресами
+  (v4 + v6);
+- фаззер `Ntcp2Accept` (новый) — 2 463 669 исполнений, 1 292 новых
+  пути; инварианты: `accept_reserved` пропускает всё, Yggdrasil
+  проходит всегда, остальной reserved отвергается, результат равен
+  `!IsInReservedRange || IsYggdrasilAddress`. Артефактов нет;
+- фаззер `Conf` — 120 126 исполнений, 2 300 новых путей; добавлены
+  проверки ygg-only, `selected_port` и `advertise_v4`/`advertise_v6`.
+  Артефактов нет.
+
+Живая проверка: `cargo run --bin common` с `ipv4 = ipv6 = true`,
+`address4 = 127.0.0.1`, `address6 = ::1`, `ssu2.enabled = false`
+поднял оба listener'а на одном случайном порту (`127.0.0.1:18901`,
+`[::1]:18901`) и собрал RI.
+
+Баг i2pd: новых нет; случай «mesh-порт ≠ порт acceptor'а» уже описан
+в `notes/i2pd-bugs.md` п. 34 (у нас mesh публикуется с реальным портом
+NTCP2-listener'а).
+
+Не сделано (следующая итерация):
+
+- `ntcp2.addressv6` (`Transports.cpp:1645-1650`,
+  `RouterContext.cpp:165-172`) — отдельный host для v6-адреса;
+- `UpdateNTCP2V6Address` при смене локального адреса на ходу и
+  пересчёт MTU v6 (`RouterContext.cpp:1100-1114`, `:597`); у нас адрес
+  фиксируется на старте;
+- mesh при `ntcp2.enabled = false` и `ipv4 = true`: мы добавляем в RI
+  лишний **неопубликованный** v6-NTCP2-адрес (в i2pd его нет — только
+  mesh), потому что `ListenEndpoint` не умеет «listener без адреса в
+  RI»;
+- `PublishNTCP2Address` в i2pd создаёт acceptor на каждый
+  опубликованный адрес; у нас один listener на семейство, поэтому
+  несколько `ntcp2.port` в одном RI не моделируются;
+- live-проверка mesh: нужен Yggdrasil-интерфейс (в netns-лаборатории
+  его нет).
+
+## Грепы следующей итерации
+
+```sh
+grep -n "ntcp2.addressv6\|UpdateNTCP2V6Address\|UpdatePort\|UpdateAddress" -B8 -A30 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/daemon/Daemon.cpp
+grep -rn "yggdrasil_address\|advertise_v6\|selected_port" -B3 -A12 src/config.rs src/bin/common/conf.rs
+grep -n "pub fn listen\|listeners" -B6 -A20 src/ntcp2_pool.rs
+grep -rn "bind_tcp\|IPV6_V6ONLY" -B4 -A12 src/net_bind.rs tests/net_bind.rs
 ```

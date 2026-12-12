@@ -27,6 +27,9 @@ num-traits = "0.2"
 httparse = "1"
 http = "1"
 url = "2"
+# TCP-listener'ы NTCP2: `IPV6_V6ONLY`, как у boost::asio в i2pd
+# (`NTCP2.cpp:1834-1836`); см. `src/net_bind.rs`.
+socket2 = "0.6"
 percent-encoding = "2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 

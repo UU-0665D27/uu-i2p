@@ -24,10 +24,11 @@
 //!
 //! Правила публикации адресов повторяют `RouterContext::NewRouterInfo`
 //! (`libi2pd/RouterContext.cpp:100-200`): при `nat = false` внешним
-//! адресом считается `address4`, иначе — `host`; пустой адрес означает
-//! «не публиковать» (`published` не выключает listener, только адрес).
+//! адресом считается `address4`, иначе — `host`; для IPv6 — `address6`,
+//! а `host` только при `ipv4 = false`; пустой адрес означает «не
+//! публиковать» (`published` не выключает listener, только адрес).
 //! Порт транспорта — `[ssu2] port`/`[ntcp2] port`, иначе общий `port`,
-//! иначе 0 (ОС выберет свободный).
+//! иначе случайный I2P-порт (`SelectRandomPort`, `RouterContext.cpp:104`).
 //!
 //! ## Отличия от i2pd (осознанные)
 //!
@@ -299,37 +300,8 @@ impl Settings {
     /// непригоден; [`Error::Unsupported`] — опция i2pd, которую мы не
     /// реализуем (`syslog`, постквантовые версии).
     pub fn resolve(self) -> Result<Config, Error> {
-        let host = parse_ip("host", &self.host)?;
-        let address4 = parse_ip("address4", &self.address4)?;
-        let address6 = parse_ip("address6", &self.address6)?;
-        if let Some(ip) = address4
-            && !ip.is_ipv4()
-        {
-            return Err(Error::invalid("address4", &self.address4, "нужен IPv4"));
-        }
-        if let Some(ip) = address6
-            && !ip.is_ipv6()
-        {
-            return Err(Error::invalid("address6", &self.address6, "нужен IPv6"));
-        }
-        if !self.ipv4 && !self.ipv6 {
-            return Err(Error::invalid(
-                "ipv4",
-                "false",
-                "ipv4 и ipv6 выключены — роутеру нечего слушать",
-            ));
-        }
-        let (yggdrasil, yggdrasil_address) = resolve_yggdrasil(&self.meshnets, self.ntcp2.enabled)?;
-        if !self.ipv4
-            && let Some(ip) = host
-            && !ip.is_ipv6()
-        {
-            return Err(Error::invalid(
-                "host",
-                &self.host,
-                "при ipv4 = false нужен IPv6",
-            ));
-        }
+        let (host, address4, address6) = resolve_addresses(&self)?;
+        let (yggdrasil, yggdrasil_address) = resolve_yggdrasil(&self.meshnets)?;
 
         check_zombies(self.limits.zombies)?;
 
@@ -388,6 +360,7 @@ impl Settings {
             nat: self.nat,
             ipv4: self.ipv4,
             ipv6: self.ipv6,
+            selected_port: uu_i2p::net_util::select_random_port(),
             yggdrasil,
             yggdrasil_address,
             host,
@@ -678,8 +651,15 @@ pub struct Config {
     pub address4: Option<IpAddr>,
     /// `address6` — локальный IPv6 для bind.
     pub address6: Option<IpAddr>,
-    /// Общий порт транспортов.
+    /// Общий порт транспортов (`0` — выбрать случайный).
     pub port: u16,
+    /// Порт, которым заменяется `0`: `SelectRandomPort`
+    /// (`RouterContext.cpp:250-260`, диапазон `[9111, 30777)` без
+    /// reserved-портов).
+    ///
+    /// i2pd выбирает его один раз в `NewRouterInfo` и использует для всех
+    /// адресов, у которых порт не задан явно.
+    pub selected_port: u16,
     /// Куда писать лог.
     pub log: LogTarget,
     /// Файл лога.
@@ -708,6 +688,10 @@ pub struct Config {
 impl Config {
     /// IP, к которому биндятся сокеты (`address4`/`address6`, иначе
     /// unspecified нужного семейства).
+    ///
+    /// У ygg-only роутера (`ipv4 = ipv6 = false`) это unspecified IPv6,
+    /// но SSU2 не поднимается вовсе, а NTCP2 биндится на сам
+    /// Yggdrasil-адрес (`NTCP2.cpp:1852-1854`).
     #[must_use]
     pub fn bind_ip(&self) -> IpAddr {
         if self.ipv4 {
@@ -717,13 +701,18 @@ impl Config {
         }
     }
 
-    /// Порт транспорта: свой, иначе общий, иначе 0 (ОС выберет).
+    /// Порт транспорта: свой, иначе общий, иначе [`Self::selected_port`].
+    ///
+    /// Так же i2pd: `ntcp2.port`, иначе `port`, иначе `SelectRandomPort`
+    /// (`RouterContext.cpp:104-105`, `:155-160`).
     #[must_use]
     pub const fn transport_port(&self, transport: TransportConfig) -> u16 {
-        if transport.port == 0 {
+        if transport.port != 0 {
+            transport.port
+        } else if self.port != 0 {
             self.port
         } else {
-            transport.port
+            self.selected_port
         }
     }
 
@@ -733,28 +722,56 @@ impl Config {
         SocketAddr::new(self.bind_ip(), self.transport_port(transport))
     }
 
-    /// IP, который публикуем в `RouterInfo`, или `None` — не публикуем.
+    /// IPv4-адрес, который публикуем в `RouterInfo`, или `None`.
     ///
-    /// Повторяет `RouterContext::NewRouterInfo`: при `nat = false`
-    /// внешний адрес — `address4`; при `nat = true` — только `host`.
-    /// Для IPv6-only берётся `address6`, затем `host`.
+    /// `RouterContext::NewRouterInfo` (`RouterContext.cpp:138-150`): при
+    /// `nat = false` внешний адрес — `address4`, иначе `host`. i2pd
+    /// подменяет чужое семейство на `0.0.0.0`; для нас это равнозначно
+    /// «не публиковать».
     #[must_use]
-    pub fn advertise(&self, transport: TransportConfig) -> Option<IpAddr> {
-        if !transport.published {
+    pub fn advertise_v4(&self, transport: TransportConfig) -> Option<IpAddr> {
+        if !transport.published || !self.ipv4 {
             return None;
         }
+        if !self.nat
+            && let Some(ip) = self.address4
+        {
+            return Some(ip);
+        }
+        self.host.filter(IpAddr::is_ipv4)
+    }
+
+    /// IPv6-адрес, который публикуем в `RouterInfo`, или `None`.
+    ///
+    /// `RouterContext::NewRouterInfo` (`RouterContext.cpp:150-180`):
+    /// `address6`, а `host` — только когда IPv4 не публикуется
+    /// (`if (host.empty () && !ipv4)`).
+    #[must_use]
+    pub fn advertise_v6(&self, transport: TransportConfig) -> Option<IpAddr> {
+        if !transport.published || !self.ipv6 {
+            return None;
+        }
+        if let Some(ip) = self.address6 {
+            return Some(ip);
+        }
         if self.ipv4 {
-            if !self.nat
-                && let Some(ip) = self.address4
-            {
-                return Some(ip);
-            }
-            // i2pd берёт `host` в ipv4-ветке и подменяет чужое
-            // семейство на `0.0.0.0` (`RouterContext.cpp:141-148`); для
-            // нас это равнозначно «не публиковать».
-            self.host.filter(IpAddr::is_ipv4)
+            return None;
+        }
+        self.host.filter(IpAddr::is_ipv6)
+    }
+
+    /// IP, который публикуем в `RouterInfo`, или `None` — не публикуем.
+    ///
+    /// Для SSU2 выбираем семейство по тем же правилам, что и раньше:
+    /// при `ipv4` — v4-адрес, иначе v6. NTCP2 публикует **оба**
+    /// семейства, если они включены (`Transports.cpp:1590-1605`),
+    /// поэтому бинарник зовёт [`Self::advertise_v4`]/[`Self::advertise_v6`].
+    #[must_use]
+    pub fn advertise(&self, transport: TransportConfig) -> Option<IpAddr> {
+        if self.ipv4 {
+            self.advertise_v4(transport)
         } else {
-            self.address6.or_else(|| self.host.filter(IpAddr::is_ipv6))
+            self.advertise_v6(transport)
         }
     }
 
@@ -863,6 +880,51 @@ fn parse_ip(key: &'static str, raw: &str) -> Result<Option<IpAddr>, Error> {
         .map_err(|_| Error::invalid(key, raw, "ожидается IP-адрес"))
 }
 
+/// Разобранные `host`, `address4`, `address6` (в этом порядке).
+type ResolvedAddresses = (Option<IpAddr>, Option<IpAddr>, Option<IpAddr>);
+
+/// Разбирает `host`/`address4`/`address6` и проверяет семейства.
+///
+/// `ipv4 = ipv4 = false` допустимо только с `meshnets.yggdrasil`
+/// (`Transports.cpp:1655-1661`): единственный транспорт — NTCP2 через
+/// Yggdrasil. Адрес не своего семейства бесполезен (`NewRouterInfo`,
+/// `RouterContext.cpp:138-180`), а `host` для IPv6 нужен только при
+/// `ipv4 = false`.
+fn resolve_addresses(settings: &Settings) -> Result<ResolvedAddresses, Error> {
+    let host = parse_ip("host", &settings.host)?;
+    let address4 = parse_ip("address4", &settings.address4)?;
+    let address6 = parse_ip("address6", &settings.address6)?;
+    if let Some(ip) = address4
+        && !ip.is_ipv4()
+    {
+        return Err(Error::invalid("address4", &settings.address4, "нужен IPv4"));
+    }
+    if let Some(ip) = address6
+        && !ip.is_ipv6()
+    {
+        return Err(Error::invalid("address6", &settings.address6, "нужен IPv6"));
+    }
+    if !settings.ipv4 && !settings.ipv6 && !settings.meshnets.yggdrasil {
+        return Err(Error::invalid(
+            "ipv4",
+            "false",
+            "ipv4 и ipv6 выключены — роутеру нечего слушать",
+        ));
+    }
+    if !settings.ipv4
+        && settings.ipv6
+        && let Some(ip) = host
+        && !ip.is_ipv6()
+    {
+        return Err(Error::invalid(
+            "host",
+            &settings.host,
+            "при ipv4 = false нужен IPv6",
+        ));
+    }
+    Ok((host, address4, address6))
+}
+
 /// Разбирает `[meshnets]` (`Transports.cpp:1573-1593`).
 ///
 /// Пустой `yggaddress` — `(true, None)`: адрес ищется при старте
@@ -870,19 +932,14 @@ fn parse_ip(key: &'static str, raw: &str) -> Result<Option<IpAddr>, Error> {
 /// адрес i2pd не считает ошибкой: пишет warning и выключает mesh.
 /// Локальность проверяется в бинарнике (`IsLocalAddress`), потому что
 /// требует интерфейсов.
-fn resolve_yggdrasil(
-    meshnets: &MeshNets,
-    ntcp2_enabled: bool,
-) -> Result<(bool, Option<Ipv6Addr>), Error> {
+///
+/// `ntcp2.enabled` здесь не проверяется: i2pd создаёт NTCP2-сервер и
+/// публикует mesh-адрес и при выключенном NTCP2
+/// (`if (enableNTCP2 || SupportsMesh ())`, `Transports.cpp:219-228`;
+/// `Transports.cpp:1605-1612`).
+fn resolve_yggdrasil(meshnets: &MeshNets) -> Result<(bool, Option<Ipv6Addr>), Error> {
     if !meshnets.yggdrasil {
         return Ok((false, None));
-    }
-    if !ntcp2_enabled {
-        return Err(Error::invalid(
-            "meshnets.yggdrasil",
-            "true",
-            "Yggdrasil-адрес публикуется по NTCP2, включи ntcp2",
-        ));
     }
     let raw = meshnets.yggaddress.trim();
     if raw.is_empty() {

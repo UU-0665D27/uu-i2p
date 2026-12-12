@@ -13,8 +13,9 @@
 //! - [`crate::router::Router`] / [`crate::router_context::RouterContext`] —
 //!   держат пул и netDb, обрабатывают `DatabaseStore` / `DatabaseLookup`.
 //!
-//! Зеркалит `NTCP2Server`/`NTCP2Session` из i2pd, включая разделение
-//! «один listener — много сессий» и серверный таймер терминации.
+//! Зеркалит `NTCP2Server`/`NTCP2Session` из i2pd: несколько
+//! acceptor'ов (v4, v6, mesh — `NTCP2.cpp:1802-1866`) кормят один пул,
+//! плюс серверный таймер терминации.
 //!
 //! ## События
 //!
@@ -266,8 +267,9 @@ struct Shared {
 pub struct Ntcp2Pool {
     shared: Arc<Shared>,
     incoming_rx: Mutex<mpsc::Receiver<PoolEvent>>,
-    /// Задача-приёмник (если поднят `listen`).
-    listener: StdMutex<Option<JoinHandle<()>>>,
+    /// Задачи-приёмники (v4/v6/mesh; [`Self::listen`] можно звать
+    /// несколько раз, как `m_NTCP2Acceptor`/`m_NTCP2V6Acceptor` в i2pd).
+    listeners: StdMutex<Vec<JoinHandle<()>>>,
     /// Задача таймеров (idle, повтор RI).
     maintenance: StdMutex<Option<JoinHandle<()>>>,
     timers: Ntcp2Timers,
@@ -307,7 +309,7 @@ impl Ntcp2Pool {
                 ban,
             }),
             incoming_rx: Mutex::new(incoming_rx),
-            listener: StdMutex::new(None),
+            listeners: StdMutex::new(Vec::new()),
             maintenance: StdMutex::new(None),
             timers,
         }
@@ -362,6 +364,11 @@ impl Ntcp2Pool {
 
     /// Поднимает приём входящих соединений на уже открытом listener'е.
     ///
+    /// Можно вызывать несколько раз: i2pd держит отдельные v4- и
+    /// v6-acceptor'ы (`m_NTCP2Acceptor`/`m_NTCP2V6Acceptor`,
+    /// `NTCP2.cpp:1828-1858`), оба кормят один `NTCP2Server`. Сессии с
+    /// обоих listener'ов попадают в общую карту по `IdentHash`.
+    ///
     /// i2pd `NTCP2Server::Start` + `HandleAccept`: источник проверяется на
     /// `IsInReservedRange` (если [`Ntcp2Local::accept_reserved`] выключен),
     /// handshake ограничен `establish_timeout`, на один IP — не больше
@@ -370,21 +377,15 @@ impl Ntcp2Pool {
     /// # Errors
     ///
     /// - [`I2PError::Unsupported`] — локальная идентичность не задана
-    ///   ([`Self::set_local`]);
-    /// - [`I2PError::Malformed`] — приём уже поднят.
+    ///   ([`Self::set_local`]).
     pub fn listen(&self, listener: TcpListener) -> Result<()> {
         let local = self.local().ok_or(I2PError::Unsupported(
             "ntcp2 pool: listen без локальной идентичности (Ntcp2Local)",
         ))?;
-        {
-            let mut slot = lock(&self.listener);
-            if slot.is_some() {
-                return Err(I2PError::Malformed("ntcp2 pool: приём уже поднят"));
-            }
-            let shared = Arc::clone(&self.shared);
-            let timers = self.timers;
-            *slot = Some(tokio::spawn(run_listener(listener, local, shared, timers)));
-        }
+        let shared = Arc::clone(&self.shared);
+        let timers = self.timers;
+        let handle = tokio::spawn(run_listener(listener, local, shared, timers));
+        lock(&self.listeners).push(handle);
         self.ensure_maintenance();
         Ok(())
     }
@@ -564,8 +565,7 @@ impl Drop for Ntcp2Pool {
         // `abort` не блокирует; `JoinHandle` сам почистит ресурсы
         // при следующей попытке `poll`. `OwnedWriteHalf`/`OwnedReadHalf`
         // закроют сокет при drop.
-        let listener = lock(&self.listener).take();
-        if let Some(listener) = listener {
+        for listener in lock(&self.listeners).drain(..) {
             listener.abort();
         }
         let maintenance = lock(&self.maintenance).take();
@@ -596,8 +596,9 @@ impl std::fmt::Debug for Ntcp2Pool {
 /// i2pd проверяет v4- и v6-acceptor по-разному
 /// (`NTCP2.cpp:2024-2032`, `:2067-2082`): v4 отвергает reserved-адреса,
 /// а v6 дополнительно пропускает Yggdrasil (`IsInReservedRange` считает
-/// `0200::/7` reserved). У нас один listener на оба семейства, поэтому
-/// берём объединение правил: ygg проходит всегда.
+/// `0200::/7` reserved). Обе ветки сводятся к одному правилу, поэтому
+/// v4- и v6-listener'ы делят [`accepts_incoming_ip`]: ygg проходит
+/// всегда.
 #[must_use]
 pub fn accepts_incoming_ip(peer: IpAddr, accept_reserved: bool) -> bool {
     accept_reserved || is_yggdrasil_address(peer) || !is_reserved_range(peer)

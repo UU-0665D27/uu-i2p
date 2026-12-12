@@ -23,11 +23,12 @@
 //!
 //! - `router.info` не переиспользуется: caps/floodfill берутся из
 //!   конфигурации, а не из прошлого запуска;
-//! - `meshnets.yggdrasil` публикует NTCP2 mesh-адрес и принимает
-//!   входящие на v6-listener'е, но второй listener под ygg, когда
-//!   включён `ipv4`, не поднимается (один пул — один listener);
-//!   `reseed.yggurls` работает через тот же клиент (plain HTTP,
-//!   адреса только из `0200::/7`);
+//! - `meshnets.yggdrasil` поднимает отдельный NTCP2-acceptor (на `[::]`
+//!   вместе с clearnet-v6 или на самом ygg-адресе), поэтому работает и
+//!   ygg-only роутер (`ipv4 = ipv6 = false`); `reseed.yggurls` идёт
+//!   plain HTTP только на адреса `0200::/7`;
+//! - `ntcp2.addressv6` и пересчёт RI при смене адреса на ходу
+//!   (`UpdateNTCP2V6Address`) не перенесены;
 //! - постквантовые версии транспортов не поддерживаются.
 
 mod conf;
@@ -49,7 +50,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use uu_i2p::{
     AppConfig, BanList, I2PX25519Keys, NetDbStore, Ntcp2Local, Ntcp2Transport, Router, RouterApp,
-    RouterConfig, RouterContext, Ssu2Local, Ssu2Pool, TunnelPoolConfig,
+    RouterConfig, RouterContext, Ssu2Local, Ssu2Pool, TunnelPoolConfig, net_bind,
     net_iface::{self, SystemInterfaceAddresses},
     reseed::{self, ReseedClient, ReseedSupport},
     router::SystemClock,
@@ -214,40 +215,83 @@ fn resolve_yggdrasil(config: &conf::Config) -> Option<Ipv6Addr> {
     )
 }
 
-/// Поднимает сокеты транспортов (`InitTransports`, `Transports.cpp:1618-1689`).
+/// Сокеты транспортов, поднятые `InitTransports`
+/// (`Transports.cpp:1568-1700`).
+struct TransportSockets {
+    /// UDP-listener SSU2. У ygg-only роутера его нет
+    /// (`Transports.cpp:1655-1657`).
+    ssu2: Option<UdpSocket>,
+    /// TCP-listener'ы NTCP2 и адрес для `RouterInfo` (`None` — не
+    /// публикуем): v4, v6 и/или mesh (`NTCP2.cpp:1802-1866`).
+    ntcp2: Vec<(TcpListener, Option<IpAddr>)>,
+}
+
+/// Поднимает сокеты транспортов (`InitTransports`, `Transports.cpp:1568-1700`).
 ///
-/// SSU2 — UDP на `bind_addr`; NTCP2 — TCP. Если включён mesh и IPv4
-/// выключен, NTCP2-listener биндится на `[::]`, а не на `address6`:
-/// `NTCP2.cpp:1850-1873` выбирает `[::]` при `SupportsMesh()`, иначе
-/// Yggdrasil-соединения не дойдут. `address6` остаётся только для
-/// публикации.
+/// SSU2 — UDP на `bind_addr`; NTCP2 — TCP. i2pd держит до трёх
+/// NTCP2-acceptor'ов (`NTCP2Server::Start`, `NTCP2.cpp:1802-1866`):
+///
+/// - v4 — при включённом `ipv4`;
+/// - v6 — при `ipv6` и опубликованном v6-адресе (или выключенном
+///   IPv4); bind — `address6`, иначе `[::]`;
+/// - mesh — при найденном Yggdrasil-адресе: bind `[::]`, если включён
+///   `ipv6` (`NTCP2.cpp:1849-1852`), иначе сам ygg-адрес (ygg-only
+///   роутер).
+///
+/// Все listener'ы делят порт `transport_port`: при `port = 0` он выбран
+/// заранее в [`conf::Config::selected_port`] (`SelectRandomPort`,
+/// `RouterContext.cpp:250-260`), иначе адреса в RI разъехались бы по
+/// разным случайным портам.
 async fn bind_transport_sockets(
     config: &conf::Config,
     yggdrasil: Option<Ipv6Addr>,
-) -> Result<(Option<UdpSocket>, Option<TcpListener>), BoxError> {
-    let ssu2_socket = if config.ssu2.enabled {
+) -> Result<TransportSockets, BoxError> {
+    let clearnet = config.ipv4 || config.ipv6;
+    let ssu2_socket = if config.ssu2.enabled && clearnet {
         let socket = UdpSocket::bind(config.bind_addr(config.ssu2)).await?;
         info!(addr = %socket.local_addr()?, "common: SSU2 слушает UDP");
         Some(socket)
     } else {
         None
     };
-    let ntcp2_listener = if config.ntcp2.enabled {
-        let bind = if yggdrasil.is_some() && !config.ipv4 {
-            SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                config.transport_port(config.ntcp2),
-            )
-        } else {
-            config.bind_addr(config.ntcp2)
+
+    let mut ntcp2 = Vec::new();
+    if config.ntcp2.enabled && config.ipv4 {
+        let listener = net_bind::bind_tcp(config.bind_addr(config.ntcp2))?;
+        info!(addr = %listener.local_addr()?, "common: NTCP2 слушает TCP (v4)");
+        ntcp2.push((listener, config.advertise_v4(config.ntcp2)));
+    }
+
+    let advertise_v6 = config.advertise_v6(config.ntcp2);
+    // `NTCP2.cpp:1831`: v6-acceptor нужен при `SupportsV6 () ||
+    // SupportsMesh ()` и наличии v6-адреса в RI. Наш RI получает
+    // v6-адрес, если он опубликован или если IPv4 выключен
+    // (`RouterContext.cpp:150-180`), плюс отдельный mesh-адрес.
+    let v6_needed =
+        (config.ntcp2.enabled && config.ipv6 && (advertise_v6.is_some() || !config.ipv4))
+            || yggdrasil.is_some();
+    if v6_needed {
+        let port = config.transport_port(config.ntcp2);
+        let bind = match yggdrasil {
+            // ygg-only или `ipv4 = true, ipv6 = false`: acceptor на
+            // самом ygg-адресе (`NTCP2.cpp:1849-1852`).
+            Some(ygg) if !config.ipv6 => SocketAddr::new(IpAddr::V6(ygg), port),
+            // mesh + IPv6: `[::]`, чтобы принимать и clearnet v6, и ygg.
+            Some(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
+            None => SocketAddr::new(
+                config.address6.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+                port,
+            ),
         };
-        let listener = TcpListener::bind(bind).await?;
-        info!(addr = %listener.local_addr()?, "common: NTCP2 слушает TCP");
-        Some(listener)
-    } else {
-        None
-    };
-    Ok((ssu2_socket, ntcp2_listener))
+        let listener = net_bind::bind_tcp(bind)?;
+        info!(addr = %listener.local_addr()?, "common: NTCP2 слушает TCP (v6)");
+        ntcp2.push((listener, advertise_v6));
+    }
+
+    Ok(TransportSockets {
+        ssu2: ssu2_socket,
+        ntcp2,
+    })
 }
 
 /// Поднимает сокеты, собирает конфиг роутера и отдаёт его приложению.
@@ -259,14 +303,18 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
         "common: destination загружен"
     );
     let ntcp2_keys = keys::load_or_create_ntcp2(datadir)?;
-    let ssu2_keys = if config.ssu2.enabled {
+    let yggdrasil = resolve_yggdrasil(config);
+    let sockets = bind_transport_sockets(config, yggdrasil).await?;
+    if sockets.ssu2.is_none() && sockets.ntcp2.is_empty() {
+        // i2pd в такой конфигурации просто ничего не слушает
+        // (`Transports.cpp:1568-1700`); нам полезнее упасть сразу.
+        return Err("нет ни одного транспорта: включи ipv4/ipv6 или запусти Yggdrasil".into());
+    }
+    let ssu2_keys = if sockets.ssu2.is_some() {
         Some(keys::load_or_create_ssu2(datadir)?)
     } else {
         None
     };
-
-    let yggdrasil = resolve_yggdrasil(config);
-    let (ssu2_socket, ntcp2_listener) = bind_transport_sockets(config, yggdrasil).await?;
 
     let static_keys = I2PX25519Keys::from_private(ntcp2_keys.private(), Some(ntcp2_keys.public()));
     let mut builder = RouterConfig::builder()
@@ -278,7 +326,7 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
         .ssu2_mtu(config.ssu2_mtu4, config.ssu2_mtu6)
         .allow_reserved_advertise(config.allow_reserved_advertise())
         .yggdrasil_address(yggdrasil);
-    if let (Some(socket), Some(ssu2)) = (&ssu2_socket, &ssu2_keys) {
+    if let (Some(socket), Some(ssu2)) = (&sockets.ssu2, &ssu2_keys) {
         let addr = socket.local_addr()?;
         // Раздельные пары, как `m_NTCP2Keys`/`m_SSU2Keys` в i2pd.
         builder = builder.ssu2_keys(
@@ -290,10 +338,10 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
             None => builder.listen_ssu2_unpublished(addr),
         };
     }
-    if let Some(listener) = &ntcp2_listener {
+    for (listener, advertise) in &sockets.ntcp2 {
         let addr = listener.local_addr()?;
-        builder = match config.advertise(config.ntcp2) {
-            Some(ip) => builder.listen_published(addr, ip),
+        builder = match advertise {
+            Some(ip) => builder.listen_published(addr, *ip),
             None => builder.listen_unpublished(addr),
         };
     }
@@ -325,7 +373,7 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
 
     // Один список банов на SSU2 и NTCP2, как `Transports::m_BanList`.
     let ban = Arc::new(BanList::new());
-    if let Some(socket) = ssu2_socket {
+    if let Some(socket) = sockets.ssu2 {
         let local =
             Ssu2Local::from_router_config(router.context().config(), uu_i2p::timestamp::now_ms())?
                 .with_private_keys(router_keys);
@@ -335,10 +383,12 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
             Arc::clone(&ban),
         )?))?;
     }
-    if let Some(listener) = ntcp2_listener {
+    if !sockets.ntcp2.is_empty() {
         let local = Ntcp2Local::from_config(router.context().config(), own_ri)?;
         let transport = Arc::new(Ntcp2Transport::with_local_and_ban(local, ban));
-        transport.listen(listener)?;
+        for (listener, _) in sockets.ntcp2 {
+            transport.listen(listener)?;
+        }
         router.attach(transport)?;
     }
 

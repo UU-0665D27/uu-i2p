@@ -1,8 +1,11 @@
 //! Сетевые утилиты `i2p::util::net`.
 //!
-//! Сейчас здесь только [`is_reserved_range`] — зеркало
-//! `i2p::util::net::IsInReservedRange` (`libi2pd/util.cpp`). Она нужна
-//! транспортам в двух местах:
+//! Здесь [`is_reserved_range`] — зеркало
+//! `i2p::util::net::IsInReservedRange` (`libi2pd/util.cpp`), а также
+//! [`select_random_port`]/[`is_reserved_port`] — `SelectRandomPort` и
+//! `IsPortInReservedRange` (`RouterContext.cpp:250-260`,
+//! `util.cpp:686-701`). [`is_reserved_range`] нужна транспортам в двух
+//! местах:
 //!
 //! - NTCP2: входящее соединение с reserved-адреса отвергается, пока в
 //!   конфиге не выключена проверка (`Ntcp2Local::accept_reserved`);
@@ -119,4 +122,37 @@ fn is_reserved_v6(ip: Ipv6Addr) -> bool {
     ];
     let bytes = ip.octets();
     RANGES.iter().any(|(lo, hi)| bytes >= **lo && bytes <= **hi)
+}
+
+/// Порт, который i2pd не выбирает для роутера
+/// (`IsPortInReservedRange`, `util.cpp:686-701`).
+///
+/// Список дословный: IANA-порты известных сервисов плюс Tor browser
+/// (9150) и Intel AMT (16992-16995).
+#[must_use]
+pub fn is_reserved_port(port: u16) -> bool {
+    const RESERVED: &[u16] = &[
+        9119, 9150, 9306, 9312, 9389, 9418, 9535, 9536, 9695, 9800, 9899, 10000, 10050, 10051,
+        10110, 10212, 10933, 11001, 11112, 11235, 11371, 12222, 12223, 13075, 13400, 13720, 13721,
+        13724, 13782, 13783, 13785, 13786, 15345, 16992, 16993, 16994, 16995, 17224, 17225, 17500,
+        18104, 19788, 19812, 19813, 19814, 19999, 20000, 24465, 24554, 26000, 27000, 27001, 27002,
+        27003, 27004, 27005, 27006, 27007, 27008, 27009, 28000,
+    ];
+    RESERVED.contains(&port)
+}
+
+/// Случайный порт I2P-диапазона (`SelectRandomPort`,
+/// `RouterContext.cpp:250-260`).
+///
+/// i2pd берёт `rand () % (30777 - 9111) + 9111` и повторяет, пока порт
+/// в reserved-списке. Один такой порт используется для всех адресов
+/// `RouterInfo` (`port = 0` в конфиге).
+#[must_use]
+pub fn select_random_port() -> u16 {
+    loop {
+        let port = rand::random_range(9111..30777_u16);
+        if !is_reserved_port(port) {
+            return port;
+        }
+    }
 }

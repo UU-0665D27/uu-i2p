@@ -324,6 +324,35 @@ mod tests {
     }
 
     #[test]
+    fn build_router_info_publishes_both_ntcp2_families() {
+        // i2pd держит отдельные v4- и v6-acceptor'ы и публикует оба
+        // адреса, когда оба семейства включены (`NTCP2.cpp:1802-1866`,
+        // `RouterContext.cpp:138-180`).
+        let (static_key, iv) = ntcp2();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .listen_published("0.0.0.0:2827".parse().unwrap(), "1.2.3.4".parse().unwrap())
+            .listen_published("[::]:2827".parse().unwrap(), "2001:db8::1".parse().unwrap())
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ri.body().addresses.len(), 2);
+        assert!(
+            ri.body()
+                .addresses
+                .iter()
+                .any(|a| a.published && a.host.is_ipv4())
+        );
+        assert!(
+            ri.body()
+                .addresses
+                .iter()
+                .any(|a| a.published && a.host.is_ipv6())
+        );
+    }
+
+    #[test]
     fn build_router_info_publishes_ssu2() {
         let (static_key, iv) = ntcp2();
         let expected_s = *static_key.public_key();

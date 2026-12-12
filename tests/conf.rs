@@ -659,21 +659,43 @@ fn unparsable_yggdrasil_address_is_an_error() {
 }
 
 #[test]
-fn yggdrasil_requires_ntcp2() {
-    let error = Settings::load(
+fn yggdrasil_works_without_ntcp2() {
+    // i2pd создаёт NTCP2-сервер ради mesh, даже когда `ntcp2.enabled`
+    // выключен (`if (enableNTCP2 || SupportsMesh ())`,
+    // `Transports.cpp:219-228`); mesh-адрес публикуется всё равно
+    // (`Transports.cpp:1605-1612`).
+    let config = Settings::load(
         "[meshnets]\nyggdrasil = true\n[ntcp2]\nenabled = false",
         &[],
     )
     .expect("разбор")
     .resolve()
-    .expect_err("mesh публикуется только по NTCP2");
-    assert!(matches!(
-        error,
-        Error::Invalid {
-            key: "meshnets.yggdrasil",
-            ..
-        }
-    ));
+    .expect("mesh без ntcp2");
+    assert!(config.yggdrasil);
+    assert!(!config.ntcp2.enabled);
+}
+
+#[test]
+fn yggdrasil_only_router_is_allowed() {
+    // `ipv4 = ipv6 = false` + mesh — законный ygg-only роутер
+    // (`Transports.cpp:1655-1661`); SSU2 при этом не нужен.
+    let config = Settings::load(
+        "ipv4 = false\nipv6 = false\n[meshnets]\nyggdrasil = true\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("ygg-only валиден");
+    assert!(!config.ipv4 && !config.ipv6);
+    assert!(config.yggdrasil);
+    assert_eq!(config.advertise(config.ntcp2), None);
+
+    // Без mesh та же комбинация по-прежнему ошибка.
+    let error = Settings::load("ipv4 = false\nipv6 = false\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect_err("нечего слушать");
+    assert!(matches!(error, Error::Invalid { key: "ipv4", .. }));
 }
 
 #[test]
@@ -718,4 +740,89 @@ fn yggurls_are_kept_without_mesh_but_not_used() {
         !config.reseed.urls.iter().any(|url| url.contains("200::1")),
         "yggurls не смешиваются с urls"
     );
+}
+
+#[test]
+fn advertise_splits_address_families() {
+    let both = Settings::load(
+        "nat = false\nipv4 = true\nipv6 = true\naddress4 = 10.0.0.1\naddress6 = 2001:db8::1\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    assert_eq!(
+        both.advertise_v4(both.ntcp2),
+        Some("10.0.0.1".parse::<IpAddr>().unwrap())
+    );
+    assert_eq!(
+        both.advertise_v6(both.ntcp2),
+        Some("2001:db8::1".parse::<IpAddr>().unwrap())
+    );
+    // `advertise` остался «одно семейство» для SSU2: при ipv4 — v4.
+    assert_eq!(
+        both.advertise(both.ntcp2),
+        Some("10.0.0.1".parse::<IpAddr>().unwrap())
+    );
+
+    // `host` идёт в v6 только при ipv4 = false
+    // (`RouterContext.cpp:155-157`).
+    let v6_only = Settings::load("ipv4 = false\nipv6 = true\nhost = 2001:db8::2\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(
+        v6_only.advertise_v6(v6_only.ntcp2),
+        Some("2001:db8::2".parse::<IpAddr>().unwrap())
+    );
+
+    let both_host = Settings::load(
+        "ipv4 = true\nipv6 = true\nhost = 2001:db8::2\naddress6 = 2001:db8::1\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    assert_eq!(both_host.advertise_v4(both_host.ntcp2), None);
+    assert_eq!(
+        both_host.advertise_v6(both_host.ntcp2),
+        Some("2001:db8::1".parse::<IpAddr>().unwrap())
+    );
+}
+
+#[test]
+fn unpublished_transport_hides_both_families() {
+    let config = Settings::load(
+        "ipv4 = true\nipv6 = true\naddress4 = 10.0.0.1\naddress6 = 2001:db8::1\n[ntcp2]\npublished = false\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    assert_eq!(config.advertise_v4(config.ntcp2), None);
+    assert_eq!(config.advertise_v6(config.ntcp2), None);
+}
+
+#[test]
+fn port_zero_is_replaced_by_random_i2p_port() {
+    let config = Settings::load("", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(config.port, 0);
+    let port = config.transport_port(config.ntcp2);
+    // `SelectRandomPort`: [9111, 30777) без reserved-портов
+    // (`RouterContext.cpp:250-260`).
+    assert!((9111..30777).contains(&port), "{port}");
+    assert!(!uu_i2p::net_util::is_reserved_port(port), "{port}");
+    assert_eq!(config.transport_port(config.ssu2), port);
+    assert_eq!(config.bind_addr(config.ntcp2).port(), port);
+
+    // Явный порт не подменяется.
+    let explicit = Settings::load("port = 2827\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(explicit.transport_port(explicit.ntcp2), 2827);
+    assert_eq!(explicit.transport_port(explicit.ssu2), 2827);
 }

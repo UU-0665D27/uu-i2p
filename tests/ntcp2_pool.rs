@@ -501,6 +501,50 @@ mod tests {
         assert!(bob_task.await.unwrap().is_ok());
     }
 
+    /// Два listener'а кормят один пул: i2pd держит раздельные v4- и
+    /// v6-acceptor'ы (`m_NTCP2Acceptor`/`m_NTCP2V6Acceptor`,
+    /// `NTCP2.cpp:1828-1858`), сессии с обоих попадают в общую карту.
+    #[tokio::test]
+    async fn pool_accepts_on_two_listeners() {
+        let v4_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let Ok(v6_listener) = TcpListener::bind("[::1]:0").await else {
+            return; // в окружении нет IPv6-loopback
+        };
+        let v4_addr = v4_listener.local_addr().unwrap();
+        let v6_addr = v6_listener.local_addr().unwrap();
+
+        let bob = Side::new(0x35, v4_addr);
+        let bob_ri_bytes = bob.ri_bytes.clone();
+        let bob_pool = Ntcp2Pool::new();
+        bob_pool.set_local(Arc::new(bob.local().with_accept_reserved(true)));
+        bob_pool.listen(v4_listener).expect("v4 listen");
+        bob_pool.listen(v6_listener).expect("v6 listen");
+
+        let alice4 = Side::new(0x36, v4_addr);
+        let alice6 = Side::new(0x37, v6_addr);
+        let ident4 = alice4.ident_hash();
+        let ident6 = alice6.ident_hash();
+
+        let stream4 = TcpStream::connect(v4_addr).await.unwrap();
+        let _session4 = Ntcp2Session::connect(stream4, &alice4.config(), &bob_ri_bytes)
+            .await
+            .expect("handshake v4");
+        let stream6 = TcpStream::connect(v6_addr).await.unwrap();
+        let _session6 = Ntcp2Session::connect(stream6, &alice6.config(), &bob_ri_bytes)
+            .await
+            .expect("handshake v6");
+
+        let mut seen = vec![
+            recv_established(&bob_pool).await,
+            recv_established(&bob_pool).await,
+        ];
+        let mut expected = vec![ident4, ident6];
+        seen.sort();
+        expected.sort();
+        assert_eq!(seen, expected);
+        assert_eq!(bob_pool.len().await, 2);
+    }
+
     /// Приём: пул поднимает listener и обслуживает входящую сессию —
     /// `Established`, обмен I2NP в обе стороны.
     #[tokio::test]

@@ -10,9 +10,11 @@
 //!   невалидные байты отбрасываются до вызова);
 //! - `resolve` пропускает только версии транспортов
 //!   [`conf::SUPPORTED_PROTOCOL_VERSION`] (постквантовые отвергаются);
-//! - у принятой конфигурации включён хотя бы один транспорт и хотя бы
-//!   одно семейство адресов (`ipv4 || ipv6`);
-//! - порт транспорта — свой, иначе общий (`transport_port`);
+//! - у принятой конфигурации включён хотя бы один транспорт и есть что
+//!   слушать: `ipv4 || ipv6`, либо ygg-only (`meshnets.yggdrasil`);
+//! - порт транспорта — свой, иначе общий, иначе случайный
+//!   `selected_port` из диапазона `[9111, 30777)` без reserved-портов
+//!   (`SelectRandomPort`, `RouterContext.cpp:250-260`);
 //! - рекламируемый адрес всегда того семейства, которое включено;
 //! - `persist.netdbinterval` всегда в 15..1800 с и равен clamp'у
 //!   исходного значения (`NetDb::Start`);
@@ -42,8 +44,14 @@ fn check(text: &str) {
 
     assert_eq!(ssu2_version, conf::SUPPORTED_PROTOCOL_VERSION);
     assert_eq!(ntcp2_version, conf::SUPPORTED_PROTOCOL_VERSION);
-    assert!(config.ipv4 || config.ipv6);
+    assert!(config.ipv4 || config.ipv6 || config.yggdrasil);
     assert!(config.ssu2.enabled || config.ntcp2.enabled);
+    assert!(
+        (9111..30777).contains(&config.selected_port),
+        "{}",
+        config.selected_port
+    );
+    assert!(!uu_i2p::net_util::is_reserved_port(config.selected_port));
     // `limits.zombies` сравнивается с долей успеха: `nan`/`inf` не
     // должны проходить `resolve` (осознанное отличие от boost).
     assert!(config.zombies.is_finite(), "zombies обязан быть конечным");
@@ -72,22 +80,17 @@ fn check(text: &str) {
         }
     );
 
-    assert_eq!(
-        config.transport_port(config.ssu2),
-        if config.ssu2.port == 0 {
+    let port_of = |transport: conf::TransportConfig| {
+        if transport.port != 0 {
+            transport.port
+        } else if config.port != 0 {
             config.port
         } else {
-            config.ssu2.port
+            config.selected_port
         }
-    );
-    assert_eq!(
-        config.transport_port(config.ntcp2),
-        if config.ntcp2.port == 0 {
-            config.port
-        } else {
-            config.ntcp2.port
-        }
-    );
+    };
+    assert_eq!(config.transport_port(config.ssu2), port_of(config.ssu2));
+    assert_eq!(config.transport_port(config.ntcp2), port_of(config.ntcp2));
 
     for transport in [config.ssu2, config.ntcp2] {
         let addr = config.bind_addr(transport);
@@ -96,13 +99,21 @@ fn check(text: &str) {
         if let Some(ip) = config.advertise(transport) {
             assert_eq!(ip.is_ipv4(), config.ipv4);
         }
+        if let Some(ip) = config.advertise_v4(transport) {
+            assert!(ip.is_ipv4(), "{ip}");
+        }
+        if let Some(ip) = config.advertise_v6(transport) {
+            assert!(ip.is_ipv6(), "{ip}");
+        }
     }
 
-    // Идемпотентность: тот же текст — та же конфигурация.
-    let again = conf::Settings::load(text, &[])
+    // Идемпотентность: тот же текст — та же конфигурация. Случайный
+    // `selected_port` — единственное, что может отличаться.
+    let mut again = conf::Settings::load(text, &[])
         .expect("повторный разбор")
         .resolve()
         .expect("повторное разрешение");
+    again.selected_port = config.selected_port;
     assert_eq!(format!("{config:?}"), format!("{again:?}"));
 }
 
