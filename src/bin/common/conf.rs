@@ -106,6 +106,13 @@ https://reseed.kiota.ch/,\
 https://sto01.i2p-reseed.hosted-by-skhron.eu/,\
 https://waw01.i2p-reseed.hosted-by-skhron.eu/";
 
+/// `reseed.yggurls` по умолчанию — дословно список i2pd
+/// (`Config.cpp:295-300`). Используется только при `SupportsMesh ()`.
+pub const DEFAULT_YGG_RESEED_URLS: &str = "http://[324:71e:281a:9ed3::ace]:7070/,\
+http://[301:65b9:c7cd:9a36::1]:18801/,\
+http://[320:f09a:f09f:7acd::216]/,\
+http://[316:f9e0:f22e:a74f::216]/";
+
 /// Хопов в exploratory-туннеле по умолчанию
 /// (`exploratory.inbound.length`/`outbound.length`, `Config.cpp:333`).
 pub const DEFAULT_EXPLORATORY_LENGTH: i32 = 2;
@@ -371,7 +378,7 @@ impl Settings {
             ));
         }
 
-        let reseed = resolve_reseed(&self.reseed, &self.meshnets)?;
+        let reseed = resolve_reseed(&self.reseed)?;
 
         Ok(Config {
             datadir: self.datadir,
@@ -426,9 +433,9 @@ pub struct Reseed {
     pub proxy: String,
     /// HTTPS-серверы через запятую.
     pub urls: String,
-    /// Yggdrasil-серверы reseed'а (`reseed.yggurls`). Читаются только
-    /// при `meshnets.yggdrasil`; сам reseed через Yggdrasil — следующая
-    /// итерация.
+    /// Yggdrasil-серверы reseed'а (`reseed.yggurls`). Читаются всегда,
+    /// используются только при `meshnets.yggdrasil` и найденном
+    /// локальном Yggdrasil-адресе (`Reseed.cpp:118-127`).
     pub yggurls: String,
     /// Следовать ли редиректам 301/302/307.
     pub followredirect: bool,
@@ -443,7 +450,7 @@ impl Default for Reseed {
             zipfile: String::new(),
             proxy: String::new(),
             urls: DEFAULT_RESEED_URLS.to_owned(),
-            yggurls: String::new(),
+            yggurls: DEFAULT_YGG_RESEED_URLS.to_owned(),
             followredirect: false,
         }
     }
@@ -898,18 +905,11 @@ fn resolve_yggdrasil(
 ///
 /// `reseed.proxy` разбирается по правилам `i2p::http::URL`
 /// (`Reseed.cpp:625-645`): плохой URL — ошибка, как и
-/// `Reseed: Bad proxy url` в i2pd. `reseed.yggurls` пока не поддержан:
-/// непустой список при включённом mesh — [`Error::Unsupported`].
-fn resolve_reseed(reseed: &Reseed, meshnets: &MeshNets) -> Result<ReseedOptions, Error> {
-    // i2pd читает `reseed.yggurls` только при включённом Yggdrasil
-    // (`Reseed.cpp:118-127`); сам reseed через ygg — следующая итерация.
-    if meshnets.yggdrasil && !reseed.yggurls.trim().is_empty() {
-        return Err(Error::unsupported(
-            "reseed.yggurls",
-            &reseed.yggurls,
-            "reseed через Yggdrasil ещё не реализован",
-        ));
-    }
+/// `Reseed: Bad proxy url` в i2pd. `reseed.yggurls` читается всегда
+/// (`Reseed.cpp:121-127`), а используется только при включённом mesh —
+/// гейт в [`uu_i2p::reseed::ReseedCandidates`], потому что он требует
+/// найденного локального Yggdrasil-адреса.
+fn resolve_reseed(reseed: &Reseed) -> Result<ReseedOptions, Error> {
     let proxy = match reseed.proxy.trim() {
         "" => None,
         raw => Some(uu_i2p::reseed_proxy::parse_proxy(raw).map_err(|_| {
@@ -927,6 +927,7 @@ fn resolve_reseed(reseed: &Reseed, meshnets: &MeshNets) -> Result<ReseedOptions,
         file: reseed.file.trim().to_owned(),
         zipfile: reseed.zipfile.trim().to_owned(),
         urls: split_list(&reseed.urls),
+        yggurls: split_list(&reseed.yggurls),
         follow_redirect: reseed.followredirect,
     })
 }

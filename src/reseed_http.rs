@@ -1,9 +1,11 @@
-//! Разбор HTTP-ответа reseed-сервера — чистый код без сокетов.
+//! HTTP-обвязка reseed-сервера — код без сокетов.
 //!
-//! Вынесен из [`crate::reseed::https`], чтобы ответ можно было
+//! Вынесен из [`crate::reseed::client`], чтобы ответ можно было
 //! фаззить по байтам, не поднимая TLS-сервер: скармливаем
 //! [`ResponseParser`] произвольные куски «ответа сервера», а он решает,
 //! собран ли ответ, нужно ли дочитать или тело закончилось по EOF.
+//! Запрос сериализует [`build_get_request`] — отдельно, чтобы его можно
+//! было проверить тестом без сети.
 //!
 //! Поддерживаются три способа задания длины тела, как у `boost::beast`
 //! в `Reseeder::ReseedRequest` (`libi2pd/Reseed.cpp:780-835`):
@@ -20,8 +22,97 @@
 //! на `httparse`; здесь только framing тела.
 
 use crate::http::{self, HeaderMap, StatusCode};
-use crate::reseed::ReseedError;
+use crate::reseed::{RESEED_USER_AGENT, ReseedError};
 use crate::su3::MAX_RESEED_CONTENT_LENGTH;
+use url::Url;
+
+/// Сериализует `GET` как `Reseeder::ReseedRequest`
+/// (`Reseed.cpp:780-790`).
+///
+/// i2pd передаёт в request-target **полный URL** с явным портом, а не
+/// path: `url.schema` уже принудительно выставлен вызывающим
+/// (`HttpsRequest`/`YggdrasilRequest`), `url.port` заполнен значением по
+/// умолчанию, поэтому `URL::to_string ()` печатает `schema://host:port`.
+/// `Host` — без порта, IPv6-литерал в квадратных скобках
+/// (`url.ipv6 ? "[" + url.host + "]" : url.host`), `user[:pass]@` — как
+/// в `HTTP.cpp:252-275`.
+///
+/// `url::Url::host_str ()` уже возвращает IPv6-литерал в скобках —
+/// ровно то, что печатает `URL::to_string` и кладётся в `Host`.
+///
+/// Порт берётся из исходной строки [`explicit_port`]: `url::Url`
+/// нормализует `http://host:80/` до `http://host/`, а i2pd печатает
+/// порт, раз он был указан.
+#[must_use]
+pub fn build_get_request(url: &Url, raw: &str, scheme: &str, default_port: u16) -> Vec<u8> {
+    // `URL::to_string`: `user:pass@`, если есть пароль, иначе `user@`;
+    // пароль без пользователя не печатается.
+    let user = url.username();
+    let pass = url.password().unwrap_or_default();
+    let mut authority = String::new();
+    if !user.is_empty() {
+        authority.push_str(user);
+        if !pass.is_empty() {
+            authority.push(':');
+            authority.push_str(pass);
+        }
+        authority.push('@');
+    }
+    let host = url.host_str().unwrap_or_default();
+    authority.push_str(host);
+    let port = explicit_port(raw).unwrap_or(default_port);
+    let mut target = format!("{scheme}://{authority}:{port}{}", url.path());
+    if let Some(query) = url.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        target.push('#');
+        target.push_str(fragment);
+    }
+    format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {RESEED_USER_AGENT}\r\n\r\n")
+        .into_bytes()
+}
+
+/// Порт, явно указанный в строке URL, — до нормализации `url::Url`.
+///
+/// `Url::port ()` возвращает `None` и когда порта нет, и когда он равен
+/// дефолтному для разобранной схемы (`http://host:80/`). `URL::parse`
+/// в i2pd порт не трогает (`HTTP.cpp:136-170`), а `URL::to_string`
+/// печатает его, если он ненулевой (`HTTP.cpp:252-265`), поэтому
+/// `HttpsRequest` для `http://host:80/` шлёт `https://host:80/…`.
+///
+/// Строка уже проверена `url::Url`, так что здесь только поиск
+/// `[userinfo@]host:port` в authority.
+#[must_use]
+pub fn explicit_port(raw: &str) -> Option<u16> {
+    let authority = raw.split_once("://")?.1;
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let port = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']')?.1.strip_prefix(':')?
+    } else {
+        authority.rsplit_once(':')?.1
+    };
+    port.parse().ok()
+}
+
+/// Хост для DNS/TLS и прокси-туннеля — без квадратных скобок.
+///
+/// `url::Url::host_str ()` возвращает IPv6-литерал в скобках
+/// (`[200::1]`), а `getaddrinfo`, `ServerName` и `CONNECT`/SOCKS5 ждут
+/// адрес без них; i2pd хранит `URL::host` уже без скобок
+/// (`HTTP.cpp:152-157`).
+#[must_use]
+pub fn bare_host(url: &Url) -> Option<String> {
+    Some(match url.host()? {
+        url::Host::Ipv6(address) => address.to_string(),
+        url::Host::Ipv4(address) => address.to_string(),
+        url::Host::Domain(domain) => domain.to_owned(),
+    })
+}
 
 /// Верхняя граница буфера ответа: максимальное содержимое SU3 плюс
 /// запас на заголовок и подпись.

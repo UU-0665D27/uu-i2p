@@ -722,3 +722,90 @@ mod tests {
         assert!(s.contains("ntcp2_public"));
     }
 }
+
+#[cfg(test)]
+mod reseed_support_tests {
+    use std::sync::Arc;
+    use uu_i2p::{
+        I2PPrivateKeys, I2PX25519Keys, RouterConfig, net_mtu::InterfaceMtu, reseed::ReseedSupport,
+    };
+
+    #[derive(Debug, Clone, Copy)]
+    struct FixedMtu(i32);
+
+    impl InterfaceMtu for FixedMtu {
+        fn interface_mtu(&self, _local_address: std::net::IpAddr) -> i32 {
+            self.0
+        }
+    }
+
+    fn keys() -> I2PPrivateKeys {
+        I2PPrivateKeys::generate_default().unwrap()
+    }
+
+    fn ntcp2() -> (I2PX25519Keys, [u8; 16]) {
+        (I2PX25519Keys::generate(), [0x42u8; 16])
+    }
+
+    #[test]
+    fn support_follows_published_addresses() {
+        let (static_key, iv) = ntcp2();
+        let config = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .mtu_source(Arc::new(FixedMtu(1500)))
+            .listen_published("0.0.0.0:2827".parse().unwrap(), "8.8.8.8".parse().unwrap())
+            .build()
+            .unwrap();
+        let support = ReseedSupport::for_router(&config);
+        assert!(support.v4);
+        assert!(!support.v6);
+        assert!(!support.mesh);
+
+        let config = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(ntcp2().0, ntcp2().1)
+            .listen_unpublished("127.0.0.1:2827".parse().unwrap())
+            .build()
+            .unwrap();
+        let support = ReseedSupport::for_router(&config);
+        assert!(!support.v4, "неопубликованный адрес не в RI");
+        assert!(!support.v6);
+        assert!(!support.mesh);
+    }
+
+    #[test]
+    fn support_distinguishes_v6_and_mesh() {
+        let (static_key, iv) = ntcp2();
+        let config = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .mtu_source(Arc::new(FixedMtu(1500)))
+            .listen_published(
+                "[::]:2827".parse().unwrap(),
+                "2606:4700::1111".parse().unwrap(),
+            )
+            .yggdrasil_address(Some("200::1".parse().unwrap()))
+            .build()
+            .unwrap();
+        let support = ReseedSupport::for_router(&config);
+        assert!(!support.v4);
+        assert!(support.v6);
+        assert!(support.mesh);
+
+        // Yggdrasil-адрес без отдельного mesh-слота — всё равно mesh,
+        // а не обычный v6 (классификация RouterInfo).
+        let (static_key, iv) = ntcp2();
+        let config = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .mtu_source(Arc::new(FixedMtu(1500)))
+            .listen_published("[::]:2827".parse().unwrap(), "200::1".parse().unwrap())
+            .allow_reserved_advertise(true)
+            .build()
+            .unwrap();
+        let support = ReseedSupport::for_router(&config);
+        assert!(support.mesh);
+        assert!(!support.v6, "ygg-адрес не считается обычным IPv6");
+    }
+}

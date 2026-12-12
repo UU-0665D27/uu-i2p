@@ -1,10 +1,12 @@
 //! Тесты HTTP-обвязки reseed-сервера (`src/reseed_http.rs`).
 //!
 //! Парсер инкрементальный: ответ подаётся кусками, как его читает сокет
-//! в `src/reseed/https.rs`. Здесь проверяются три способа framing'а тела
+//! в `src/reseed/client.rs`. Здесь проверяются три способа framing'а тела
 //! (как у `boost::beast` в `Reseeder::ReseedRequest`, `Reseed.cpp:780`).
 
-use uu_i2p::reseed_http::{ResponseParser, decode_chunked};
+use uu_i2p::reseed_http::{
+    ResponseParser, bare_host, build_get_request, decode_chunked, explicit_port,
+};
 
 #[test]
 fn parses_content_length_across_chunks() {
@@ -69,4 +71,89 @@ fn incomplete_response_is_an_error_on_eof() {
     let mut parser = ResponseParser::new();
     assert!(parser.feed(b"HTTP/1.1 200").expect("feed").is_none());
     assert!(parser.finish().is_err());
+}
+
+#[test]
+fn request_uses_full_url_with_explicit_port() {
+    let url = url::Url::parse("https://reseed.example/sub/i2pseeds.su3").expect("url");
+    let request =
+        String::from_utf8(build_get_request(&url, url.as_str(), "https", 443)).expect("utf-8");
+    assert_eq!(
+        request,
+        "GET https://reseed.example:443/sub/i2pseeds.su3 HTTP/1.1\r\n\
+         Host: reseed.example\r\n\
+         User-Agent: Wget/1.11.4\r\n\r\n"
+    );
+}
+
+#[test]
+fn request_brackets_ipv6_host_and_keeps_port() {
+    let url = url::Url::parse("http://[200::1]:7070/").expect("url");
+    let request =
+        String::from_utf8(build_get_request(&url, url.as_str(), "http", 80)).expect("utf-8");
+    assert_eq!(
+        request,
+        "GET http://[200::1]:7070/ HTTP/1.1\r\n\
+         Host: [200::1]\r\n\
+         User-Agent: Wget/1.11.4\r\n\r\n"
+    );
+}
+
+#[test]
+fn request_includes_query_and_fragment() {
+    let url = url::Url::parse("https://reseed.example/i2pseeds.su3?a=1#frag").expect("url");
+    let request =
+        String::from_utf8(build_get_request(&url, url.as_str(), "https", 443)).expect("utf-8");
+    assert!(
+        request.starts_with("GET https://reseed.example:443/i2pseeds.su3?a=1#frag HTTP/1.1\r\n")
+    );
+}
+
+#[test]
+fn request_keeps_userinfo_from_url() {
+    let url = url::Url::parse("https://user:pass@reseed.example/i2pseeds.su3").expect("url");
+    let request =
+        String::from_utf8(build_get_request(&url, url.as_str(), "https", 443)).expect("utf-8");
+    assert_eq!(
+        request,
+        "GET https://user:pass@reseed.example:443/i2pseeds.su3 HTTP/1.1\r\n\
+         Host: reseed.example\r\n\
+         User-Agent: Wget/1.11.4\r\n\r\n"
+    );
+
+    // Пароль без пользователя `URL::to_string` не печатает
+    // (`HTTP.cpp:263-269`).
+    let url = url::Url::parse("https://:pass@reseed.example/").expect("url");
+    let request =
+        String::from_utf8(build_get_request(&url, url.as_str(), "https", 443)).expect("utf-8");
+    assert!(request.starts_with("GET https://reseed.example:443/ HTTP/1.1\r\n"));
+}
+
+#[test]
+fn bare_host_strips_ipv6_brackets() {
+    let url = url::Url::parse("http://[200::1]:7070/").expect("url");
+    assert_eq!(bare_host(&url).as_deref(), Some("200::1"));
+
+    let url = url::Url::parse("https://8.8.8.8/").expect("url");
+    assert_eq!(bare_host(&url).as_deref(), Some("8.8.8.8"));
+
+    let url = url::Url::parse("https://reseed.example/").expect("url");
+    assert_eq!(bare_host(&url).as_deref(), Some("reseed.example"));
+}
+
+#[test]
+fn explicit_port_survives_scheme_switch() {
+    assert_eq!(explicit_port("http://host:80/x"), Some(80));
+    assert_eq!(explicit_port("https://host/x"), None);
+    assert_eq!(explicit_port("http://[200::1]:7070/"), Some(7070));
+    assert_eq!(explicit_port("http://[200::1]/"), None);
+    assert_eq!(explicit_port("http://user:pass@host:8443/x"), Some(8443));
+
+    // `url::Url` нормализует `:80` у `http` в `None`, а i2pd после
+    // принудительной смены схемы на `https` печатает порт как был.
+    let raw = "http://reseed.example:80/i2pseeds.su3";
+    let url = url::Url::parse(raw).expect("url");
+    assert_eq!(url.port(), None);
+    let request = String::from_utf8(build_get_request(&url, raw, "https", 443)).expect("utf-8");
+    assert!(request.starts_with("GET https://reseed.example:80/i2pseeds.su3 HTTP/1.1\r\n"));
 }

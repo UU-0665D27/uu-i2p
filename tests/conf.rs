@@ -498,6 +498,24 @@ fn reseed_defaults_match_i2pd() {
             .iter()
             .all(|url| url.starts_with("https://"))
     );
+    // `reseed.yggurls` в i2pd тоже имеет дефолтный список
+    // (`Config.cpp:295-300`).
+    assert_eq!(config.reseed.yggurls.len(), 4);
+    assert_eq!(
+        config.reseed.yggurls[0],
+        "http://[324:71e:281a:9ed3::ace]:7070/"
+    );
+    assert_eq!(
+        config.reseed.yggurls[3],
+        "http://[316:f9e0:f22e:a74f::216]/"
+    );
+    assert!(
+        config
+            .reseed
+            .yggurls
+            .iter()
+            .all(|url| url.starts_with("http://"))
+    );
 }
 
 #[test]
@@ -659,32 +677,43 @@ fn yggdrasil_requires_ntcp2() {
 }
 
 #[test]
-fn yggurls_are_still_unsupported() {
-    let error = Settings::load(
-        "[meshnets]\nyggdrasil = true\n[reseed]\nyggurls = http://[200::1]:80/",
+fn yggurls_are_parsed_when_mesh_enabled() {
+    // `reseed.yggurls` — обычная опция: i2pd читает её всегда, а гейт
+    // `SupportsMesh()` уже в `ReseedCandidates` (`Reseed.cpp:118-127`).
+    let config = Settings::load(
+        "[meshnets]\nyggdrasil = true\n[ntcp2]\nenabled = true\n[reseed]\nyggurls = http://[200::1]:80/, http://[300::2]:7070/",
         &[],
     )
     .expect("разбор")
     .resolve()
-    .expect_err("reseed через Yggdrasil не реализован");
-    assert!(matches!(
-        error,
-        Error::Unsupported {
-            key: "reseed.yggurls",
-            ..
-        }
-    ));
+    .expect("yggurls поддержаны");
+    assert!(config.yggdrasil);
+    assert_eq!(
+        config.reseed.yggurls,
+        vec![
+            "http://[200::1]:80/".to_owned(),
+            "http://[300::2]:7070/".to_owned()
+        ]
+    );
+    assert!(
+        !config.reseed.urls.iter().any(|url| url.contains("200::1")),
+        "yggurls не смешиваются с urls"
+    );
 }
 
 #[test]
-fn yggurls_are_ignored_without_mesh() {
-    // i2pd читает `reseed.yggurls` всегда, но использует только при
-    // `SupportsMesh()` (`Reseed.cpp:118-127`); без mesh — молча мимо.
+fn yggurls_are_kept_without_mesh_but_not_used() {
+    // Без mesh список тоже разбирается, но `ReseedCandidates` его не
+    // включает (`Reseed.cpp:118-127`).
     let config = Settings::load("[reseed]\nyggurls = http://[200::1]:80/", &[])
         .expect("разбор")
         .resolve()
-        .expect("без Yggdrasil список не используется");
+        .expect("без Yggdrasil список просто хранится");
     assert!(!config.yggdrasil);
+    assert_eq!(
+        config.reseed.yggurls,
+        vec!["http://[200::1]:80/".to_owned()]
+    );
     assert!(
         !config.reseed.urls.iter().any(|url| url.contains("200::1")),
         "yggurls не смешиваются с urls"

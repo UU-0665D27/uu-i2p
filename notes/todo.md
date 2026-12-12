@@ -2618,7 +2618,7 @@ i2pd 3.0.0-272 (`bandwidth = X`, SSU2 127.0.0.1:12355): наш роутер
   PEM-сертификатов (`x509-parser`: CN издателя + RSA-модуль 512 байт),
   вставка RI и очистка netDb, если больше половины старше 270 ч
   («Mammoth's shit», `Reseed.cpp:494-512`);
-- `src/reseed/https.rs` — TLS без проверки сертификата (`verify_none`,
+- `src/reseed/client.rs` — TLS без проверки сертификата (`verify_none`,
   `Reseed.cpp:630`), полный URL в request-target, `User-Agent:
   Wget/1.11.4`, редиректы 301/302/307 при `reseed.followredirect`.
 
@@ -2767,7 +2767,7 @@ machine: вставка/`add_router_info`/`expire`/`set_unreachable`/`retain`/
   `AsyncRead + AsyncWrite`, таймаут обмена — параметр, поэтому тесты
   гоняют их на `tokio::io::duplex` без сети.
 
-`HttpsReseedSource::with_proxy` держит `Option<ProxyUrl>`: TCP идёт на
+`ReseedClient::with_proxy` держит `Option<ProxyUrl>`: TCP идёт на
 первый адрес прокси (`*it.begin ()` в i2pd), `RESEED_CONNECT_TIMEOUT`
 на коннект, `RESEED_EXCHANGE_TIMEOUT` на рукопожатие, затем тот же TLS
 поверх туннеля (сертификат по-прежнему не проверяется).
@@ -3167,6 +3167,130 @@ grep -n "yggurls\|YggdrasilRequest\|ReseedFromServers\|GetYggdrasilAddress" -B8 
 grep -n "IsYggdrasilAddress\|SupportsMesh\|IsLocalAddress" -B6 -A14 \
   /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
 grep -n "fn bootstrap\|struct ReseedOptions\|trait ReseedSource\|fn one_round" -A30 src/reseed.rs
-grep -n "struct HttpsReseedSource\|fn fetch\|redirect" -A25 src/reseed/https.rs
+grep -n "struct ReseedClient\|fn fetch\|redirect" -A25 src/reseed/client.rs
 grep -n "is_yggdrasil" -B4 -A10 src/net_util.rs src/net_iface.rs src/router_info_address.rs
+```
+
+# Итерация 2026-12-12 (49): reseed через Yggdrasil (`reseed.yggurls`)
+
+## План
+
+Эталон:
+
+- `Reseed.cpp:55-97` — `Bootstrap`: `reseed.file` (URL только с
+  `https://`), иначе `reseed.zipfile`, иначе `ReseedFromServers` с
+  паузой 30 с и общим бюджетом 180 с;
+- `Reseed.cpp:106-165` — `ReseedFromServers`: HTTPS-список только при
+  `ipv4 || ipv6`, Yggdrasil — при `meshnets.yggdrasil` **и** найденном
+  локальном адресе, списки объединяются, `min(total, 10)` попыток,
+  случайный индекс по сумме, неудачный сервер вычёркивается;
+- `Reseed.cpp:623-835` — `HttpsRequest`/`ReseedRequest`: TLS без
+  проверки сертификата, `reseed.proxy`, прямой коннект перебирает
+  DNS-ответ с фильтром `SupportsV4`/`SupportsV6`/`SupportsMesh`,
+  `GET` полного URL, `Host` без порта, редиректы 301/302/307;
+- `Reseed.cpp:837-895` — `YggdrasilRequest`: схема принудительно
+  `http`, порт по умолчанию 80, resolved-адрес должен быть
+  `0200::/7` и `SupportsMesh()`, таймаут коннекта
+  `2 * RESEED_CONNECT_TIMEOUT`, `reseed.proxy` не используется;
+- `HTTP.cpp:99-201`, `:252-275` — `URL::parse`/`URL::to_string`:
+  схема/порт/userinfo/IPv6-скобки в request-target;
+- `Config.cpp:295-300` — дефолтный `reseed.yggurls` из четырёх
+  ygg-серверов.
+
+Сделано:
+
+- `ReseedOptions::yggurls`; `conf` читает `reseed.yggurls` всегда (без
+  `Unsupported`) и подставляет дефолт i2pd
+  (`DEFAULT_YGG_RESEED_URLS`), гейт — `SupportsMesh()` на стороне
+  reseed'а, как в `Reseed.cpp:119-127`;
+- `ReseedCandidates` — чистая state machine объединённого списка:
+  HTTPS-серверы всегда, Yggdrasil — только при `supports_mesh`,
+  `attempts = min(len, 10)`, `take_at` удаляет выбранный сервер;
+- `bootstrap`/`reseed_from_servers`/`one_round` получили
+  `supports_mesh`; `one_round` приклеивает `i2pseeds.su3` без
+  добавления `/` (`reseedUrl += "i2pseeds.su3"`, `Reseed.cpp:140`);
+- `src/reseed/https.rs` → `src/reseed/client.rs`:
+  `HttpsReseedSource` заменён на `ReseedClient`, который по флагу
+  `secure` выбирает `https_request`/`yggdrasil_request`
+  (`isHttps` в `ReseedFromSU3Url`), общий `finish` для 200 и редиректов
+  с переключением HTTPS ↔ Yggdrasil по префиксу `Location`;
+- Yggdrasil: plain TCP, только `0200::/7` при mesh, коннект
+  `2 * RESEED_CONNECT_TIMEOUT`, без прокси, порт по умолчанию 80;
+- `reseed_http::build_get_request`: полный URL в request-target,
+  принудительная схема, `user[:pass]@`, IPv6-литерал в скобках,
+  явный порт из исходной строки (`explicit_port`, чтобы `:80` у
+  `http://` не терялся при смене схемы), `Host` без порта,
+  `User-Agent: Wget/1.11.4`;
+- `reseed_http::bare_host` снимает скобки IPv6 для DNS/TLS/прокси:
+  `url::Url::host_str ()` отдаёт `[200::1]`, а `getaddrinfo`,
+  `ServerName` и `CONNECT`/SOCKS5 ждут адрес без скобок;
+- `ReseedSupport { v4, v6, mesh }` — прямой коннект пропускает
+  адреса чужих семейств и unspecified (`Reseed.cpp:735-744`); в
+  `common` набор считается по опубликованным listen-endpoint'ам и
+  `yggdrasil_address`, как `RouterInfo::UpdateSupportedTransports`;
+- `ReseedSource::fetch (url, secure, follow_redirect)` — способ
+  доставки выбирает вызывающий, а не схема URL.
+
+Тесты и фаззинг:
+
+- `tests/conf.rs` — дефолтный `yggurls` совпадает с i2pd (4 записи),
+  `yggurls` разбираются при mesh и хранятся без mesh, не смешиваются
+  с `urls`;
+- `tests/reseed.rs` — гейт `ReseedCandidates` по mesh, лимит 10
+  попыток, удаление выбранного, `take_at` вне диапазона; ygg-URL
+  используется только при mesh (и получает нужный хвост);
+  `ReseedSupport::supports` для v4/v6/ygg/unspecified; HTTPS-список
+  идёт `secure`, даже если в URL `http://`;
+- `tests/reseed_http.rs` — полный URL с портом, скобки IPv6,
+  userinfo, query/fragment, `explicit_port` (в т.ч. `:80` при
+  принудительном `https`), `bare_host`;
+- `tests/config.rs` — `ReseedSupport::for_router`: неопубликованный
+  endpoint не включает семейство, ygg-адрес считается mesh, а не
+  обычным v6;
+- фаззер `ReseedServers` (новый) — 994 080 исполнений после добавления
+  проверок `ReseedSupport`, 177 новых путей; инварианты: без mesh нет
+  Yggdrasil-серверов, `attempts = min(len, 10)`, неудачный `take_at`
+  не меняет список, сервер не выдаётся дважды, `secure`
+  соответствует списку, `supports` фильтрует v4/v6/ygg/unspecified.
+  Артефактов нет;
+- фаззер `ReseedHttp` — 188 283 исполнения, 4 640 новых путей;
+  добавлена проверка `build_get_request` и `bare_host` на любом
+  разобравшемся URL. Артефактов нет;
+- фаззер `Conf` — 141 547 исполнений, 2 023 новых пути; артефактов
+  нет.
+
+Отличие от i2pd: `reseed`-URL разбирает `url::Url`, а не
+`i2p::http::URL`; `url` нормализует путь (`https://host` → `/`) и
+IDN/percent-encoding, поэтому request-target может отличаться на
+URL без пути и с не-ASCII. Явный порт сохранён отдельно
+(`explicit_port`), потому что `Url::port ()` теряет порт, равный
+дефолту схемы.
+
+Не сделано (следующая итерация):
+
+- ygg-only роутер (`ipv4 = ipv6 = false`): i2pd биндит NTCP2 на ygg и
+  выключает SSU2 (`Transports.cpp:1656`); у нас пока требуется
+  `ipv4 || ipv6`, поэтому `reseed.yggurls` доступны только вместе с
+  обычным транспортом;
+- второй NTCP2-listener под ygg, когда `ipv4 = true`: один пул держит
+  один listener, поэтому ygg-входящие идут только при v6-listener'е;
+- mesh при `ntcp2.enabled = false`: i2pd создаёт NTCP2-сервер из-за
+  `SupportsMesh` (`Transports.cpp:219-249`) и публикует адрес, у нас
+  конфиг требует `ntcp2` (следствие одного listener'а);
+- `UpdateNTCP2V6Address` для `ntcp2.addressv6` (в i2pd host меняется
+  после старта) и пересчёт MTU v6 при смене host
+  (`RouterContext.cpp:597`);
+- live-проверка reseed через настоящий Yggdrasil-сервер.
+
+## Грепы следующей итерации
+
+```sh
+grep -n "SupportsMesh\|SetSupportsMesh\|transports.size\|yggdrasil" -B10 -A20 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Transports.cpp
+grep -n "UpdateNTCP2V6Address\|SetSupportsV6\|SetSupportsV4" -B6 -A30 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "yggdrasil_address\|bind_transport_sockets\|ipv4" -A20 src/bin/common/main.rs
+grep -n "yggdrasil\|ntcp2_v6_mesh" -B4 -A12 src/config.rs
+grep -n "listener\|accepts_incoming_ip" -B6 -A18 src/ntcp2_pool.rs
+grep -rn "ReseedSupport\|bare_host\|explicit_port" -B3 -A12 src/reseed.rs src/reseed/client.rs src/reseed_http.rs
 ```

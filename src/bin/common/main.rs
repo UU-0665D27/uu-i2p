@@ -26,7 +26,8 @@
 //! - `meshnets.yggdrasil` публикует NTCP2 mesh-адрес и принимает
 //!   входящие на v6-listener'е, но второй listener под ygg, когда
 //!   включён `ipv4`, не поднимается (один пул — один listener);
-//!   `reseed.yggurls` — следующая итерация;
+//!   `reseed.yggurls` работает через тот же клиент (plain HTTP,
+//!   адреса только из `0200::/7`);
 //! - постквантовые версии транспортов не поддерживаются.
 
 mod conf;
@@ -50,7 +51,7 @@ use uu_i2p::{
     AppConfig, BanList, I2PX25519Keys, NetDbStore, Ntcp2Local, Ntcp2Transport, Router, RouterApp,
     RouterConfig, RouterContext, Ssu2Local, Ssu2Pool, TunnelPoolConfig,
     net_iface::{self, SystemInterfaceAddresses},
-    reseed::{self, HttpsReseedSource},
+    reseed::{self, ReseedClient, ReseedSupport},
     router::SystemClock,
 };
 
@@ -402,9 +403,14 @@ async fn reseed_if_needed(
     } else {
         reseed::ReseedCertificates::default()
     };
-    let source = HttpsReseedSource::with_proxy(config.reseed.proxy.clone());
+    // `SupportsMesh ()`: без найденного Yggdrasil-адреса i2pd не
+    // использует `reseed.yggurls` вовсе (`Reseed.cpp:119-127`).
+    let support = ReseedSupport::for_router(context.config());
+    let list_mesh = context.config().yggdrasil_address().is_some();
+    let source = ReseedClient::with_proxy(config.reseed.proxy.clone(), support);
     let report = reseed::bootstrap(
         &config.reseed,
+        list_mesh,
         &certificates,
         &source,
         context,

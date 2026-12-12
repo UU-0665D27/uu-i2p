@@ -16,6 +16,7 @@ config = { version = "0.15", default-features = false, features = ["ini"] }
 serde = { version = "1.0", features = ["derive"] }
 tracing = "0.1.44"
 rand = "0.10"
+url = "2"
 
 [dependencies.uu-i2p]
 path = ".."
@@ -128,6 +129,13 @@ bench = false
 [[bin]]
 name = "RouterInfo"
 path = "fuzz_targets/RouterInfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ReseedServers"
+path = "fuzz_targets/ReseedServers.rs"
 test = false
 doc = false
 bench = false

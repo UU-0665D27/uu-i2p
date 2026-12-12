@@ -1777,6 +1777,7 @@ dependencies = [
  "serde",
  "tokio",
  "tracing",
+ "url",
  "uu-i2p",
 ]
 

@@ -8,8 +8,9 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uu_i2p::reseed::{
-    self, NETDB_MIN_FLOODFILLS, RESEED_OUTDATED_TIMEOUT, ReseedCertificates, ReseedError,
-    ReseedFuture, ReseedOptions, ReseedSource, ReseedTarget, process_su3, process_zip,
+    self, MAX_NUM_RESEED_ATTEMPTS, NETDB_MIN_FLOODFILLS, RESEED_OUTDATED_TIMEOUT, ReseedCandidates,
+    ReseedCertificates, ReseedError, ReseedFuture, ReseedOptions, ReseedSource, ReseedSupport,
+    ReseedTarget, process_su3, process_zip,
 };
 use uu_i2p::reseed_zip::{ZIP_LOCAL_HEADER_SIGNATURE, ZipStop};
 use uu_i2p::router::Clock;
@@ -37,11 +38,38 @@ const TEST_RSA_N: &str = "b4fe16026bbccd301423a21bf3fe080787f5c54f1ee417b5b49b06
 /// Источник, отдающий заранее заданные байты.
 struct FakeSource {
     data: Vec<u8>,
+    /// Если задано — отдаём `data` только когда URL содержит эту
+    /// подстроку, иначе пусто (неудача разбора SU3).
+    succeed_for: Option<String>,
+    /// Все запрошенные URL с признаком HTTPS.
+    seen: std::sync::Mutex<Vec<(String, bool)>>,
+}
+
+impl FakeSource {
+    fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            succeed_for: None,
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen(&self) -> Vec<(String, bool)> {
+        self.seen.lock().expect("seen").clone()
+    }
 }
 
 impl ReseedSource for FakeSource {
-    fn fetch<'a>(&'a self, _url: &'a str, _follow_redirect: bool) -> ReseedFuture<'a> {
-        let data = self.data.clone();
+    fn fetch<'a>(&'a self, url: &'a str, secure: bool, _follow_redirect: bool) -> ReseedFuture<'a> {
+        self.seen
+            .lock()
+            .expect("seen")
+            .push((url.to_owned(), secure));
+        let ok = self
+            .succeed_for
+            .as_ref()
+            .is_none_or(|needle| url.contains(needle));
+        let data = if ok { self.data.clone() } else { Vec::new() };
         Box::pin(async move { Ok(data) })
     }
 }
@@ -271,8 +299,9 @@ async fn bootstrap_reads_local_zipfile() {
     let mut target = FakeTarget::accepting(1000);
     let report = reseed::bootstrap(
         &options,
+        false,
         &ReseedCertificates::new(),
-        &FakeSource { data: Vec::new() },
+        &FakeSource::new(Vec::new()),
         &mut target,
         &FixedClock(1000),
     )
@@ -291,8 +320,9 @@ async fn bootstrap_without_sources_is_noop() {
     let mut target = FakeTarget::accepting(1000);
     let report = reseed::bootstrap(
         &options,
+        false,
         &ReseedCertificates::new(),
-        &FakeSource { data: Vec::new() },
+        &FakeSource::new(Vec::new()),
         &mut target,
         &FixedClock(1000),
     )
@@ -328,4 +358,169 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
             u8::from_str_radix(text, 16).expect("hex")
         })
         .collect()
+}
+
+#[test]
+fn reseed_candidates_gate_yggdrasil_by_mesh() {
+    let urls = vec!["https://a.example/".to_owned()];
+    let yggurls = vec!["http://[200::1]:7070/".to_owned()];
+
+    let without = ReseedCandidates::new(&urls, &yggurls, false);
+    assert_eq!(without.len(), 1);
+    assert_eq!(without.servers()[0].url, "https://a.example/");
+    assert!(without.servers()[0].secure);
+    assert!(!without.servers().iter().any(|s| s.url.contains("200::1")));
+
+    let with = ReseedCandidates::new(&urls, &yggurls, true);
+    assert_eq!(with.len(), 2);
+    assert_eq!(with.attempts(), 2);
+    assert_eq!(with.servers()[1].url, "http://[200::1]:7070/");
+    assert!(!with.servers()[1].secure);
+}
+
+#[test]
+fn reseed_candidates_cap_attempts_at_ten() {
+    let urls: Vec<String> = (0..12).map(|i| format!("https://h{i}.example/")).collect();
+    let candidates = ReseedCandidates::new(&urls, &[], false);
+    assert_eq!(candidates.len(), 12);
+    assert_eq!(candidates.attempts(), MAX_NUM_RESEED_ATTEMPTS);
+}
+
+#[test]
+fn reseed_candidates_take_removes_and_rejects_out_of_range() {
+    let urls: Vec<String> = (0..3).map(|i| format!("https://h{i}.example/")).collect();
+    let mut candidates = ReseedCandidates::new(&urls, &[], false);
+    assert_eq!(candidates.take_at(3), None);
+    assert_eq!(candidates.len(), 3);
+    let taken = candidates.take_at(1).expect("сервер взят");
+    assert_eq!(taken.url, "https://h1.example/");
+    assert_eq!(candidates.len(), 2);
+    assert!(
+        !candidates
+            .servers()
+            .iter()
+            .any(|server| server.url == taken.url)
+    );
+}
+
+#[tokio::test]
+async fn yggurls_are_used_only_with_mesh() {
+    let zip = local_entry(b"r.dat", b"ri");
+    let data = su3_with(&zip);
+    let options = ReseedOptions {
+        urls: Vec::new(),
+        yggurls: vec!["http://[200::1]:7070/".to_owned()],
+        ..ReseedOptions::default()
+    };
+
+    // Mesh включён: Yggdrasil-сервер отвечает, URL получает хвост
+    // `i2pseeds.su3` и идёт по plain HTTP.
+    let source = FakeSource::new(data);
+    let mut target = FakeTarget::accepting(1000);
+    let report = reseed::bootstrap(
+        &options,
+        true,
+        &ReseedCertificates::new(),
+        &source,
+        &mut target,
+        &FixedClock(1000),
+    )
+    .await;
+    assert_eq!(report.added, 1);
+    assert_eq!(
+        source.seen(),
+        vec![("http://[200::1]:7070/i2pseeds.su3".to_owned(), false)]
+    );
+
+    // Без mesh список не используется: источников нет, запросов нет.
+    let source = FakeSource::new(su3_with(&local_entry(b"r.dat", b"ri")));
+    let mut target = FakeTarget::accepting(1000);
+    let report = reseed::bootstrap(
+        &options,
+        false,
+        &ReseedCertificates::new(),
+        &source,
+        &mut target,
+        &FixedClock(1000),
+    )
+    .await;
+    assert_eq!(report.added, 0);
+    assert_eq!(source.seen(), Vec::<(String, bool)>::new());
+}
+
+#[tokio::test]
+async fn https_reseed_uses_secure_transport() {
+    let data = su3_with(&local_entry(b"r.dat", b"ri"));
+    let options = ReseedOptions {
+        urls: vec!["http://plain.example/".to_owned()],
+        ..ReseedOptions::default()
+    };
+    let source = FakeSource::new(data);
+    let mut target = FakeTarget::accepting(1000);
+    let report = reseed::bootstrap(
+        &options,
+        false,
+        &ReseedCertificates::new(),
+        &source,
+        &mut target,
+        &FixedClock(1000),
+    )
+    .await;
+    assert_eq!(report.added, 1);
+    assert_eq!(
+        source.seen(),
+        vec![("http://plain.example/i2pseeds.su3".to_owned(), true)],
+        "схема URL не переключает HTTPS-список на plain HTTP"
+    );
+}
+
+#[test]
+fn reseed_support_filters_address_families() {
+    let v4 = ReseedSupport {
+        v4: true,
+        v6: false,
+        mesh: false,
+    };
+    assert!(v4.supports("8.8.8.8".parse().expect("v4")));
+    assert!(!v4.supports("2001:db8::1".parse().expect("v6")));
+    assert!(!v4.supports("200::1".parse().expect("ygg")));
+
+    let v6 = ReseedSupport {
+        v4: false,
+        v6: true,
+        mesh: false,
+    };
+    assert!(!v6.supports("8.8.8.8".parse().expect("v4")));
+    assert!(v6.supports("2001:db8::1".parse().expect("v6")));
+    assert!(
+        !v6.supports("200::1".parse().expect("ygg")),
+        "ygg-адрес — только при mesh, а не как обычный IPv6"
+    );
+
+    let mesh = ReseedSupport {
+        v4: false,
+        v6: false,
+        mesh: true,
+    };
+    assert!(mesh.supports("200::1".parse().expect("ygg")));
+    assert!(!mesh.supports("2001:db8::1".parse().expect("v6")));
+    assert!(!mesh.supports("8.8.8.8".parse().expect("v4")));
+
+    // Unspecified отбрасывается до проверки семейства
+    // (`!ep.address ().is_unspecified ()`, `Reseed.cpp:736-738`).
+    let all = ReseedSupport {
+        v4: true,
+        v6: true,
+        mesh: true,
+    };
+    assert!(!all.supports("0.0.0.0".parse().expect("v4 any")));
+    assert!(!all.supports("::".parse().expect("v6 any")));
+}
+
+#[test]
+fn reseed_support_default_supports_nothing() {
+    let none = ReseedSupport::default();
+    assert!(!none.supports("8.8.8.8".parse().expect("v4")));
+    assert!(!none.supports("2001:db8::1".parse().expect("v6")));
+    assert!(!none.supports("200::1".parse().expect("ygg")));
 }

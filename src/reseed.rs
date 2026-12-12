@@ -15,18 +15,29 @@
 //!   очистить netDb, «Mammoth's shit», `Reseed.cpp:494-512`);
 //! - `LoadCertificates`/`LoadCertificate` (`Reseed.cpp:536-620`) —
 //!   CN издателя и RSA-модуль из PEM-сертификата;
-//! - `HttpsRequest`/`ReseedRequest`/`YggdrasilRequest`
-//!   (`Reseed.cpp:623-883`) — HTTPS без проверки сертификата
-//!   (`verify_none`), `GET` с полным URL в request-target,
-//!   `User-Agent: Wget/1.11.4`, редиректы 301/302/307 при
-//!   `reseed.followredirect`.
+//! - `HttpsRequest`/`YggdrasilRequest`/`ReseedRequest`
+//!   (`Reseed.cpp:623-895`) — HTTPS без проверки сертификата
+//!   (`verify_none`), plain HTTP через Yggdrasil, `GET` с полным URL в
+//!   request-target, `User-Agent: Wget/1.11.4`, редиректы 301/302/307
+//!   при `reseed.followredirect` с переключением HTTPS ↔ Yggdrasil по
+//!   префиксу `Location`;
+//! - `ReseedFromServers` (`Reseed.cpp:106-165`) — список HTTPS-серверов
+//!   (`reseed.urls`) объединяется с Yggdrasil (`reseed.yggurls`) только
+//!   при включённом mesh, серверы выбираются случайно, не больше
+//!   [`MAX_NUM_RESEED_ATTEMPTS`] попыток на серию.
 //!
 //! ## Швы
 //!
-//! - [`ReseedSource`] — откуда брать байты SU3 (HTTPS или подделка в
-//!   тестах/фаззере);
+//! - [`ReseedSource`] — откуда брать байты SU3 (HTTPS, Yggdrasil или
+//!   подделка в тестах/фаззере); `secure` — выбор способа, как
+//!   `isHttps` в `ReseedFromSU3Url`;
 //! - [`ReseedTarget`] — куда складывать `RouterInfo` (netDb
 //!   [`crate::router_context::RouterContext`] или подделка);
+//! - [`ReseedCandidates`] — чистая state machine выбора серверов:
+//!   Yggdrasil включается только при `supports_mesh`, взятый сервер
+//!   удаляется из списка;
+//! - [`ReseedSupport`] — `SupportsV4`/`SupportsV6`/`SupportsMesh`:
+//!   прямой коннект пропускает адреса неподдержанных семейств;
 //! - [`crate::router::Clock`] — текущее время для проверки возраста.
 //!
 //! Разбор SU3 и ZIP — чистые функции в [`crate::su3`] и
@@ -34,13 +45,8 @@
 //!
 //! `reseed.proxy` (`http://` — CONNECT, `socks://` — SOCKS5 без
 //! авторизации) разбирается в [`crate::reseed_proxy`] и передаётся в
-//! [`HttpsReseedSource::with_proxy`].
-//!
-//! ## Что не реализовано
-//!
-//! - `reseed.yggurls` (`YggdrasilRequest`, `Reseed.cpp:837-895`) —
-//!   reseed через Yggdrasil; конфиг отвергает непустые `yggurls` при
-//!   `meshnets.yggdrasil = true`.
+//! [`ReseedClient::with_proxy`]; Yggdrasil, как и в i2pd, идёт
+//! напрямую.
 
 use crate::netdb::NETDB_MAX_EXPIRATION_TIMEOUT;
 use crate::reseed_zip::{self, ZipArchive, ZipStop};
@@ -54,8 +60,8 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
-mod https;
-pub use https::HttpsReseedSource;
+mod client;
+pub use client::ReseedClient;
 
 /// Сколько попыток опросить reseed-серверы (`MAX_NUM_RESEED_ATTEMPTS`,
 /// `Reseed.h`).
@@ -90,6 +96,73 @@ pub const RESEED_OUTDATED_TIMEOUT: Duration =
 /// `User-Agent` reseed-запроса (`Reseed.cpp:784`).
 pub const RESEED_USER_AGENT: &str = "Wget/1.11.4";
 
+/// Семейства адресов, которые роутер реально поддерживает:
+/// `SupportsV4 ()`/`SupportsV6 ()`/`SupportsMesh ()`
+/// (`RouterContext.h:175-177`).
+///
+/// `HttpsRequest` при прямом соединении перебирает DNS-ответ, но
+/// подключается только к адресу поддерживаемого семейства
+/// (`Reseed.cpp:735-744`): v4 — при `SupportsV4`, v6 — при `SupportsV6`,
+/// ygg-адрес (`0200::/7`) — только при `SupportsMesh`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReseedSupport {
+    /// Есть опубликованный IPv4-транспорт (`SupportsV4`).
+    pub v4: bool,
+    /// Есть опубликованный обычный IPv6-транспорт (`SupportsV6`).
+    pub v6: bool,
+    /// Есть Yggdrasil-адрес (`SupportsMesh`).
+    pub mesh: bool,
+}
+
+impl ReseedSupport {
+    /// Можно ли подключаться к этому адресу (`supported` из
+    /// `HttpsRequest`).
+    ///
+    /// Unspecified-адреса отбрасываются до проверки семейства
+    /// (`!ep.address ().is_unspecified ()`, `Reseed.cpp:736-738`).
+    #[must_use]
+    pub const fn supports(self, address: std::net::IpAddr) -> bool {
+        if address.is_unspecified() {
+            return false;
+        }
+        if address.is_ipv4() {
+            return self.v4;
+        }
+        if crate::net_util::is_yggdrasil_address(address) {
+            return self.mesh;
+        }
+        self.v6
+    }
+
+    /// Считает поддержку по опубликованным адресам своего `RouterInfo`.
+    ///
+    /// Повторяет `RouterInfo::UpdateSupportedTransports`
+    /// (`RouterInfo.cpp:368-420`): неопубликованный endpoint в RI не
+    /// попадает и семейство не включает, Yggdrasil-адрес (`0200::/7`)
+    /// считается mesh, а не обычным IPv6 (`RouterInfo.h:267`).
+    #[must_use]
+    pub fn for_router(config: &crate::config::RouterConfig) -> Self {
+        let mut support = Self {
+            v4: false,
+            v6: false,
+            mesh: config.yggdrasil_address().is_some(),
+        };
+        for endpoint in config.listen() {
+            let Some(advertise) = endpoint.advertise else {
+                continue;
+            };
+            if advertise.is_ipv4() {
+                support.v4 = true;
+            } else if crate::net_util::is_yggdrasil_address(advertise) {
+                support.mesh = true;
+            } else {
+                support.v6 = true;
+            }
+        }
+        support
+    }
+}
+
 /// Опции reseed'а — значения `reseed.*` из `i2pd.conf`
 /// (`Config.cpp:266-302`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +177,12 @@ pub struct ReseedOptions {
     pub zipfile: String,
     /// `reseed.urls` — HTTPS-серверы через запятую.
     pub urls: Vec<String>,
+    /// `reseed.yggurls` — Yggdrasil-серверы через запятую (plain HTTP).
+    ///
+    /// i2pd читает список всегда, но использует только при
+    /// `SupportsMesh()` (`Reseed.cpp:118-127`); гейт —
+    /// [`ReseedCandidates::new`].
+    pub yggurls: Vec<String>,
     /// `reseed.followredirect`.
     pub follow_redirect: bool,
     /// `reseed.proxy`; `None` — прямое соединение.
@@ -118,6 +197,7 @@ impl Default for ReseedOptions {
             file: String::new(),
             zipfile: String::new(),
             urls: Vec::new(),
+            yggurls: Vec::new(),
             follow_redirect: false,
             proxy: None,
         }
@@ -169,7 +249,7 @@ pub enum ReseedError {
     },
     /// Слишком много редиректов.
     TooManyRedirects,
-    /// Функциональность не поддержана (Yggdrasil).
+    /// Функциональность не поддержана (например, Yggdrasil без mesh).
     Unsupported(&'static str),
     /// Истёк таймаут.
     Timeout,
@@ -212,10 +292,100 @@ impl From<Su3Error> for ReseedError {
 /// Будущее [`ReseedSource::fetch`].
 pub type ReseedFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, ReseedError>> + Send + 'a>>;
 
-/// Источник SU3: HTTPS-клиент или подделка в тестах.
+/// Источник SU3: HTTPS/Yggdrasil-клиент или подделка в тестах.
 pub trait ReseedSource: Send + Sync {
     /// Скачивает SU3 по `url`.
-    fn fetch<'a>(&'a self, url: &'a str, follow_redirect: bool) -> ReseedFuture<'a>;
+    ///
+    /// `secure` — `true` для HTTPS, `false` — plain HTTP через
+    /// Yggdrasil (как `isHttps` в `Reseeder::ReseedFromSU3Url`,
+    /// `Reseed.cpp:167-186`). Схема из `url` способ не выбирает:
+    /// i2pd принудительно выставляет её в запросе.
+    fn fetch<'a>(&'a self, url: &'a str, secure: bool, follow_redirect: bool) -> ReseedFuture<'a>;
+}
+
+/// Один reseed-сервер из `reseed.urls`/`reseed.yggurls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReseedServer {
+    /// URL сервера без хвоста `i2pseeds.su3`, как в конфиге.
+    pub url: String,
+    /// `true` — HTTPS (`reseed.urls`), `false` — plain HTTP через
+    /// Yggdrasil (`reseed.yggurls`).
+    pub secure: bool,
+}
+
+/// Список серверов для одной серии попыток
+/// (`Reseeder::ReseedFromServers`, `Reseed.cpp:106-165`).
+///
+/// i2pd собирает два списка и выбирает случайный индекс по их сумме;
+/// после неудачи сервер вычёркивается. Здесь это чистая state machine:
+/// Yggdrasil-серверы попадают в список только при `supports_mesh`,
+/// [`Self::take_at`] удаляет выбранный сервер, а
+/// [`Self::attempts`] ограничивает серию
+/// [`MAX_NUM_RESEED_ATTEMPTS`] попытками.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReseedCandidates {
+    servers: Vec<ReseedServer>,
+}
+
+impl ReseedCandidates {
+    /// Собирает список по `reseed.urls` и `reseed.yggurls`.
+    ///
+    /// i2pd добавляет Yggdrasil только при `meshnets.yggdrasil` и
+    /// найденном локальном адресе
+    /// (`yggdrasil && !GetYggdrasilAddress ().is_unspecified ()`,
+    /// `Reseed.cpp:119-127`); `supports_mesh` — результат этой
+    /// проверки.
+    #[must_use]
+    pub fn new(urls: &[String], yggurls: &[String], supports_mesh: bool) -> Self {
+        let mut servers = Vec::with_capacity(urls.len() + yggurls.len());
+        servers.extend(urls.iter().map(|url| ReseedServer {
+            url: url.clone(),
+            secure: true,
+        }));
+        if supports_mesh {
+            servers.extend(yggurls.iter().map(|url| ReseedServer {
+                url: url.clone(),
+                secure: false,
+            }));
+        }
+        Self { servers }
+    }
+
+    /// Сколько серверов осталось.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.servers.len()
+    }
+
+    /// Список пуст.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.servers.is_empty()
+    }
+
+    /// Сколько попыток делает одна серия: `min (n, 10)`
+    /// (`reseedAttempts`, `Reseed.cpp:133`).
+    #[must_use]
+    pub fn attempts(&self) -> usize {
+        self.servers.len().min(MAX_NUM_RESEED_ATTEMPTS)
+    }
+
+    /// Все серверы в порядке добавления — для тестов и фаззера.
+    #[must_use]
+    pub fn servers(&self) -> &[ReseedServer] {
+        &self.servers
+    }
+
+    /// Берёт сервер по индексу, удаляя его из списка
+    /// (`rng () % numReseeds` + `erase`, `Reseed.cpp:136-162`).
+    ///
+    /// `None`, если `index >= len()`; в этом случае список не меняется.
+    pub fn take_at(&mut self, index: usize) -> Option<ReseedServer> {
+        if index >= self.servers.len() {
+            return None;
+        }
+        Some(self.servers.remove(index))
+    }
 }
 
 /// Приёмник `RouterInfo` из reseed'а.
@@ -543,9 +713,12 @@ pub fn read_reseed_file(path: &str) -> Result<Vec<u8>, ReseedError> {
 /// Одна попытка reseed: SU3-файл/URL, ZIP-файл или серверы
 /// (`Reseeder::Bootstrap`, `Reseed.cpp:55-97`).
 ///
-/// Возвращает [`ReseedReport`]; `added == 0` — неудача.
+/// `supports_mesh` — `meshnets.yggdrasil` с найденным локальным
+/// адресом (`SupportsMesh ()`); без него `reseed.yggurls` не
+/// используются. Возвращает [`ReseedReport`]; `added == 0` — неудача.
 pub async fn bootstrap(
     options: &ReseedOptions,
+    supports_mesh: bool,
     certificates: &ReseedCertificates,
     source: &dyn ReseedSource,
     target: &mut dyn ReseedTarget,
@@ -553,7 +726,7 @@ pub async fn bootstrap(
 ) -> ReseedReport {
     if !options.file.is_empty() {
         let report = if options.file.starts_with("https://") {
-            match fetch_su3(source, &options.file, options).await {
+            match fetch_su3(source, &options.file, true, options).await {
                 Ok(data) => {
                     process_su3(&data, options.verify, certificates, target, clock.now_ms())
                 }
@@ -594,25 +767,28 @@ pub async fn bootstrap(
         }
         return report;
     }
-    reseed_from_servers(options, certificates, source, target, clock).await
+    reseed_from_servers(options, supports_mesh, certificates, source, target, clock).await
 }
 
 /// Опрос reseed-серверов с повторами (`Reseeder::Bootstrap` +
 /// `ReseedFromServers`, `Reseed.cpp:106-165`).
 async fn reseed_from_servers(
     options: &ReseedOptions,
+    supports_mesh: bool,
     certificates: &ReseedCertificates,
     source: &dyn ReseedSource,
     target: &mut dyn ReseedTarget,
     clock: &dyn Clock,
 ) -> ReseedReport {
-    if options.urls.is_empty() {
+    if ReseedCandidates::new(&options.urls, &options.yggurls, supports_mesh).is_empty() {
+        // `Reseed: No reseed servers specified` — Bootstrap не
+        // повторяет серию (`Reseed.cpp:128-132`).
         warn!("reseed_from_servers: reseed-серверы не заданы");
         return ReseedReport::default();
     }
     let start = Instant::now();
     loop {
-        let report = one_round(options, certificates, source, target, clock).await;
+        let report = one_round(options, supports_mesh, certificates, source, target, clock).await;
         if report.added > 0 {
             return report;
         }
@@ -632,24 +808,26 @@ async fn reseed_from_servers(
 /// (`Reseeder::ReseedFromServers`).
 async fn one_round(
     options: &ReseedOptions,
+    supports_mesh: bool,
     certificates: &ReseedCertificates,
     source: &dyn ReseedSource,
     target: &mut dyn ReseedTarget,
     clock: &dyn Clock,
 ) -> ReseedReport {
-    let mut hosts = options.urls.clone();
-    let attempts = hosts.len().min(MAX_NUM_RESEED_ATTEMPTS);
+    let mut candidates = ReseedCandidates::new(&options.urls, &options.yggurls, supports_mesh);
+    let attempts = candidates.attempts();
     for _ in 0..attempts {
-        if hosts.is_empty() {
+        if candidates.is_empty() {
             break;
         }
-        let index = rand::random_range(0..hosts.len());
-        let mut url = hosts.remove(index);
-        if !url.ends_with('/') {
-            url.push('/');
-        }
-        url.push_str("i2pseeds.su3");
-        match fetch_su3(source, &url, options).await {
+        let index = rand::random_range(0..candidates.len());
+        let Some(server) = candidates.take_at(index) else {
+            break;
+        };
+        // i2pd приклеивает хвост без добавления `/`
+        // (`reseedUrl += "i2pseeds.su3"`, `Reseed.cpp:140`).
+        let url = format!("{}i2pseeds.su3", server.url);
+        match fetch_su3(source, &url, server.secure, options).await {
             Ok(data) => {
                 let report =
                     process_su3(&data, options.verify, certificates, target, clock.now_ms());
@@ -667,12 +845,13 @@ async fn one_round(
 async fn fetch_su3(
     source: &dyn ReseedSource,
     url: &str,
+    secure: bool,
     options: &ReseedOptions,
 ) -> Result<Vec<u8>, ReseedError> {
-    debug!(%url, "fetch_su3: запрашиваем SU3");
+    debug!(%url, secure, "fetch_su3: запрашиваем SU3");
     let data = tokio::time::timeout(
         RESEED_EXCHANGE_TIMEOUT,
-        source.fetch(url, options.follow_redirect),
+        source.fetch(url, secure, options.follow_redirect),
     )
     .await
     .map_err(|_| ReseedError::Timeout)??;

@@ -7,7 +7,7 @@
 //! (размер куска — первый байт входа), а тело ответа с кодом 200
 //! трактуется как SU3 и прогоняется через `process_su3` с поддельным
 //! netDb. TLS здесь не нужен: `ResponseParser` — чистый разбор framing'а,
-//! а сокет и `TlsStream` в `src/reseed/https.rs` только читают и
+//! а сокет и `TlsStream` в `src/reseed/client.rs` только читают и
 //! передают байты.
 //!
 //! Проверяются behavior assert'ы:
@@ -18,11 +18,16 @@
 //!   ни один RI (неподписанное не проходит);
 //! - `report.added <= report.files`, `files` ограничено входом;
 //! - очистка netDb (`Mammoth's shit`) всегда обнуляет `added`;
-//! - отвергнутый HTTP-ответ (не 200) не трогает netDb.
+//! - отвергнутый HTTP-ответ (не 200) не трогает netDb;
+//! - `build_get_request` на любом разобравшемся URL всегда даёт
+//!   `GET <scheme>://…` с `Host`, `User-Agent: Wget/1.11.4` и пустой
+//!   строкой в конце (сериализация не паникует и не теряет хвост).
 
 use libfuzzer_sys::fuzz_target;
 use uu_i2p::reseed::{RESEED_OUTDATED_TIMEOUT, ReseedCertificates, ReseedTarget, process_su3};
-use uu_i2p::reseed_http::{MAX_RESEED_HTTP_RESPONSE, ResponseParser};
+use uu_i2p::reseed_http::{
+    MAX_RESEED_HTTP_RESPONSE, ResponseParser, bare_host, build_get_request,
+};
 
 /// Поддельный netDb: принимает непустые «RI», старые записи помечает по
 /// первому байту (чтобы дойти до ветки очистки).
@@ -66,6 +71,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((&chunk_size, response_bytes)) = data.split_first() else {
         return;
     };
+    check_request(response_bytes);
     let chunk_size = 1 + usize::from(chunk_size % 64);
 
     // ---- эмуляция сервера: отдаём ответ кусками -----------------------
@@ -119,3 +125,26 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 });
+
+/// Проверяет сериализацию запроса на любом разобравшемся URL.
+fn check_request(bytes: &[u8]) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let Ok(url) = url::Url::parse(text) else {
+        return;
+    };
+    // `bare_host` снимает скобки IPv6: `getaddrinfo`/`ServerName` их не
+    // принимают (`HTTP.cpp:152-157`).
+    if let Some(host) = bare_host(&url) {
+        assert!(!host.contains('[') && !host.contains(']'), "{host:?}");
+    }
+    for (scheme, port) in [("https", 443), ("http", 80)] {
+        let request = build_get_request(&url, text, scheme, port);
+        let request = String::from_utf8(request).expect("запрос — UTF-8");
+        assert!(request.starts_with(&format!("GET {scheme}://")), "{request:?}");
+        assert!(request.contains("\r\nHost: "), "{request:?}");
+        assert!(request.contains("User-Agent: Wget/1.11.4\r\n"), "{request:?}");
+        assert!(request.ends_with("\r\n\r\n"), "{request:?}");
+    }
+}
