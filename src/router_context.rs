@@ -2202,7 +2202,21 @@ impl RouterContext {
     ///
     /// См. [`RouterConfig::build_router_info`].
     pub fn rebuild_own_ri(&mut self) -> Result<()> {
-        self.own_ri = self.config.build_router_info(now_ms())?;
+        self.rebuild_own_ri_at(now_ms())
+    }
+
+    /// То же, но timestamp RI задаётся вызывающим.
+    ///
+    /// Шов для [`crate::Router`]: периодическое обновление timestamp'а
+    /// (`RouterContext::UpdateTimestamp`, `RouterContext.cpp:1127-1132`)
+    /// идёт по часам роутера (`Clock`), а не по системным, — иначе в
+    /// тестах с `FakeClock` RI получал бы «настоящее» время.
+    ///
+    /// # Errors
+    ///
+    /// См. [`RouterConfig::build_router_info`].
+    pub fn rebuild_own_ri_at(&mut self, timestamp_ms: u64) -> Result<()> {
+        self.own_ri = self.config.build_router_info(timestamp_ms)?;
         Ok(())
     }
 

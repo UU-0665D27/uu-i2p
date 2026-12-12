@@ -96,6 +96,12 @@ impl Clock for FakeClock {
     fn now_ms(&self) -> u64 {
         self.now_ms.load(Ordering::SeqCst)
     }
+
+    /// Троттлинг i2pd меряет по монотонным часам; `FakeClock` двигается
+    /// только вперёд, поэтому он же и монотонный.
+    fn now_monotonic_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
 }
 
 // --- поддельный транспорт --------------------------------------------------
@@ -1046,6 +1052,63 @@ async fn initial_publish_has_no_jitter() {
     );
 }
 
+/// Свой RI в опубликованном `DatabaseStore` (сжатый payload).
+fn own_ri_in_store(store: &DatabaseStore) -> FullRouterInfo {
+    let bytes = store.payload_decoded().expect("RouterInfo payload");
+    FullRouterInfo::from_buffer(&bytes).expect("RouterInfo")
+}
+
+#[tokio::test]
+async fn publish_refreshes_stale_own_router_info_timestamp() {
+    // i2pd `HandlePublishTimer` → `UpdateTimestamp`
+    // (`RouterContext.cpp:1127-1132`, `:1470`): timestamp RI
+    // обновляется, только если старше 30 минут. Иначе через 90 минут
+    // собеседники сочтут RI устаревшим (`NETDB_MIN_EXPIRATION_TIMEOUT`).
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    // own RI собирается с системным временем; выравниваем по FakeClock,
+    // чтобы проверять окно обновления детерминированно.
+    ctx.rebuild_own_ri_at(NOW_MS).expect("own ri");
+    // По флудфиллу на каждую публикацию: после отправки адресат попадает
+    // в `publish_excluded` до подтверждения `DeliveryStatus`.
+    for _ in 0..4 {
+        add_foreign_ri(&mut ctx, true);
+    }
+    let (mut router, _observer) =
+        new_router(ctx, &clock, TestPolicy::publishing(Duration::from_secs(10)));
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    router.publish_own_ri().await.expect("отправка");
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        own_ri_in_store(&sent_store(&sent[0].1)).body().timestamp,
+        NOW_MS,
+        "RI младше 30 минут — не пересобираем"
+    );
+
+    // Ровно 30 минут: сравнение в i2pd строгое (`ts > last + interval`).
+    clock.advance(30 * 60 * 1000);
+    router.publish_own_ri().await.expect("отправка");
+    let sent = fake.sent();
+    assert_eq!(
+        own_ri_in_store(&sent_store(&sent[1].1)).body().timestamp,
+        NOW_MS,
+        "на границе окна timestamp не обновляется"
+    );
+
+    // На миллисекунду больше — RI пересобирается с текущим временем.
+    clock.advance(1);
+    let refreshed_at = NOW_MS + 30 * 60 * 1000 + 1;
+    router.publish_own_ri().await.expect("отправка");
+    let sent = fake.sent();
+    assert_eq!(
+        own_ri_in_store(&sent_store(&sent[2].1)).body().timestamp,
+        refreshed_at,
+        "старше 30 минут — timestamp обновлён перед публикацией"
+    );
+}
+
 #[tokio::test]
 async fn unconfirmed_publish_is_resent_to_another_floodfill() {
     let clock = FakeClock::new(NOW_MS);
@@ -1936,6 +1999,99 @@ async fn short_tunnel_build_endpoint_replies_to_creator() {
         0x5678,
         &garlic,
         (I2npMessageType::ShortTunnelBuildReply, 0xBEEF),
+    );
+}
+
+/// Входящие `*TunnelBuild` троттлятся по сессии
+/// (`I2NPMessagesHandler::PutNextMessage`, `I2NPProtocol.cpp:536-567`):
+/// окно 500 мс пропускает первое сообщение и ещё пять.
+#[tokio::test]
+async fn incoming_tunnel_builds_are_throttled_per_session() {
+    let clock = FakeClock::new(NOW_MS);
+    let mut ctx = context(false);
+    let next = add_foreign_ri(&mut ctx, false);
+    let peer = IdentHash::from_array([0x01; 32]);
+    // 15 сообщений: шесть проходят в первом окне, седьмое
+    // отбрасывается, после `Established` окно новое (ещё шесть), а
+    // после 501 мс — снова открыто.
+    let mut requests = Vec::new();
+    for i in 0..15_u32 {
+        let mut hop = our_hop(&ctx, next, 0x1000 + i, 0x2000 + i, false);
+        hop.is_gateway = false; // транзитный хоп: пересылает
+        let (request, _keys) = build_request_for_us(&ctx, &hop, 0x9000 + i);
+        requests.push(request);
+    }
+    let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    for request in &requests[..7] {
+        router
+            .handle_message(Transport::Ssu2, &peer, request.clone())
+            .await
+            .expect("build");
+    }
+    assert_eq!(
+        router.context().tunnels().len(),
+        6,
+        "седьмое build-сообщение отброшено троттлингом"
+    );
+    assert_eq!(fake.sent().len(), 6);
+
+    // Новая сессия с тем же пиром — новый счётчик (в i2pd
+    // `I2NPMessagesHandler` создаётся вместе с сессией).
+    router
+        .handle_event(
+            Transport::Ssu2,
+            TransportEvent::Established {
+                ident: peer,
+                incoming: true,
+            },
+        )
+        .await
+        .expect("established");
+    router
+        .handle_message(Transport::Ssu2, &peer, requests[7].clone())
+        .await
+        .expect("build");
+    assert_eq!(
+        router.context().tunnels().len(),
+        7,
+        "после Established окно открыто заново"
+    );
+
+    // Отброшенное сообщение: окно снова исчерпано после ещё пяти
+    // пропусков (всего шесть за окно).
+    for request in &requests[8..13] {
+        router
+            .handle_message(Transport::Ssu2, &peer, request.clone())
+            .await
+            .expect("build");
+    }
+    assert_eq!(
+        router.context().tunnels().len(),
+        12,
+        "ещё пять сообщений прошли в новом окне"
+    );
+    router
+        .handle_message(Transport::Ssu2, &peer, requests[13].clone())
+        .await
+        .expect("build");
+    assert_eq!(
+        router.context().tunnels().len(),
+        12,
+        "седьмое сообщение окна отброшено"
+    );
+
+    // `ts > last + 500`, а не `>=`: через 501 мс сообщение проходит.
+    clock.advance(501);
+    router
+        .handle_message(Transport::Ssu2, &peer, requests[14].clone())
+        .await
+        .expect("build");
+    assert_eq!(
+        router.context().tunnels().len(),
+        13,
+        "через 500 мс окно открывается заново"
     );
 }
 

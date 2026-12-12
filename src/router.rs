@@ -101,6 +101,7 @@ use crate::{
     garlic_body::GarlicBody,
     i2np::I2npMessageType,
     i2np_message::{I2npBody, I2npMessage},
+    i2np_throttle::{TunnelBuildDecision, TunnelBuildThrottle, is_throttled_build},
     lease_set_requests::RequestOutcome,
     netdb::{ExpirationFacts, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_PERSIST_INTERVAL},
     netdb_store::Store as NetDbStore,
@@ -153,6 +154,16 @@ pub const RI_PUBLISH_INTERVAL_SECS: u64 = 39 * 60;
 /// (`RouterContext::SchedulePublish`, `RouterContext.cpp:1462`). Так все
 /// роутеры не публикуются синхронно.
 pub const RI_PUBLISH_INTERVAL_VARIANCE_SECS: u64 = 105;
+
+/// Как часто обновляется timestamp собственного `RouterInfo`.
+///
+/// i2pd: `ROUTER_INFO_UPDATE_INTERVAL` (`RouterContext.h:34`) — 30 минут.
+/// `RouterContext::UpdateTimestamp` (`RouterContext.cpp:1127-1132`)
+/// пересобирает RI перед публикацией, только если он старше; иначе
+/// собеседники через `NETDB_MIN_EXPIRATION_TIMEOUT` (90 минут) сочтут RI
+/// устаревшим и разорвут `SessionConfirmed` (`NTCP2.cpp:1047-1052`,
+/// `SSU2Session.cpp:1355-1360`).
+pub const RI_UPDATE_INTERVAL_SECS: u64 = 30 * 60;
 
 /// Скольким флудфиллам публикуем свой `RouterInfo`.
 ///
@@ -585,6 +596,16 @@ pub trait Clock: Send + Sync {
     fn now_secs(&self) -> u64 {
         self.now_ms() / 1000
     }
+
+    /// Монотонные миллисекунды (i2pd `GetMonotonicMilliseconds`).
+    ///
+    /// Нужны там, где i2pd меряет интервалы по `steady_clock`:
+    /// троттлинг build-сообщений (`I2NPProtocol.cpp:542`) не должен
+    /// ломаться при переводе системных часов.
+    #[must_use]
+    fn now_monotonic_ms(&self) -> u64 {
+        crate::timestamp::monotonic_ms()
+    }
 }
 
 /// Системные часы.
@@ -907,6 +928,14 @@ pub struct Router {
     publish_deadline_ms: Option<u64>,
     /// Флудфиллы, которым уже отправляли RI и подтверждение не пришло.
     publish_excluded: HashSet<IdentHash>,
+    /// Счётчики троттлинга входящих `*TunnelBuild` по сессиям.
+    ///
+    /// i2pd держит `I2NPMessagesHandler` полем сессии
+    /// (`NTCP2.h:248`, `SSU2Session.h:405`); у нас сессии живут в пулах,
+    /// а обработка I2NP — здесь, поэтому счётчик привязан к паре
+    /// «транспорт + ident» собеседника (NTCP2 и SSU2 — разные сессии) и
+    /// сбрасывается при новом `Established`.
+    tunnel_build_throttle: HashMap<(TransportKind, IdentHash), TunnelBuildThrottle>,
     /// Когда пора слать следующую пачку exploratory-запросов.
     ///
     /// i2pd держит для этого отдельный `m_ExploratoryTimer`
@@ -955,6 +984,7 @@ impl Router {
             publish_reply_token: 0,
             publish_deadline_ms: None,
             publish_excluded: HashSet::new(),
+            tunnel_build_throttle: HashMap::new(),
             next_exploratory_ms,
             netdb_store: None,
             netdb_persist_interval: NETDB_MIN_PERSIST_INTERVAL,
@@ -1579,6 +1609,29 @@ impl Router {
     /// Одна попытка публикации: выбор адресатов, `reply_token`, учёт
     /// ожидания подтверждения.
     async fn publish_own_ri_at(&mut self, now_ms: u64) -> Result<usize> {
+        // i2pd `HandlePublishTimer` (`RouterContext.cpp:1470`) сначала
+        // зовёт `UpdateTimestamp` (`:1127-1132`), и лишь затем
+        // публикует. Без этого через `NETDB_MIN_EXPIRATION_TIMEOUT`
+        // (90 минут) timestamp нашего RI становится старым для
+        // собеседников, и входящие `SessionConfirmed` с нашим RI
+        // отвергаются (`NTCP2.cpp:1047-1052`, `SSU2Session.cpp:1355-1360`).
+        //
+        // У i2pd путь переотправки (`HandlePublishResendTimer` → `Publish`)
+        // обновление пропускает, но он всегда идёт через
+        // `ROUTER_INFO_CONFIRMATION_TIMEOUT` (1.6 с) после публикации,
+        // которая timestamp уже обновила, — результат тот же. Держим
+        // обновление здесь, чтобы все пути публикации вели себя
+        // одинаково.
+        //
+        // Проверку `IsReachableBy (eAllTransports)` из
+        // `HandleInitialPublishTimer` (`RouterContext.cpp:1443-1457`)
+        // отдельно не делаем: у i2pd локально собранный RI считается
+        // достижимым по любому добавленному адресу, даже
+        // неопубликованному (`RouterInfo::AddNTCP2Address`/
+        // `AddSSU2Address`, `RouterInfo.cpp:724-740`, `:823-836`), а
+        // `RouterConfigBuilder::build` требует хотя бы один
+        // listen-endpoint — значит, адрес в RI есть всегда.
+        self.refresh_own_ri_if_due(now_ms)?;
         // i2pd `RouterContext::Publish`: после 15 неподтверждённых
         // попыток список исключённых сбрасывается.
         if self.publish_excluded.len() > RI_PUBLISH_MAX_EXCLUDED {
@@ -1629,6 +1682,34 @@ impl Router {
             self.published_ri = true;
         }
         Ok(sent)
+    }
+
+    /// Пересобирает собственный `RouterInfo`, если его timestamp старше
+    /// [`RI_UPDATE_INTERVAL_SECS`].
+    ///
+    /// Зеркалит `RouterContext::UpdateTimestamp`
+    /// (`RouterContext.cpp:1127-1132`): сравнение строгое
+    /// (`ts > last_update + interval`), поэтому на границе окна RI не
+    /// пересобирается. У нас `last_update` — timestamp самого RI: обе
+    /// величины выставляются из одних часов в
+    /// [`RouterContext::rebuild_own_ri_at`].
+    fn refresh_own_ri_if_due(&mut self, now_ms: u64) -> Result<()> {
+        let interval_ms = RI_UPDATE_INTERVAL_SECS.saturating_mul(1000);
+        let timestamp = self.context.own_ri().body().timestamp;
+        // `ts > m_LastUpdateTime + ROUTER_INFO_UPDATE_INTERVAL`
+        // (`RouterContext.cpp:1129`): сравнение строгое, сложение —
+        // по модулю 2^64, как у `uint64_t` в C++.
+        if now_ms <= timestamp.wrapping_add(interval_ms) {
+            return Ok(());
+        }
+        let age_s = now_ms.saturating_sub(timestamp) / 1000;
+        self.context.rebuild_own_ri_at(now_ms)?;
+        debug!(
+            age_s,
+            timestamp = now_ms,
+            "router: timestamp своего RouterInfo обновлён"
+        );
+        Ok(())
     }
 
     /// Тянет свежую случайную добавку к интервалу публикации.
@@ -1868,6 +1949,9 @@ impl Router {
         match event {
             TransportEvent::Established { ident, incoming } => {
                 self.sessions.insert(ident, kind);
+                // Новая сессия — новое окно троттлинга build-сообщений
+                // (i2pd создаёт `I2NPMessagesHandler` вместе с сессией).
+                self.tunnel_build_throttle.remove(&(kind, ident));
                 // `transports.IsConnected` снимает `m_IsUnreachable`
                 // (`NetDb.cpp:724`); ждать `SaveUpdated` незачем.
                 // `NetDb::SetUnreachable` заодно обнуляет пометку в
@@ -1892,6 +1976,7 @@ impl Router {
             }
             TransportEvent::Disconnected { ident } => {
                 self.sessions.remove(&ident);
+                self.tunnel_build_throttle.remove(&(kind, ident));
                 info!(transport = %kind, peer = %ident.to_base64(), "router: соединение закрыто");
             }
             TransportEvent::RouterInfo { from, ri_bytes } => {
@@ -2008,6 +2093,34 @@ impl Router {
     ) -> Result<()> {
         let msg_type = message.message_type();
         debug!(transport = %kind, peer = %from.to_base64(), msg_type = msg_type.name(), len = message.payload().len(), "router: принято I2NP");
+        // i2pd `I2NPMessagesHandler::PutNextMessage` (`I2NPProtocol.cpp:536-567`):
+        // три вида build-сообщений проходят через счётчик сессии. Ответы
+        // (`*TunnelBuildReply`) не троттлятся — их ждёт наш пул.
+        if is_throttled_build(msg_type) {
+            // i2pd берёт `GetMonotonicMilliseconds` (`I2NPProtocol.cpp:542`).
+            let now_ms = self.clock.now_monotonic_ms();
+            let outcome = self
+                .tunnel_build_throttle
+                .entry((kind, *from))
+                .or_default()
+                .put(now_ms);
+            if outcome.dropped_since_last_report > 0 {
+                warn!(
+                    peer = %from.to_base64(),
+                    dropped = outcome.dropped_since_last_report,
+                    "router: build-сообщения туннелей отброшены троттлингом"
+                );
+            }
+            if outcome.decision == TunnelBuildDecision::Drop {
+                debug!(
+                    transport = %kind,
+                    peer = %from.to_base64(),
+                    msg_type = msg_type.name(),
+                    "router: build-сообщение туннеля отброшено троттлингом"
+                );
+                return Ok(());
+            }
+        }
         match msg_type {
             I2npMessageType::DatabaseStore => {
                 self.handle_database_store(kind, from, &message).await?;

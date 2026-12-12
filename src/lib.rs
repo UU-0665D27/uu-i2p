@@ -23,6 +23,7 @@ pub mod hash;
 pub mod http;
 pub mod i2np;
 pub mod i2np_message;
+pub mod i2np_throttle;
 pub mod ident_metrics;
 pub mod identity;
 pub mod inbound_tunnel;

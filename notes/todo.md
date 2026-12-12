@@ -3404,3 +3404,115 @@ grep -rn "yggdrasil_address\|advertise_v6\|selected_port" -B3 -A12 src/config.rs
 grep -n "pub fn listen\|listeners" -B6 -A20 src/ntcp2_pool.rs
 grep -rn "bind_tcp\|IPV6_V6ONLY" -B4 -A12 src/net_bind.rs tests/net_bind.rs
 ```
+
+# Итерация 2026-12-12 (51): свежий timestamp своего RI и троттлинг build-сообщений
+
+## План
+
+Продолжение разбора причин бана (`notes/ban-reasons.md`):
+
+- наш RI публикуется каждые 39 мин ±105 с, но timestamp в нём не
+  обновлялся вообще (RI собирался один раз в `RouterContext::new`);
+  через `NETDB_MIN_EXPIRATION_TIMEOUT` (90 мин) собеседники считают его
+  старым и рвут `SessionConfirmed`;
+- входящие `ShortTunnelBuild`/`TunnelBuild`/`VariableTunnelBuild` не
+  троттлились, хотя i2pd пропускает их через `I2NPMessagesHandler`
+  (по словам `orignal`, Java банит за поток транзитных запросов).
+
+Эталон:
+
+- `RouterContext.cpp:1127-1132` — `UpdateTimestamp`: пересборка RI, если
+  `ts > m_LastUpdateTime + ROUTER_INFO_UPDATE_INTERVAL` (30 мин,
+  `RouterContext.h:34`);
+- `RouterContext.cpp:1443-1457` — `HandleInitialPublishTimer`: пока RI не
+  достижим ни одним транспортом, публикация не начинается, только
+  `UpdateTimestamp` + `ScheduleInitialPublish`;
+- `RouterContext.cpp:1465-1490` — `HandlePublishTimer`: `UpdateTimestamp`
+  перед публикацией;
+- `I2NPProtocol.h:300-302`, `I2NPProtocol.cpp:526-573` —
+  `I2NPMessagesHandler`: окно 500 мс, до 5 пропущенных сверх первого,
+  больше 1000 отброшенных — принудительный сброс окна; счётчик живёт в
+  `NTCP2Session`/`SSU2Session` (`NTCP2.h:248`, `SSU2Session.h:405`).
+
+Сделано:
+
+- `Router::refresh_own_ri_if_due` + `RI_UPDATE_INTERVAL_SECS`:
+  `RouterContext::rebuild_own_ri_at(now_ms)` перед каждой публикацией,
+  если timestamp RI старше 30 минут. Сравнение строгое, как в i2pd
+  (`ts > last + interval`), — на границе окна RI не пересобирается;
+- `RouterContext::rebuild_own_ri_at` — шов для часов роутера: без него
+  пересборка брала системное время и тесты с `FakeClock` не могли
+  проверить окно;
+- просроченный RI на границе 90 минут теперь не отправляется: интервал
+  публикации (39 мин) меньше 30-минутного окна обновления, поэтому
+  каждый `DatabaseStore` несёт timestamp не старше 30 минут.
+
+- `src/i2np_throttle.rs` — `TunnelBuildThrottle` (чистая структура, время
+  передаёт вызывающий) + `is_throttled_build`;
+- `Router` держит `HashMap<IdentHash, TunnelBuildThrottle>`: счётчик на
+  сессию, сбрасывается на `Established`, удаляется на `Disconnected`
+  (в i2pd `I2NPMessagesHandler` — поле сессии);
+- троттлятся ровно три типа build-сообщений; ответы
+  (`*TunnelBuildReply`) проходят без счётчика — их ждёт наш пул.
+
+Проверка `IsReachableBy (eAllTransports)` из `HandleInitialPublishTimer`
+отдельно не нужна: у i2pd локально собранный RI считается достижимым по
+любому добавленному адресу, даже неопубликованному
+(`RouterInfo::AddNTCP2Address`/`AddSSU2Address`, `RouterInfo.cpp:724-740`,
+`:823-836`), а `RouterConfigBuilder::build` требует хотя бы один
+listen-endpoint — адрес в RI есть всегда. Это записано комментарием в
+`publish_own_ri_at`.
+
+Тесты и фаззинг:
+
+- `tests/i2np_throttle.rs` (новый): первое сообщение всегда проходит,
+  окно пропускает 1 + 5, строгая граница `ts > last + 500` (после Drop
+  `last` сдвигается), число отброшенных репортится при сбросе окна,
+  принудительный сброс после >1000 отброшенных, независимые счётчики
+  сессий, список троттлящихся типов;
+- `tests/router.rs`:
+  `publish_refreshes_stale_own_router_info_timestamp` — timestamp в
+  `DatabaseStore` не меняется ровно на 30 минутах и обновляется на
+  миллисекунду позже;
+  `incoming_tunnel_builds_are_throttled_per_session` — 6 сообщений
+  проходят, 7-е отбрасывается, `Established` открывает новое окно,
+  через 501 мс окно снова открыто;
+- фаззер `TunnelBuildThrottle` (новый) — произвольная последовательность
+  моментов времени; behavior assert'ы: не больше 1 + 5 пропусков в окне,
+  `Drop` только после исчерпания пропусков и без «долга» по логу, после
+  сброса — `Forward`. Первый прогон (`stat::new_units_added: 405`)
+  нашёл вход `[255,3,0,...]`: он моделировал **откат** времени, чего
+  `GetMonotonicMilliseconds` не делает. Исправлено не в библиотеке, а
+  по правилу «один в один»: библиотека теперь берёт монотонное время
+  (`Clock::now_monotonic_ms` → `timestamp::monotonic_ms`, как
+  `steady_clock` в i2pd), интервал складывается `wrapping_add`, как
+  `uint64_t` в C++, а фаззер отображает вход в ближайшую неубывающую
+  последовательность и повторяет условие `!last || ts > last + 500`
+  буквально. Повторный прогон: 3 232 793 исполнений, 179 новых путей,
+  `peak_rss_mb: 421`, артефактов нет. Отдельный тест
+  `zero_timestamp_keeps_window_closed` фиксирует квирк i2pd:
+  `m_LastTunnelBuildMessageTimestamp == 0` = «сообщений не было».
+
+Не сделано (следующая итерация):
+
+- пометка `Duplicated` и «старый RI» в `SessionConfirmed`
+  (`NTCP2.cpp:1074-1087`, `SSU2Session.cpp:1401-1413`): нужен шов
+  доступа пулов к timestamp'ам netDb и профилям;
+- `SetReachable`/`SetUnreachable` через SSU2 peer test (`RouterContext.cpp:361-376`,
+  `SSU2OutOfSession.cpp:138-166`) — caps `R`/`U` и публикация реального
+  внешнего адреса (NAT/UPnP или peer test — решение до кода);
+- `HandlePublishTimer` не публикует при `m_IsHiddenMode` /
+  `IsLimitedConnectivity` — у нас нет ни hidden-режима, ни статусов
+  роутера.
+
+## Грепы следующей итерации
+
+```sh
+grep -n "UpdateTimestamp\|HandleInitialPublishTimer\|HandlePublishTimer" \
+  -B6 -A18 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterContext.cpp
+grep -n "Duplicated\|IsDuplicated\|isOlder" -B10 -A10 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NTCP2.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
+grep -n "AddRouterInfo\|GetProfile" -B4 -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
+grep -rn "TunnelBuildThrottle\|is_throttled_build\|refresh_own_ri_if_due" -B4 -A12 src/
+```

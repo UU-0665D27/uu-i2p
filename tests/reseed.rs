@@ -128,6 +128,10 @@ impl Clock for FixedClock {
     fn now_ms(&self) -> u64 {
         self.0
     }
+
+    fn now_monotonic_ms(&self) -> u64 {
+        self.0
+    }
 }
 
 fn local_entry(name: &[u8], data: &[u8]) -> Vec<u8> {

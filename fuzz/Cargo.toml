@@ -146,3 +146,10 @@ path = "fuzz_targets/Ntcp2Accept.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "TunnelBuildThrottle"
+path = "fuzz_targets/TunnelBuildThrottle.rs"
+test = false
+doc = false
+bench = false
