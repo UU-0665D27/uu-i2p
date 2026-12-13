@@ -103,7 +103,7 @@ use crate::{
     i2np_message::{I2npBody, I2npMessage},
     i2np_throttle::{TunnelBuildDecision, TunnelBuildThrottle, is_throttled_build},
     lease_set_requests::RequestOutcome,
-    netdb::{ExpirationFacts, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_PERSIST_INTERVAL},
+    netdb::{ExpirationFacts, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_PERSIST_INTERVAL, NetDb},
     netdb_store::Store as NetDbStore,
     ntcp2::Ntcp2Local,
     ntcp2_pool::{Ntcp2Pool, PoolEvent},
@@ -368,6 +368,14 @@ pub trait TransportPool: Send + Sync {
     fn maintenance(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
     }
+
+    /// Передаёт пулу общий netDb.
+    ///
+    /// Транспортам он нужен, чтобы класть чужой `RouterInfo` из
+    /// `SessionConfirmed` синхронно с решением о сессии — как
+    /// `netdb.AddRouterInfo` в i2pd (`NTCP2.cpp:1078`, `SSU2Session.cpp:1393`).
+    /// По умолчанию — ничего: транспорт может не иметь доступа к netDb.
+    fn attach_netdb(&self, _netdb: Arc<NetDb>) {}
 }
 
 // Явное `Ssu2Pool::…` — чтобы вызывались собственные методы пула, а не
@@ -429,6 +437,10 @@ impl TransportPool for Ssu2Pool {
 
     fn session_idents(&self) -> BoxFuture<'_, Vec<IdentHash>> {
         Box::pin(async move { Ssu2Pool::session_idents(self).await.unwrap_or_default() })
+    }
+
+    fn attach_netdb(&self, netdb: Arc<NetDb>) {
+        Ssu2Pool::attach_netdb(self, netdb);
     }
 }
 
@@ -554,6 +566,10 @@ impl TransportPool for Ntcp2Transport {
 
     fn close<'a>(&'a self, ident: &'a IdentHash) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move { Ok(Ntcp2Pool::remove_session(&self.pool, ident).await) })
+    }
+
+    fn attach_netdb(&self, netdb: Arc<NetDb>) {
+        self.pool.attach_netdb(netdb);
     }
 
     fn next_event(&self) -> BoxFuture<'_, Result<TransportEvent>> {
@@ -1069,6 +1085,7 @@ impl Router {
                 "router: транспорт такого типа уже подключён",
             ));
         }
+        transport.attach_netdb(self.context.netdb_handle());
         let events_tx = self.events_tx.clone();
         self.pumps
             .push(tokio::spawn(pump(transport.clone(), events_tx)));

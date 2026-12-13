@@ -113,13 +113,19 @@ Java банит выходные узлы Tor. На нашей стороне н
 
 | проверка | SSU2 | NTCP2 |
 | --- | --- | --- |
-| подпись и разбор RI | `check_session_confirmed_router_info` | `check_session_confirmed_router_info` |
+| подпись и разбор RI | `confirm_ssu2` | `confirm_ntcp2` |
 | свежесть/будущее | есть | есть |
 | версия ≥ 0.9.57 | есть | есть |
+| вставка RI в netDb до проверок | есть (`attach_netdb`) | есть (`attach_netdb`) |
 | published host == peer IP | есть | есть |
 | `s` == ключ рукопожатия | есть | есть |
 | бан IP при `s`-mismatch | есть (`BanList`) | есть (`BanList`) |
-| «старый RI» + `Duplicated` | **нет** (нужен netDb) | **нет** (нужен netDb) |
+| «старый RI» + `Duplicated` | есть | есть |
+| пометка `Duplicated` при host mismatch старого RI | есть | есть |
+
+Разбор `SessionConfirmed` общий: `src/session_confirmed.rs`, шов
+`SessionConfirmedNetDb`, фаззер `fuzz/fuzz_targets/SessionConfirmed.rs`
+(независимое ожидание из сырых полей входа).
 
 ## Grep-выражения
 
@@ -128,6 +134,6 @@ grep -rn "AddBan\|IsBanned" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/*.cpp
 grep -n "Host mismatch" -B6 -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NTCP2.cpp
 grep -n "Wrong static key" -B6 -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp
 grep -n "NETDB_MIN_ALLOWED_VERSION\|NETDB_MIN_EXPIRATION_TIMEOUT\|NETDB_EXPIRATION_TIMEOUT_THRESHOLD" /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.hpp
-grep -n "check_session_confirmed_router_info\|published_static_key_mismatch" -A40 src/ssu2_pool.rs
+grep -n "confirm_ssu2\|confirm_ntcp2\|SessionConfirmedNetDb" -A40 src/session_confirmed.rs
 grep -n "process_session_confirmed" -A80 src/ntcp2.rs
 ```

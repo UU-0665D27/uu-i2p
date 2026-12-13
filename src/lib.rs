@@ -56,6 +56,7 @@ pub mod router;
 pub mod router_context;
 pub mod router_info;
 pub mod router_info_address;
+pub mod session_confirmed;
 pub mod short_tunnel_build;
 pub mod signature;
 pub mod siphash;

@@ -3579,3 +3579,74 @@ grep -n "Duplicated\|IsDuplicated\|isOlder" -B10 -A10 \
 grep -n "GetProfile\|AddRouterInfo\|FindRouter" -B4 -A14 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp
 grep -rn "check_session_confirmed_router_info\|attach_netdb\|TransportPool" -B6 -A20 src/
 ```
+
+# Итерация 2026-12-13 (53): `SessionConfirmed` — `Duplicated` и «старый RI»
+
+## Что сделано
+
+- `src/session_confirmed.rs` (новый) — общий разбор `SessionConfirmed` для
+  NTCP2 и SSU2, зеркалит `NTCP2.cpp:1047-1119` и
+  `SSU2Session.cpp:1353-1428`:
+  - `confirm_ntcp2`/`confirm_ssu2` — чистые функции (время приходит
+    параметром), порядок проверок как в i2pd: подпись и разбор RI →
+    свежесть (90 мин) → «из будущего» (2 мин) → версия (`0.9.57` или
+    high-bandwidth) → `AddRouterInfo` → `isOlder` + `Duplicated` → адрес
+    семейства → published host → `s=`;
+  - адрес и `s=` берутся у **сохранённого** RI (`ri1`), а не у
+    присланного: так ловится подмена адреса старым RI;
+  - `isOlder = received.ts + 2 мин < stored.ts`; если профиль уже
+    `Duplicated` — отказ (`NTCP2.cpp:1085-1097`, `SSU2Session.cpp:1401-1413`);
+  - host mismatch у старого RI помечает профиль `Duplicated`
+    (`NTCP2.cpp:1105-1110`, `SSU2Session.cpp:1416-1422`);
+  - `s=` чужого опубликованного адреса — `ban_address()`
+    (`NTCP2.cpp:1114-1119`, `SSU2Session.cpp:1425-1429`);
+  - IPv6 сравнивается по /64, Yggdrasil — по 7 байтам после первого;
+    SSU2 для v6 тоже /64 (раньше сравнивался точный адрес — расхождение
+    с i2pd устранено).
+- Шов `SessionConfirmedNetDb` (объект-безопасный): вставка RI с
+  возвратом «текущего» (`NetDb::AddRouterInfo`, включая `nullptr` при
+  удалении), наличие профиля, флаг `Duplicated`, установка флага. `NetDb`
+  реализует трейт, фаззер и тесты — свою реализацию.
+- `TransportPool::attach_netdb` (по умолчанию пусто); `Router::attach`
+  передаёт `RouterContext::netdb_handle()`. `Ntcp2Pool` и `Ssu2Pool`
+  хранят `Arc<NetDb>` и вставляют RI из `SessionConfirmed` синхронно, до
+  проверки адреса, как `netdb.AddRouterInfo` в i2pd.
+- `check_session_confirmed_router_info` (оба пула) и
+  `published_static_key_mismatch` остались публичными обёртками для
+  тестов: без netDb проверка идёт по присланному RI.
+
+## Тесты и фаззинг
+
+- `tests/session_confirmed.rs` (новый): свежий RI вставляется в netDb;
+  `Duplicated` у старее/новее; host mismatch старого RI помечает профиль,
+  свежего — нет; `s=` published банится, unpublished — нет; SSU2 /64 для
+  v6 и точное равенство для v4; проверка идёт по сохранённому RI;
+  отказ netDb (обновление сделало RI недостижимым) завершает сессию.
+- фаззер `SessionConfirmed` (новый): mock-netDb заполняется из входа,
+  RI собирается из timestamp/host/`s=`/флагов; ожидание считается
+  независимо из сырых полей и сравнивается с результатом. Первые
+  прогоны нашли два дефекта **самого фаззера** (unspecified-host не
+  является адресом семейства; вставка в netDb идёт и при отказе
+  хранилища) — исправлено в цели, библиотека уже соответствовала i2pd.
+  Повторный прогон: 40 820 исполнений, 2 405 новых путей, артефактов
+  нет.
+
+## Не сделано
+
+- `RouterInfo::Update` (слияние с имеющимся RI при равном/старом
+  timestamp) по-прежнему не реализовано: мы заменяем RI целиком, если он
+  новее (`NetDb::add_router_info`);
+- `RouterProfile::SetLastEndpoint` для неопубликованного адреса
+  (`SSU2Session.cpp:1431-1435`) не реализован — в профиле нет
+  `m_LastEndpoint` (см. `src/profiling.rs`).
+
+## Грепы следующей итерации
+
+```sh
+grep -rn "confirm_ntcp2\|confirm_ssu2\|SessionConfirmedNetDb\|attach_netdb" -B6 -A20 src/
+grep -n "SetLastEndpoint\|HasProfile\|GetProfile" -B4 -A12 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Profiling.cpp
+grep -n "bool RouterInfo::Update\|RouterInfo::IsUnreachable" -B2 -A30 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterInfo.cpp
+```

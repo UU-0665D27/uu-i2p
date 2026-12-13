@@ -55,8 +55,12 @@
 //! [`Ntcp2Pool::listen`] поднимает задачу-приёмник: `accept()` → проверка
 //! источника (`IsInReservedRange`, i2pd `NTCP2Server::HandleAccept`) →
 //! `Ntcp2Session::accept` с таймаутом `NTCP2_ESTABLISH_TIMEOUT` → проверка
-//! RI из `SessionConfirmed` ([`check_session_confirmed_router_info`]) →
-//! [`Ntcp2Pool`]-сессия. Одна `pending`-сессия на IP, как у i2pd.
+//! RI из `SessionConfirmed` ([`confirm_ntcp2`]: свежесть, версия,
+//! `Duplicated`, published host, `s=`) → [`Ntcp2Pool`]-сессия. RI
+//! кладётся в netDb **до** проверки адреса и `s=`, как
+//! `netdb.AddRouterInfo` в i2pd (`NTCP2.cpp:1078-1087`); бан IP — только
+//! при подмене `s` у опубликованного адреса. Одна `pending`-сессия на IP,
+//! как у i2pd.
 //!
 //! ## Модель многозадачности
 //!
@@ -71,11 +75,6 @@
 //!
 //! - **Post-quantum варианты** (v3/4/5): `Ntcp2Session` отвечает
 //!   `Unsupported` на запрос ML-KEM — как i2pd с `ntcp2.version = 2`.
-//! - **Проверка `SessionConfirmed`** — [`check_session_confirmed_router_info`]
-//!   (свежесть, версия, published host, `s=`); бан IP при подмене `s`
-//!   у опубликованного адреса. Не хватает только сверки «RI старее, чем
-//!   в netDb» с профилем `Duplicated` (`NTCP2.cpp:1078-1087`) — для неё
-//!   нужен доступ к netDb/профилям на уровне роутера.
 //! - **Reconnect при разрыве**: следующий `send_to` вернёт ошибку,
 //!   решение о переподключении — на роутере.
 
@@ -84,9 +83,7 @@ use crate::{
     error::{I2PError, Result},
     i2np_message::I2npMessage,
     net_util::{is_reserved_range, is_yggdrasil_address},
-    netdb::{
-        NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_EXPIRATION_TIMEOUT,
-    },
+    netdb::NetDb,
     ntcp2::{
         NTCP2_ESTABLISH_TIMEOUT_SECS, NTCP2_ROUTERINFO_RESEND_INTERVAL_SECS,
         NTCP2_ROUTERINFO_RESEND_INTERVAL_VARIANCE_SECS, NTCP2_TERMINATION_CHECK_TIMEOUT_SECS,
@@ -95,6 +92,7 @@ use crate::{
         Ntcp2Session, Ntcp2SessionRead, Ntcp2SessionWrite, Ntcp2TerminationReason,
     },
     router_info::FullRouterInfo,
+    session_confirmed::{SessionConfirmedNetDb, confirm_ntcp2, ntcp2_address_of_family},
     transport_ban::BanList,
 };
 use std::{
@@ -261,6 +259,17 @@ struct Shared {
     next_token: AtomicU64,
     /// Забаненные адреса (i2pd `Transports::m_BanList`).
     ban: Arc<BanList>,
+    /// Общий netDb: кладём туда чужой RI из `SessionConfirmed`
+    /// (`NTCP2.cpp:1078`). `std`-блокировка: её держат только на время
+    /// клонирования `Arc`.
+    netdb: StdMutex<Option<Arc<NetDb>>>,
+}
+
+impl Shared {
+    /// Общий netDb, если роутер его уже передал.
+    fn netdb(&self) -> Option<Arc<NetDb>> {
+        lock(&self.netdb).clone()
+    }
 }
 
 /// Пул NTCP2-сессий.
@@ -307,6 +316,7 @@ impl Ntcp2Pool {
                 local_ri: StdRwLock::new(Vec::new()),
                 next_token: AtomicU64::new(1),
                 ban,
+                netdb: StdMutex::new(None),
             }),
             incoming_rx: Mutex::new(incoming_rx),
             listeners: StdMutex::new(Vec::new()),
@@ -328,6 +338,16 @@ impl Ntcp2Pool {
     #[must_use]
     pub fn local(&self) -> Option<Arc<Ntcp2Local>> {
         lock(&self.shared.local).clone()
+    }
+
+    /// Передаёт пулу общий netDb.
+    ///
+    /// Нужен приёму: RI из `SessionConfirmed` кладётся в netDb **до**
+    /// проверки адреса и `s=`, как `netdb.AddRouterInfo` в i2pd
+    /// (`NTCP2.cpp:1078-1087`). Без netDb проверка идёт по присланному
+    /// RI и не ловит подмену старым RI.
+    pub fn attach_netdb(&self, netdb: Arc<NetDb>) {
+        *lock(&self.shared.netdb) = Some(netdb);
     }
 
     /// Обновляет свой `RouterInfo` (после пересборки в `RouterContext`).
@@ -661,15 +681,22 @@ async fn run_listener(
                         )),
                         |ri| {
                             let key = session.remote_static_pub();
-                            let result = check_session_confirmed_router_info(ri, peer, key);
-                            if result.is_err() && published_static_key_mismatch(ri, peer, key) {
+                            let netdb = shared.netdb();
+                            let result = confirm_ntcp2(
+                                ri,
+                                peer,
+                                key,
+                                now_ms(),
+                                netdb.as_deref().map(|db| db as &dyn SessionConfirmedNetDb),
+                            );
+                            if result.as_ref().is_err_and(|error| error.ban_address()) {
                                 warn!(
                                     ip = %peer.ip(),
                                     "ntcp2 pool: `s` не совпал с рукопожатием — баню адрес"
                                 );
                                 shared.ban.ban(peer.ip(), now_ms());
                             }
-                            result
+                            result.map_err(Into::into)
                         },
                     );
                     let ident = match verified {
@@ -726,107 +753,23 @@ pub fn published_static_key_mismatch(
     addr.published && *addr.s.as_bytes() != *static_key
 }
 
-/// Проверяет `RouterInfo`, полученный в `SessionConfirmed` (ответчик).
+/// Проверяет `RouterInfo`, полученный в `SessionConfirmed` (ответчик),
+/// без netDb.
 ///
-/// Зеркалит проверки `NTCP2Session::ProcessSessionConfirmed`
-/// (`NTCP2.cpp:1047-1119`): подпись, свежесть (`timestamp`), версия,
-/// NTCP2-адрес семейства адреса соединения, совпадение опубликованного
-/// `host` с адресом, откуда пришло соединение, и `s=` со статическим
-/// ключом рукопожатия.
-///
-/// Возвращает `ident` собеседника. Неопубликованный адрес — нормальный
-/// случай для NAT: он проходит, если `s=` совпал.
-/// Проверка «RI старее, чем в netDb,
-/// и профиль помечен `Duplicated`» сюда не входит: для неё нужен профиль,
-/// её делает вызывающий с доступом к netDb (`NTCP2.cpp:1078-1087`).
-///
-/// Yggdrasil-адреса разбираются отдельно: для них выбирается
-/// mesh-адрес RI, а host сравнивается по 7 байтам после первого
-/// (`NTCP2.cpp:1090-1102`).
+/// Обёртка над [`confirm_ntcp2`] с `netdb = None`: адрес и `s=`
+/// сверяются с присланным RI. Пул зовёт [`confirm_ntcp2`] напрямую —
+/// с netDb, чтобы поймать подмену старым RI.
 ///
 /// # Errors
 ///
-/// [`I2PError::Malformed`] — RI не разбирается, подпись не сходится, RI
-/// слишком старый или из будущего, версия слишком старая (и нет `caps=O`),
-/// нет NTCP2-адреса нужного семейства, не совпали `host` или `s=`.
+/// [`I2PError::Malformed`] — любая причина из
+/// [`crate::session_confirmed::ConfirmedError`].
 pub fn check_session_confirmed_router_info(
     ri_bytes: &[u8],
     remote: SocketAddr,
     static_key: &[u8; 32],
 ) -> Result<IdentHash> {
-    let ri = FullRouterInfo::from_buffer(ri_bytes)?;
-    // i2pd проверяет подпись ещё при разборе RI (`ExtractRouterInfo` →
-    // конструктор `RouterInfo`); непроверяемый RI не пускается дальше.
-    ri.verify(ri_bytes)?;
-    let now = now_ms();
-    let ts = ri.body().timestamp;
-    if now > ts.saturating_add(millis(NETDB_MIN_EXPIRATION_TIMEOUT)) {
-        return Err(I2PError::Malformed(
-            "ntcp2 pool: RouterInfo in SessionConfirmed is too old",
-        ));
-    }
-    if ts > now.saturating_add(millis(NETDB_EXPIRATION_TIMEOUT_THRESHOLD)) {
-        return Err(I2PError::Malformed(
-            "ntcp2 pool: RouterInfo in SessionConfirmed is from the future",
-        ));
-    }
-    if ri.body().version.unwrap_or(0) < NETDB_MIN_ALLOWED_VERSION
-        && !ri.body().caps.is_high_bandwidth()
-    {
-        return Err(I2PError::Malformed(
-            "ntcp2 pool: RouterInfo version is too old",
-        ));
-    }
-    let addr = ntcp2_address_of_family(&ri, remote.ip()).ok_or(I2PError::Malformed(
-        "ntcp2 pool: no NTCP2 address of that family in remote RouterInfo",
-    ))?;
-    if addr.published && !published_host_matches(addr.host, remote.ip()) {
-        return Err(I2PError::Malformed(
-            "ntcp2 pool: published host mismatch (address spoofing?)",
-        ));
-    }
-    if *addr.s.as_bytes() != *static_key {
-        return Err(I2PError::Malformed(
-            "ntcp2 pool: static key mismatch in remote RouterInfo",
-        ));
-    }
-    Ok(*ri.ident_hash())
-}
-
-/// NTCP2-адрес того же семейства, что и соединение.
-///
-/// В i2pd: `GetNTCP2V4Address` для v4, `GetYggdrasilAddress` или
-/// `GetNTCP2V6Address` для v6 (`NTCP2.cpp:1090-1092`). Yggdrasil
-/// проверяется по адресу соединения, а не по RI: у роутера могут быть
-/// одновременно обычный v6 и mesh-адрес.
-fn ntcp2_address_of_family(
-    ri: &FullRouterInfo,
-    remote: IpAddr,
-) -> Option<&crate::router_info_address::I2PAddress> {
-    match remote {
-        IpAddr::V4(_) => ri.body().ntcp2_v4_address(),
-        IpAddr::V6(_) if is_yggdrasil_address(remote) => ri.body().ntcp2_v6_mesh_address(),
-        IpAddr::V6(_) => ri.body().ntcp2_v6_address(),
-    }
-}
-
-/// Совпадает ли опубликованный host с адресом соединения.
-///
-/// Обычный IPv6 сравнивается по префиксу /64: адрес мог быть «temporary»
-/// (`NTCP2.cpp:1098-1102`). Для Yggdrasil i2pd сравнивает 7 байт
-/// **после первого** (`memcmp (data + 1, ..., 7)`): первый байт — регион
-/// сети, внутри одного `/64` он может отличаться.
-fn published_host_matches(published: IpAddr, remote: IpAddr) -> bool {
-    if published == remote {
-        return true;
-    }
-    match (published, remote) {
-        (IpAddr::V6(a), IpAddr::V6(b)) if is_yggdrasil_address(remote) => {
-            a.octets()[1..8] == b.octets()[1..8]
-        }
-        (IpAddr::V6(a), IpAddr::V6(b)) => a.octets()[..8] == b.octets()[..8],
-        _ => false,
-    }
+    confirm_ntcp2(ri_bytes, remote, static_key, now_ms(), None).map_err(Into::into)
 }
 
 // --- установка и обслуживание сессий -------------------------------------

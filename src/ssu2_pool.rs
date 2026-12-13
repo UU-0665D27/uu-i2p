@@ -10,8 +10,11 @@
 //! ## Разделение обязанностей
 //!
 //! - [`Ssu2Pool`] — сокет, таблицы соединений, токены, таймеры (повторы,
-//!   connect-таймаут, idle). **Не** знает про netDb и I2NP-диспетчеризацию:
+//!   connect-таймаут, idle). **Не** знает про I2NP-диспетчеризацию:
 //!   принятый `RouterInfo` отдаёт событием [`Ssu2Event::RouterInfo`].
+//!   netDb нужен только для решения по `SessionConfirmed`
+//!   ([`confirm_ssu2`]): RI кладётся туда **до** проверки адреса и `s=`,
+//!   как `netdb.AddRouterInfo` в i2pd (`SSU2Session.cpp:1393-1407`).
 //! - [`crate::ssu2_conn`] / [`crate::ssu2_engine`] — байты, состояния, решения.
 //! - Вызывающий (в i2pd — `Transports`/`RouterContext`) проверяет `RouterInfo`
 //!   и кладёт его в netDb.
@@ -35,10 +38,6 @@
 //!   типов не создаются. `PeerTest` (msg 1–4 в data-сессии и out-of-session
 //!   msg 5–7) реализован здесь: пул — владелец сессий, ключей и кеша
 //!   `RouterInfo`.
-//! - **Проверки `RouterInfo`** целиком (подпись, версия, `isOlder`, профиль):
-//!   здесь — только то, без чего не работает data phase (наличие
-//!   SSU2-адреса нужного семейства, совпадение `s=` со статическим ключом из
-//!   `SessionConfirmed`, совпадение опубликованного `host` с источником).
 //! - **Размер очереди приёма** (`m_ReceivedPacketsQueue` /
 //!   `SSU2_STOP_ACCEPTING_NEW_SESSIONS_QUEUE_SIZE`): поток приёма у нас
 //!   один и не буферизует «на потом», ограничивать нечего.
@@ -64,7 +63,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::RngExt;
@@ -80,12 +79,11 @@ use crate::error::{I2PError, Result};
 use crate::i2np_message::I2npMessage;
 use crate::net_mtu;
 use crate::net_util::is_reserved_range;
-use crate::netdb::{
-    NETDB_EXPIRATION_TIMEOUT_THRESHOLD, NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_EXPIRATION_TIMEOUT,
-};
+use crate::netdb::NetDb;
 use crate::private_keys::I2PPrivateKeys;
 use crate::router_info::{FullRouterInfo, ROUTER_INFO_PROPERTY_VERSION};
 use crate::router_info_address::I2PAddress;
+use crate::session_confirmed::{SessionConfirmedNetDb, confirm_ssu2};
 use crate::ssu2_block::{
     AddressBlock, NewTokenBlock, PeerTestBlock, RouterInfoBlock, Ssu2Block, Ssu2PeerTestCode,
     Ssu2TerminationReason,
@@ -513,6 +511,9 @@ pub struct Ssu2Pool {
     local_addr: SocketAddr,
     /// Свой `IdentHash`.
     ident: IdentHash,
+    /// Общий netDb (передаёт роутер). `std`-блокировка: её держат только
+    /// на время клонирования `Arc`.
+    netdb: Arc<StdMutex<Option<Arc<NetDb>>>>,
     /// Задача пула (abort при drop).
     task: JoinHandle<()>,
 }
@@ -564,13 +565,22 @@ impl Ssu2Pool {
         let ident = *local.ident();
         let (cmds, cmds_rx) = mpsc::channel(COMMAND_QUEUE);
         let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
-        let task = tokio::spawn(run(socket, local, cmds_rx, events_tx, ban));
+        let netdb = Arc::new(StdMutex::new(None));
+        let task = tokio::spawn(run(
+            socket,
+            local,
+            cmds_rx,
+            events_tx,
+            ban,
+            Arc::clone(&netdb),
+        ));
         debug!(%local_addr, "Ssu2Pool::with_socket: pool started");
         Ok(Self {
             cmds,
             events: Mutex::new(events_rx),
             local_addr,
             ident,
+            netdb,
             task,
         })
     }
@@ -585,6 +595,17 @@ impl Ssu2Pool {
     #[must_use]
     pub const fn ident(&self) -> &IdentHash {
         &self.ident
+    }
+
+    /// Передаёт пулу общий netDb.
+    ///
+    /// RI из `SessionConfirmed` кладётся туда до проверки адреса и `s=`,
+    /// как `netdb.AddRouterInfo` в i2pd (`SSU2Session.cpp:1393-1407`).
+    pub fn attach_netdb(&self, netdb: Arc<NetDb>) {
+        *self
+            .netdb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(netdb);
     }
 
     /// Начинает соединение с роутером, чей `RouterInfo` передан.
@@ -869,13 +890,20 @@ struct PoolState {
     peer_test_sessions: HashMap<ConnectionId, PeerTestSession>,
     /// Забаненные адреса (i2pd `Transports::m_BanList`).
     ban: Arc<BanList>,
+    /// Общий netDb (передаёт роутер).
+    netdb: Arc<StdMutex<Option<Arc<NetDb>>>>,
     /// Канал событий наружу.
     events: mpsc::Sender<Ssu2Event>,
 }
 
 impl PoolState {
     /// Новое состояние.
-    fn new(local: Ssu2Local, events: mpsc::Sender<Ssu2Event>, ban: Arc<BanList>) -> Self {
+    fn new(
+        local: Ssu2Local,
+        events: mpsc::Sender<Ssu2Event>,
+        ban: Arc<BanList>,
+        netdb: Arc<StdMutex<Option<Arc<NetDb>>>>,
+    ) -> Self {
         Self {
             local,
             policy: I2pdPolicy,
@@ -889,8 +917,17 @@ impl PoolState {
             requested_peer_tests: HashMap::new(),
             peer_test_sessions: HashMap::new(),
             ban,
+            netdb,
             events,
         }
+    }
+
+    /// Общий netDb, если роутер его уже передал.
+    fn netdb(&self) -> Option<Arc<NetDb>> {
+        self.netdb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Отправляет событие наружу, не блокируя задачу.
@@ -1765,13 +1802,12 @@ impl PoolState {
 
     /// Проверяет `RouterInfo` из `SessionConfirmed` и запоминает собеседника.
     ///
-    /// Сами проверки — в [`check_session_confirmed_router_info`]; здесь
-    /// книговедение сессии: intro-ключ для исходящих заголовков и «на роутер
-    /// одна сессия».
+    /// Сами проверки — в [`confirm_ssu2`]; здесь книговедение сессии:
+    /// intro-ключ для исходящих заголовков и «на роутер одна сессия».
     ///
     /// # Errors
     ///
-    /// Пробрасывает ошибки [`check_session_confirmed_router_info`], а также
+    /// Пробрасывает ошибки [`confirm_ssu2`], а также
     /// [`I2PError::Malformed`], если сессия успела исчезнуть.
     fn accept_remote_router_info(
         &mut self,
@@ -1782,23 +1818,36 @@ impl PoolState {
         let Some(remote) = self.sessions.get(&key).map(|s| s.remote) else {
             return Err(I2PError::Malformed("ssu2 pool: session vanished"));
         };
-        let (ident, intro_key, published, remote_mtu) =
-            match check_session_confirmed_router_info(ri_bytes, remote, static_key) {
-                Ok(info) => info,
-                Err(error) => {
-                    // i2pd `SSU2Session.cpp:1428`: если у собеседника
-                    // *опубликованный* адрес, а `s` в его RI не совпал с
-                    // ключом рукопожатия — это подмена, баним адрес.
-                    if published_static_key_mismatch(ri_bytes, remote, static_key) {
-                        warn!(
-                            ip = %remote.ip(),
-                            "accept_remote_router_info: `s` не совпал с рукопожатием — баню адрес"
-                        );
-                        self.ban.ban(remote.ip(), unix_now().0);
-                    }
-                    return Err(error);
+        let (now_ms, now_secs) = unix_now();
+        let netdb = self.netdb();
+        let confirmed = match confirm_ssu2(
+            ri_bytes,
+            remote,
+            static_key,
+            now_ms,
+            netdb.as_deref().map(|db| db as &dyn SessionConfirmedNetDb),
+        ) {
+            Ok(info) => info,
+            Err(error) => {
+                // i2pd `SSU2Session.cpp:1425-1429`: если у собеседника
+                // *опубликованный* адрес, а `s` в его RI не совпал с
+                // ключом рукопожатия — это подмена, баним адрес.
+                if error.ban_address() {
+                    warn!(
+                        ip = %remote.ip(),
+                        "accept_remote_router_info: `s` не совпал с рукопожатием — баню адрес"
+                    );
+                    self.ban.ban(remote.ip(), u64::from(now_secs));
                 }
-            };
+                return Err(error.into());
+            }
+        };
+        let (ident, intro_key, published, remote_mtu) = (
+            confirmed.ident,
+            confirmed.intro_key,
+            confirmed.published,
+            confirmed.mtu,
+        );
         let Some(session) = self.sessions.get_mut(&key) else {
             return Err(I2PError::Malformed("ssu2 pool: session vanished"));
         };
@@ -2990,9 +3039,9 @@ impl PoolState {
 /// совпал с ключом рукопожатия» — за это i2pd банит адрес источника
 /// (`SSU2Session.cpp:1428`).
 ///
-/// Разбирает RI повторно: нужен только на пути ошибки
-/// [`check_session_confirmed_router_info`], поэтому публичен для тестов, а
-/// не как рабочий API пула.
+/// Разбирает RI повторно: нужен тестам, поэтому публичен, а не как
+/// рабочий API пула (пул банит по [`crate::session_confirmed::ConfirmedError::ban_address`] из
+/// [`confirm_ssu2`]).
 #[must_use]
 pub fn published_static_key_mismatch(
     ri_bytes: &[u8],
@@ -3011,72 +3060,37 @@ pub fn published_static_key_mismatch(
     addr.published && *addr.s.as_bytes() != expected
 }
 
-/// Проверяет `RouterInfo`, полученный в `SessionConfirmed` (ответчик).
+/// Проверяет `RouterInfo`, полученный в `SessionConfirmed` (ответчик),
+/// без netDb.
 ///
 /// Зеркалит `SSU2Session::ProcessSessionConfirmed`
-/// (`SSU2Session.cpp:1353-1420`): подпись, свежесть (`timestamp`), версия,
+/// (`SSU2Session.cpp:1353-1428`): подпись, свежесть (`timestamp`), версия,
 /// SSU2-адрес семейства адреса пакета, совпадение опубликованного `host` с
 /// адресом, откуда пришёл пакет, и `s=` со статическим ключом рукопожатия.
 ///
-/// Возвращает `ident`, intro-ключ собеседника и признак «адрес опубликован»
-/// (неопубликованный адрес — нормальный случай для NAT).
+/// Обёртка над [`confirm_ssu2`] с `netdb = None`: адрес и `s=` сверяются с
+/// присланным RI. Пул зовёт [`confirm_ssu2`] напрямую — с netDb, чтобы
+/// поймать подмену старым RI и `Duplicated`.
+///
+/// Возвращает `ident`, intro-ключ собеседника, признак «адрес опубликован»
+/// (неопубликованный адрес — нормальный случай для NAT) и MTU адреса.
 ///
 /// # Errors
 ///
-/// [`I2PError::Malformed`] — RI не разбирается, подпись не сходится, RI
-/// слишком старый или из будущего, версия слишком старая (и нет `caps=O`),
-/// нет SSU2-адреса нужного семейства, не совпали `host` или `s=`.
+/// [`I2PError::Malformed`] — любая причина из
+/// [`crate::session_confirmed::ConfirmedError`].
 pub fn check_session_confirmed_router_info(
     ri_bytes: &[u8],
     remote: SocketAddr,
     static_key: Option<[u8; 32]>,
 ) -> Result<(IdentHash, [u8; 32], bool, u32)> {
-    let ri = FullRouterInfo::from_buffer(ri_bytes)?;
-    // i2pd проверяет подпись ещё при разборе RI (`ExtractRouterInfo` →
-    // конструктор `RouterInfo`); непроверяемый RI не пускается дальше.
-    ri.verify(ri_bytes)?;
-    // Свежесть и версия (`:1355-1372`).
-    let now_ms = unix_now().0;
-    let ts = ri.body().timestamp;
-    if now_ms > ts.saturating_add(millis(NETDB_MIN_EXPIRATION_TIMEOUT)) {
-        return Err(I2PError::Malformed(
-            "ssu2 pool: RouterInfo in SessionConfirmed is too old",
-        ));
-    }
-    if ts > now_ms.saturating_add(millis(NETDB_EXPIRATION_TIMEOUT_THRESHOLD)) {
-        return Err(I2PError::Malformed(
-            "ssu2 pool: RouterInfo in SessionConfirmed is from the future",
-        ));
-    }
-    if ri.body().version.unwrap_or(0) < NETDB_MIN_ALLOWED_VERSION
-        && !ri.body().caps.is_high_bandwidth()
-    {
-        return Err(I2PError::Malformed(
-            "ssu2 pool: RouterInfo version is too old",
-        ));
-    }
-    let ident = *ri.ident_hash();
-    let Some(addr) = ri.body().ssu2_address(remote.is_ipv6()) else {
-        return Err(I2PError::Malformed(
-            "ssu2 pool: no SSU2 address of that family in remote RouterInfo",
-        ));
-    };
-    if addr.published && addr.host != remote.ip() {
-        return Err(I2PError::Malformed(
-            "ssu2 pool: published host mismatch (address spoofing?)",
-        ));
-    }
-    if let Some(expected) = static_key
-        && *addr.s.as_bytes() != expected
-    {
-        return Err(I2PError::Malformed(
-            "ssu2 pool: static key mismatch in remote RouterInfo",
-        ));
-    }
-    // MTU адреса собеседника (`m_Address->ssu->mtu`): по нему
-    // `AdjustMaxPayloadSize` урезает payload сессии.
-    let mtu = addr.ssu.as_ref().map_or(0, |ssu| ssu.mtu);
-    Ok((ident, *addr.i.as_bytes(), addr.published, mtu))
+    let confirmed = confirm_ssu2(ri_bytes, remote, static_key, unix_now().0, None)?;
+    Ok((
+        confirmed.ident,
+        confirmed.intro_key,
+        confirmed.published,
+        confirmed.mtu,
+    ))
 }
 
 /// MTU своих SSU2-адресов из собственного `RouterInfo` (`(v4, v6)`).
@@ -3101,8 +3115,9 @@ async fn run(
     mut cmds: mpsc::Receiver<Command>,
     events: mpsc::Sender<Ssu2Event>,
     ban: Arc<BanList>,
+    netdb: Arc<StdMutex<Option<Arc<NetDb>>>>,
 ) {
-    let mut state = PoolState::new(local, events, ban);
+    let mut state = PoolState::new(local, events, ban, netdb);
     let mut buf = vec![0u8; 65536];
     let mut out: OutQueue = Vec::new();
     let mut tick = tokio::time::interval(SSU2_POOL_TICK);
@@ -3219,11 +3234,6 @@ fn unix_now() -> (u64, u32) {
 /// Микросекунды (лаг очереди отправки).
 fn micros(now: Duration) -> u64 {
     u64::try_from(now.as_micros()).unwrap_or(u64::MAX)
-}
-
-/// Миллисекунды из `Duration` (сверка `timestamp` `RouterInfo` с `now`).
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Секунды из `Duration` (для токенов).

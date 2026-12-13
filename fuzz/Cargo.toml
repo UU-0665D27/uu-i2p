@@ -153,3 +153,9 @@ path = "fuzz_targets/TunnelBuildThrottle.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "SessionConfirmed"
+path = "fuzz_targets/SessionConfirmed.rs"
+test = false
+doc = false
