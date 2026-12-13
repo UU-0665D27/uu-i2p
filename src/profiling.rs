@@ -29,11 +29,11 @@
 //!
 //! ## Что НЕ портировано
 //!
-//! - `m_LastEndpoint` (SSU2) — вернётся вместе с SSU2.
 //! - `UpdateRouterProfile` (postponed updates) — глобальный стейт;
 //!   у нас обновление применяется сразу, а не через очередь на тике.
 
 use rand::Rng;
+use std::net::SocketAddr;
 
 // --- константы -----------------------------------------------------------
 
@@ -97,6 +97,9 @@ pub struct RouterProfile {
     num_times_rejected: u32,
     has_connected: bool,
     is_duplicated: bool,
+    /// Последний SSU2-endpoint пира для неопубликованного адреса
+    /// (`RouterProfile::m_LastEndpoint`).
+    last_endpoint: Option<SocketAddr>,
     // --- dirty ---
     is_updated: bool,
 }
@@ -118,6 +121,7 @@ impl RouterProfile {
             num_times_rejected: 0,
             has_connected: false,
             is_duplicated: false,
+            last_endpoint: None,
             is_updated: false,
         }
     }
@@ -237,6 +241,31 @@ impl RouterProfile {
     /// время не важно.
     pub const fn set_duplicated(&mut self) {
         self.is_duplicated = true;
+    }
+
+    /// Запоминает SSU2-endpoint пира с неопубликованным адресом
+    /// (`RouterProfile::SetLastEndpoint`, `Profiling.h:90`).
+    ///
+    /// `UpdateTime` i2pd здесь не вызывает: сеттер только присваивает
+    /// endpoint.
+    pub const fn set_last_endpoint(&mut self, endpoint: SocketAddr) {
+        self.last_endpoint = Some(endpoint);
+    }
+
+    /// Последний SSU2-endpoint пира (`RouterProfile::GetLastEndpoint`).
+    #[must_use]
+    pub const fn last_endpoint(&self) -> Option<SocketAddr> {
+        self.last_endpoint
+    }
+
+    /// Годен ли запомненный endpoint как адрес нужного семейства
+    /// (`RouterProfile::HasLastEndpoint`, `Profiling.h:91-92`):
+    /// адрес не unspecified, порт не нулевой, семейство совпадает.
+    #[must_use]
+    pub fn has_last_endpoint(&self, v4: bool) -> bool {
+        self.last_endpoint.is_some_and(|endpoint| {
+            !endpoint.ip().is_unspecified() && endpoint.port() != 0 && (v4 == endpoint.is_ipv4())
+        })
     }
 
     /// Роутер помечался unreachable и пометка ещё не истекла?

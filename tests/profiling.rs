@@ -4,6 +4,7 @@
 //! возвращающий заранее заданную последовательность `u32`.
 
 use core::convert::Infallible;
+use std::net::SocketAddr;
 use uu_i2p::profiling::{
     PEER_PROFILE_DECLINED_RECENTLY_INTERVAL, PEER_PROFILE_UNREACHABLE_INTERVAL, RouterProfile,
 };
@@ -445,4 +446,40 @@ fn set_updated_can_clear_flag() {
     assert!(p.is_updated());
     p.set_updated(false);
     assert!(!p.is_updated());
+}
+
+// --- last endpoint (SSU2) -----------------------------------------------
+
+#[test]
+fn last_endpoint_is_stored_without_update_time() {
+    let mut p = RouterProfile::new(1_000);
+    assert_eq!(p.last_endpoint(), None);
+    assert!(!p.has_last_endpoint(true));
+    assert!(!p.has_last_endpoint(false));
+
+    let endpoint: SocketAddr = "1.2.3.4:5555".parse().expect("addr");
+    p.set_last_endpoint(endpoint);
+    assert_eq!(p.last_endpoint(), Some(endpoint));
+    assert!(p.has_last_endpoint(true), "v4-endpoint годен для v4");
+    assert!(!p.has_last_endpoint(false), "v4-endpoint не годится для v6");
+    assert_eq!(p.last_update_time(), 1_000);
+    assert!(!p.is_updated(), "SetLastEndpoint не зовёт UpdateTime");
+}
+
+#[test]
+fn has_last_endpoint_requires_family_address_and_port() {
+    let mut p = RouterProfile::new(1_000);
+    p.set_last_endpoint("[::1]:5555".parse().expect("v6 addr"));
+    assert!(p.has_last_endpoint(false));
+    assert!(!p.has_last_endpoint(true));
+
+    p.set_last_endpoint("0.0.0.0:5555".parse().expect("unspecified"));
+    assert!(!p.has_last_endpoint(true), "unspecified-адрес не годится");
+    assert!(!p.has_last_endpoint(false));
+
+    p.set_last_endpoint("1.2.3.4:0".parse().expect("zero port"));
+    assert!(!p.has_last_endpoint(true), "нулевой порт не годится");
+
+    p.set_last_endpoint("[::]:5555".parse().expect("unspecified v6"));
+    assert!(!p.has_last_endpoint(false), "unspecified v6 не годится");
 }

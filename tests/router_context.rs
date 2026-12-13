@@ -353,6 +353,58 @@ fn handle_database_store_updates_newer_ri() {
 }
 
 #[test]
+fn handle_database_store_rejects_bad_signature() {
+    let mut ctx = ctx();
+    let ri = foreign_ri(now_ms_plus(0), &[0xAA; 32], [0x11; 16]);
+    let ident = *ri.ident_hash();
+    let mut bytes = ri.to_buffer().unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF; // подпись больше не сходится
+    let ds = DatabaseStore::new_router_info(ident, &bytes, 0, None).unwrap();
+
+    assert_eq!(
+        ctx.handle_database_store(&ds.to_buffer().unwrap()).unwrap(),
+        StoreHandling::Rejected(ident),
+        "i2pd проверяет подпись в конструкторе RouterInfo (RouterInfo.cpp:58-70)"
+    );
+    assert!(
+        !ctx.netdb().contains(&ident),
+        "RI с плохой подписью не попадает в netDb"
+    );
+}
+
+#[test]
+fn handle_database_store_bad_signature_keeps_existing_ri() {
+    let mut ctx = ctx();
+    let (ri_old, ri_new) = ri_pair(now_ms_plus(0) - 2_000, now_ms_plus(0) - 1_000);
+    let ident = *ri_old.ident_hash();
+    let old_ts = ri_old.body().timestamp;
+    let ds_old =
+        DatabaseStore::new_router_info(ident, &ri_old.to_buffer().unwrap(), 0, None).unwrap();
+    assert_eq!(
+        ctx.handle_database_store(&ds_old.to_buffer().unwrap())
+            .unwrap(),
+        StoreHandling::Inserted(ident)
+    );
+
+    let mut broken = ri_new.to_buffer().unwrap();
+    let last = broken.len() - 1;
+    broken[last] ^= 0xFF;
+    let ds_broken = DatabaseStore::new_router_info(ident, &broken, 0, None).unwrap();
+    assert_eq!(
+        ctx.handle_database_store(&ds_broken.to_buffer().unwrap())
+            .unwrap(),
+        StoreHandling::Rejected(ident)
+    );
+    let stored = ctx.netdb().get(&ident).expect("прежний RI остался");
+    assert_eq!(
+        stored.body().timestamp,
+        old_ts,
+        "RouterInfo::Update на плохой подписи возвращает false — запись не меняется"
+    );
+}
+
+#[test]
 fn handle_database_store_stale_is_reported() {
     let mut ctx = ctx();
     let keys = I2PPrivateKeys::generate_default().unwrap();

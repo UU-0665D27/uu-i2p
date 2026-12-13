@@ -3741,3 +3741,73 @@ grep -n "SetLastEndpoint\|m_LastEndpoint" -B6 -A18 \
 grep -n "bool RouterInfo::Update" -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterInfo.cpp
 grep -rn "fn add_router_info" -A40 src/netdb.rs src/netdb_storage.rs
 ```
+
+---
+
+# Итерация 2026-12-13 (55): `SetLastEndpoint`, подпись RI при приёме, подпись в `Update`
+
+## Что сделано
+
+- `RouterProfile::last_endpoint` (`m_LastEndpoint`): `set_last_endpoint`
+  без `UpdateTime` (как i2pd), `last_endpoint`, `has_last_endpoint(v4)`
+  (не unspecified, порт ≠ 0, семейство совпадает). `NetDb::set_last_endpoint`
+  создаёт профиль при необходимости (`UpdateRouterProfile`).
+- `SessionConfirmedNetDb::set_last_endpoint`; `confirm_ssu2` зовёт его
+  после проверки `s=` и только для **неопубликованного** SSU2-адреса
+  (`SSU2Session.cpp:1431-1435`). Опубликованный адрес профиль не трогает.
+- Подпись `RouterInfo` теперь проверяется при приёме из сети:
+  `RouterContext::handle_database_store` и `add_reseeded_router_info`
+  (`RouterInfo.cpp:58-70` — конструктор с `ReadFromBuffer (true)`).
+  Плохая подпись → `StoreHandling::Rejected`, прежняя запись не
+  удаляется: i2pd `RouterInfo::Update` на плохой подписи возвращает
+  `false` и оставляет RI как был. `NetDb::insert`/`add_router_info`
+  подпись не проверяют — это сырое хранилище (диск/тесты), как
+  `ReadFromBuffer (false)` при загрузке с диска.
+- `FullRouterInfo::update` теперь заменяет и подпись, а не только body:
+  раньше после `update_verified` в struct оставалась старая подпись —
+  `to_buffer` давал невалидный RI. Тест
+  `full_update_verified_replaces_full_body` проверяет подпись.
+- Убраны устаревшие «не реализовано» из module-docs `router_info.rs`,
+  `profiling.rs`, `netdb.rs`.
+
+## Тесты и фаззинг
+
+- `tests/profiling.rs`: `SetLastEndpoint` не меняет `UpdateTime`;
+  `HasLastEndpoint` требует нужное семейство, непустой адрес и порт.
+- `tests/session_confirmed.rs`: endpoint неопубликованного SSU2-пира
+  попадает в профиль; для опубликованного — нет; при несовпадении `s=`
+  endpoint не пишется.
+- `tests/router_context.rs`: `DatabaseStore` с битой подписью
+  отвергается и не попадает в netDb; при обновлении битый RI не
+  затирает прежний.
+- Фаззер `SessionConfirmed`: mock считает `SetLastEndpoint`; инвариант —
+  вызов ровно один, только при успешной проверке и неопубликованном
+  адресе. Прогон 90 с: 49 124 исполнения, 1 592 новых пути,
+  `peak_rss_mb: 502`, артефактов нет.
+- `cargo fmt --check`, `cargo clippy --all-targets`,
+  `cargo clippy --manifest-path fuzz/Cargo.toml --bin SessionConfirmed`,
+  `cargo test --all-targets` — зелёные.
+
+## Не сделано
+
+- `Ssu2Pool` пока **не использует** `last_endpoint` при исходящем
+  подключении к неопубликованному адресу и не ведёт
+  `m_ConnectedRecently` (`SSU2.cpp:225-248`, `:908-917`,
+  `SSU2Session::Terminate` `:288`): i2pd подставляет последний endpoint,
+  если он «недавно» (30 с / 160 с) был живым (hole punching).
+- `RouterInfo::Update` как отдельный слой не нужен: `NetDb` заменяет
+  запись целиком, профиль хранится отдельно по `IdentHash`. Разница
+  остаётся в идентичности `Arc`: держатели старого `Arc<FullRouterInfo>`
+  не увидят обновление (в i2pd `RouterInfo` мутируется на месте).
+  Учесть, если появятся долгоживущие ссылки на RI.
+
+## Грепы следующей итерации
+
+```sh
+grep -rn "last_endpoint\|set_last_endpoint\|has_last_endpoint" -B4 -A12 src/ tests/
+grep -n "IsConnectedRecently\|AddConnectedRecently\|SSU2_MIN_HOLE_PUNCH\|SSU2_MAX_HOLE_PUNCH" -B6 -A16 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2.h
+grep -rn "verify(&ri_bytes)\|verify(bytes)" src/router_context.rs
+```

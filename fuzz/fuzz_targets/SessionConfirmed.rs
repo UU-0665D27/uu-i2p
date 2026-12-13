@@ -93,6 +93,8 @@ struct Mock {
     store_calls: Mutex<usize>,
     /// Сколько раз профиль помечали `Duplicated`.
     marks: Mutex<usize>,
+    /// Endpoint'ы, записанные в профиль (`SetLastEndpoint`).
+    endpoints: Mutex<Vec<SocketAddr>>,
 }
 
 impl Mock {
@@ -104,6 +106,7 @@ impl Mock {
             reject,
             store_calls: Mutex::new(0),
             marks: Mutex::new(0),
+            endpoints: Mutex::new(Vec::new()),
         }
     }
 
@@ -117,6 +120,10 @@ impl Mock {
 
     fn is_duplicated(&self) -> bool {
         *self.duplicated.lock().expect("duplicated")
+    }
+
+    fn endpoints(&self) -> Vec<SocketAddr> {
+        self.endpoints.lock().expect("endpoints").clone()
     }
 }
 
@@ -152,6 +159,10 @@ impl SessionConfirmedNetDb for Mock {
         *self.marks.lock().expect("marks") += 1;
         *self.profile.lock().expect("profile") = true;
         *self.duplicated.lock().expect("duplicated") = true;
+    }
+
+    fn set_last_endpoint(&self, _ident: &IdentHash, endpoint: SocketAddr, _now_s: u64) {
+        self.endpoints.lock().expect("endpoints").push(endpoint);
     }
 }
 
@@ -443,5 +454,17 @@ fuzz_target!(|data: &[u8]| {
         netdb.marks(),
         expected_marks,
         "SSU2: профиль помечается только у старого RI с чужим адресом"
+    );
+    // i2pd `SSU2Session.cpp:1431-1435`: endpoint неопубликованного адреса
+    // попадает в профиль только при успешной проверке.
+    let expected_endpoints = if expected.is_none() && !published {
+        vec![remote]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(
+        netdb.endpoints(),
+        expected_endpoints,
+        "SSU2: SetLastEndpoint только для неопубликованного адреса после успешной проверки"
     );
 });

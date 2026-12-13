@@ -13,8 +13,9 @@
 //! Пулы живут в собственных задачах и не могут держать `&mut NetDb`.
 //! Поэтому всё, что решению нужно от netDb, собрано в трейте
 //! [`SessionConfirmedNetDb`]: вставка RI с возвратом «текущего»
-//! (`NetDb::AddRouterInfo`), наличие профиля, флаг `Duplicated` и его
-//! установка. [`NetDb`] реализует трейт; фаззер и тесты подставляют
+//! (`NetDb::AddRouterInfo`), наличие профиля, флаг `Duplicated`, его
+//! установка и `SetLastEndpoint` для неопубликованного SSU2-адреса.
+//! [`NetDb`] реализует трейт; фаззер и тесты подставляют
 //! свою реализацию, заполняемую из входа, — сам код проверки от
 //! хранилища не зависит.
 //!
@@ -70,6 +71,10 @@ pub trait SessionConfirmedNetDb {
     /// `UpdateRouterProfile (... profile->Duplicated ())`: помечает
     /// профиль `Duplicated`, создавая его при необходимости.
     fn mark_duplicated(&self, ident: &IdentHash, now_s: u64);
+
+    /// `RouterProfile::SetLastEndpoint`: запоминает SSU2-endpoint пира,
+    /// у которого адрес в RI не опубликован (`SSU2Session.cpp:1431-1435`).
+    fn set_last_endpoint(&self, ident: &IdentHash, endpoint: SocketAddr, now_s: u64);
 }
 
 impl SessionConfirmedNetDb for NetDb {
@@ -98,6 +103,10 @@ impl SessionConfirmedNetDb for NetDb {
 
     fn mark_duplicated(&self, ident: &IdentHash, now_s: u64) {
         Self::mark_duplicated(self, ident, now_s);
+    }
+
+    fn set_last_endpoint(&self, ident: &IdentHash, endpoint: SocketAddr, now_s: u64) {
+        Self::set_last_endpoint(self, ident, endpoint, now_s);
     }
 }
 
@@ -261,6 +270,14 @@ pub fn confirm_ssu2(
         return Err(ConfirmedError::StaticKeyMismatch {
             ban: addr.published,
         });
+    }
+    // i2pd `:1431-1435`: для неопубликованного SSU2-адреса запоминаем
+    // фактический endpoint пира в профиле — потом его можно предложить
+    // как адрес подключения (`HasLastEndpoint`).
+    if !addr.published
+        && let Some(netdb) = netdb
+    {
+        netdb.set_last_endpoint(&ident, remote, now_ms / 1000);
     }
     // MTU адреса собеседника (`m_Address->ssu->mtu`): по нему
     // `AdjustMaxPayloadSize` урезает payload сессии.

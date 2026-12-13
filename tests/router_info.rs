@@ -1482,10 +1482,16 @@ mod tests {
 
         let mut current = ri1;
         let wire2 = ri2.to_buffer().unwrap();
+        let expected_signature = wire2[wire2.len() - ri2.signature().len()..].to_vec();
         assert!(current.update_verified(&wire2).unwrap());
         assert_eq!(current.body().timestamp, 2000);
         assert_eq!(current.body().addresses.len(), 1);
         assert!(current.body().caps.is_reachable());
+        assert_eq!(
+            current.signature(),
+            expected_signature.as_slice(),
+            "подпись новой версии заменяется вместе с body (RouterInfo::Update)"
+        );
     }
 
     #[test]

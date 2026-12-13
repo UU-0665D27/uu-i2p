@@ -1311,11 +1311,6 @@ impl RouterInfoBuilder {
 ///
 /// Длина `signature` берётся из `identity.signature_len()` — это
 /// зависит от signing key type.
-///
-/// ## Что не реализовано
-///
-/// - верификация подписи — нужен Ed25519/DSA/ECDSA verifier (отдельный шаг);
-/// - `RouterInfo::Update` — слияние с уже имеющимся RI (тоже отдельно).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullRouterInfo {
     identity: IdentityEx,
@@ -1501,9 +1496,9 @@ impl FullRouterInfo {
     /// Аналог `RouterInfo::Update` из i2pd. Не проверяет подпись —
     /// это делает caller ([`Self::verify`] или
     /// [`Self::update_verified`]). Здесь только сравнение
-    /// timestamp'ов и обновление body.
+    /// timestamp'ов, обновление body и подписи.
     ///
-    /// Возвращает `true`, если body был заменён, `false` — если новая
+    /// Возвращает `true`, если RI был заменён, `false` — если новая
     /// версия не новее.
     ///
     /// # Errors
@@ -1525,6 +1520,7 @@ impl FullRouterInfo {
 
         let body = RouterInfo::parse_body(&buf[id_len..buf.len() - sig_len])?;
         self.body = body;
+        self.signature = buf[buf.len() - sig_len..].to_vec();
         Ok(true)
     }
 

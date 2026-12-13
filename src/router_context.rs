@@ -2293,10 +2293,11 @@ impl RouterContext {
     /// ## Что делает
     ///
     /// - `store_type == RouterInfo` → распаковывает gzip, парсит
-    ///   [`FullRouterInfo`], кладёт в `netdb` (с учётом timestamp'а);
-    ///   RI из будущего или старше `NETDB_MAX_EXPIRATION_TIMEOUT`
-    ///   отбрасывается [`StoreHandling::Rejected`] — как в
-    ///   `NetDb::AddRouterInfo` (`NetDb.cpp:315-319`); недостижимые RI
+    ///   [`FullRouterInfo`], проверяет подпись и кладёт в `netdb`
+    ///   (с учётом timestamp'а); RI с плохой подписью, из будущего или
+    ///   старше `NETDB_MAX_EXPIRATION_TIMEOUT` отбрасывается
+    ///   [`StoreHandling::Rejected`] — как в
+    ///   `NetDb::AddRouterInfo` (`NetDb.cpp:255-361`); недостижимые RI
     ///   (нет валидных адресов, чужой `netId`, нет `router.version`)
     ///   отбрасывает [`NetDb::add_router_info`];
     /// - `LeaseSet` (тип 1) и `LeaseSet2` (тип 3) → если мы флудфилл,
@@ -2333,6 +2334,20 @@ impl RouterContext {
         let ri_bytes = ds.payload_decoded()?;
         let ri = FullRouterInfo::from_buffer(&ri_bytes)?;
         let ident = *ri.ident_hash();
+        // i2pd проверяет подпись в конструкторе `RouterInfo`
+        // (`RouterInfo.cpp:58-70` → `ReadFromBuffer (true)`): без этого
+        // можно подсунуть чужую identity с произвольным телом. При
+        // обновлении i2pd оставляет прежнюю запись (`RouterInfo::Update`
+        // возвращает `false` на плохой подписи), поэтому не удаляем её.
+        if let Err(error) = ri.verify(&ri_bytes) {
+            warn!(
+                ident = %ident.to_base64(),
+                %error,
+                "handle_database_store: подпись RouterInfo не сходится, RI отброшен"
+            );
+            self.complete_lookup(&ident);
+            return Ok(StoreHandling::Rejected(ident));
+        }
         // `key` в DatabaseStore — это хеш RI, который должен совпадать
         // с identity. Если нет — злоумышленник или битый RI.
         if ds.key != ident {
@@ -2411,7 +2426,8 @@ impl RouterContext {
     /// здесь нет `DatabaseStore`-обёртки и `key`, но остаются те же
     /// правила времени (RI не из будущего и не старше
     /// [`NETDB_MAX_EXPIRATION_TIMEOUT`]; при обновлении RI из будущего
-    /// запись удаляется) и достижимости ([`NetDb::add_router_info`]).
+    /// запись удаляется), проверка подписи и достижимости
+    /// ([`NetDb::add_router_info`]).
     ///
     /// Возвращает флаг `updated` из i2pd: `true`, если запись добавлена
     /// или заменена более свежей.
@@ -2420,6 +2436,12 @@ impl RouterContext {
             debug!("add_reseeded_router_info: RouterInfo не разобран");
             return false;
         };
+        // i2pd `RouterInfo (const uint8_t*, size_t)` проверяет подпись
+        // (`RouterInfo.cpp:58-70`); reseed — такой же приём из сети.
+        if let Err(error) = ri.verify(bytes) {
+            debug!(%error, "add_reseeded_router_info: подпись не сходится");
+            return false;
+        }
         let ident = *ri.ident_hash();
         let timestamp = ri.body().timestamp;
         let existed_before = self.netdb.contains(&ident);

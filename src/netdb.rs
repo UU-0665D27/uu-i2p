@@ -17,7 +17,11 @@
 //! RI, а не только `body`, потому что:
 //!
 //! - RI нужен целиком, чтобы отдать его peer'у в `DatabaseStore`;
-//! - подпись уже проверена при парсинге, повторно проверять не надо;
+//! - подпись проверяет вызывающий при приёме из сети
+//!   (`RouterContext::handle_database_store`, `add_reseeded_router_info`,
+//!   `session_confirmed`): как `RouterInfo`-конструктор в i2pd. Сырая
+//!   вставка/загрузка с диска подпись не проверяет — как
+//!   `ReadFromBuffer (false)` в `RouterInfo::ReadFromFile`;
 //! - адреса и `IdentHash` вычисляются один раз при вставке.
 //!
 //! Свой собственный RI в `NetDb` **не** кладём — в i2pd он живёт
@@ -72,6 +76,7 @@ use crate::timestamp::{date_string, now_ms};
 use rand::Rng;
 use rand::seq::SliceRandom;
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -511,6 +516,17 @@ impl NetDb {
         self.storage.mark_duplicated(ident, now_s);
     }
 
+    /// Запоминает SSU2-endpoint пира с неопубликованным адресом
+    /// (`RouterProfile::SetLastEndpoint`, `SSU2Session.cpp:1431-1435`).
+    ///
+    /// Соответствует ветке `UpdateRouterProfile (... profile->
+    /// SetLastEndpoint (ep))`: профиль создаётся при необходимости.
+    pub fn set_last_endpoint(&self, ident: &IdentHash, endpoint: SocketAddr, now_s: u64) {
+        self.update_profile(ident, now_s, |profile| {
+            profile.set_last_endpoint(endpoint);
+        });
+    }
+
     /// Применяет обновление к профилю пира, создавая его при
     /// необходимости.
     ///
@@ -636,6 +652,11 @@ impl NetDb {
     /// Сырая вставка нужна и тестам, и прямой загрузке netDb с диска,
     /// где запись уже прошла проверку раньше.
     ///
+    /// Подпись `ri` тоже не проверяется: это обязанность вызывающего
+    /// (`handle_database_store`, `add_reseeded_router_info`,
+    /// `session_confirmed`), как конструктор `RouterInfo` в i2pd
+    /// (`RouterInfo.cpp:58-70`).
+    ///
     /// Свежесть `timestamp`'а здесь **не** проверяется: `insert` — это
     /// низкоуровневое хранилище (им пользуются тесты и прямая загрузка
     /// netDb). Правило «из будущего / старше
@@ -669,6 +690,10 @@ impl NetDb {
     ///
     /// Правило «флудфилл без профиля не считается настоящим»
     /// (`NetDb.cpp:297`) не переносим: профилей пиров у нас нет.
+    ///
+    /// Подпись `ri` не проверяется — это делает вызывающий при приёме
+    /// из сети (`handle_database_store`, `add_reseeded_router_info`,
+    /// `session_confirmed`), как конструктор `RouterInfo` в i2pd.
     pub fn add_router_info(&self, ri: FullRouterInfo) -> InsertOutcome {
         let ident = *ri.ident_hash();
         let reachable = self.is_reachable(&ri);

@@ -322,6 +322,82 @@ fn fresh_ssu2_ri_reports_intro_key_and_mtu() {
     assert!(db.get(&ident(&keys)).is_some());
 }
 
+/// Неопубликованный SSU2-адрес: так выглядит роутер за NAT.
+fn ssu2_unpublished_ri(keys: &I2PPrivateKeys, static_pub: [u8; 32]) -> FullRouterInfo {
+    let addr = I2PAddress::ssu2_unpublished(
+        12345,
+        I2PTag::from_array(static_pub),
+        I2PTag::from_array([9_u8; 32]),
+        true,
+        false,
+    );
+    let body = RouterInfo::builder()
+        .timestamp(now_ms())
+        .add_address(addr)
+        .caps(RouterInfoCaps::parse(b"R"))
+        .version(971)
+        .net_id(2)
+        .build();
+    FullRouterInfo::from_keys(keys, body).expect("RI built")
+}
+
+#[test]
+fn unpublished_ssu2_endpoint_is_stored_in_profile() {
+    let keys = I2PPrivateKeys::generate_default().unwrap();
+    let static_pub = *I2PX25519Keys::generate().public_key();
+    let ri = ssu2_unpublished_ri(&keys, static_pub);
+    let db = netdb();
+
+    let confirmed = ssu2_confirm(&ri, REMOTE_V4, static_pub, Some(&db)).expect("RI принят");
+    assert!(!confirmed.published, "адрес не опубликован");
+    let endpoint = db.update_profile(&ident(&keys), now_s(), |profile| profile.last_endpoint());
+    assert_eq!(
+        endpoint,
+        Some(REMOTE_V4),
+        "endpoint пира с неопубликованным адресом попадает в профиль (SSU2Session.cpp:1431-1435)"
+    );
+    assert!(db.update_profile(&ident(&keys), now_s(), |profile| {
+        profile.has_last_endpoint(true)
+    }));
+}
+
+#[test]
+fn published_ssu2_endpoint_is_not_stored_in_profile() {
+    let keys = I2PPrivateKeys::generate_default().unwrap();
+    let static_pub = *I2PX25519Keys::generate().public_key();
+    let ri = ssu2_ri(
+        &keys,
+        static_pub,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        now_ms(),
+        1484,
+    );
+    let db = netdb();
+
+    ssu2_confirm(&ri, REMOTE_V4, static_pub, Some(&db)).expect("RI принят");
+    assert!(
+        !db.has_profile(&ident(&keys)),
+        "для опубликованного адреса SetLastEndpoint не зовётся"
+    );
+}
+
+#[test]
+fn failed_ssu2_check_does_not_store_endpoint() {
+    let keys = I2PPrivateKeys::generate_default().unwrap();
+    let static_pub = *I2PX25519Keys::generate().public_key();
+    let handshake = *I2PX25519Keys::generate().public_key();
+    let ri = ssu2_unpublished_ri(&keys, static_pub);
+    let db = netdb();
+
+    let error = ssu2_confirm(&ri, REMOTE_V4, handshake, Some(&db))
+        .expect_err("s= не совпал с ключом рукопожатия");
+    assert_eq!(error, ConfirmedError::StaticKeyMismatch { ban: false });
+    assert!(
+        !db.has_profile(&ident(&keys)),
+        "endpoint пишется только после успешной проверки s="
+    );
+}
+
 #[test]
 fn ssu2_ipv6_host_compares_first_64_bits() {
     let keys = I2PPrivateKeys::generate_default().unwrap();
