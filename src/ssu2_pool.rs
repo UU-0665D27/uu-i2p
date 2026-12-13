@@ -1475,6 +1475,7 @@ impl PoolState {
             max_payload: self.local.max_payload_for(ipv6, 0),
             relay_tag_requested: false,
             local_router_info: Vec::new(),
+            session_confirmed_extras: Vec::new(),
             testing: self.local.testing,
             sync_clock_from_peers: self.local.sync_clock_from_peers,
         };
@@ -1569,6 +1570,7 @@ impl PoolState {
             max_payload: self.local.max_payload_for(ipv6, remote_mtu),
             relay_tag_requested: false,
             local_router_info: self.local.ri_bytes.clone(),
+            session_confirmed_extras: Vec::new(),
             testing: self.local.testing,
             sync_clock_from_peers: self.local.sync_clock_from_peers,
         };
@@ -1764,9 +1766,11 @@ impl PoolState {
         }
 
         // `RouterInfo` инициатора из `SessionConfirmed` (ответчик).
+        let mut published = false;
         if let Some(ri_bytes) = report.remote_router_info {
             match self.accept_remote_router_info(key, &ri_bytes, report.remote_static_key) {
-                Ok(ident) => {
+                Ok((ident, is_published)) => {
+                    published = is_published;
                     debug!(ident = %ident.to_base64(), "apply_report: remote RouterInfo accepted");
                     self.emit(Ssu2Event::RouterInfo {
                         from: ident,
@@ -1781,6 +1785,35 @@ impl PoolState {
             }
         }
 
+        // Хвост `SessionConfirmed` после `RouterInfo` (i2pd `HandlePayload`,
+        // `SSU2Session.cpp:1455`). Обрабатывается **до** `Established ()`:
+        // `FlushData`/`QuickAck` здесь не нужны — `QuickAck` отправит
+        // `quick_ack_pending` ниже.
+        if let Some(extras) = report.confirmed_extras {
+            let invalid = extras.invalid_message;
+            self.apply_data_report(key, extras, out, false);
+            if invalid {
+                // `SSU2Session.cpp:1459-1465`: невалидный блок в
+                // `SessionConfirmed` — бан, если адрес собеседника
+                // опубликован (`AddBan`), и отказ в сессии.
+                let (now_ms, _) = unix_now();
+                warn!(
+                    %remote,
+                    published,
+                    "apply_report: invalid block in SessionConfirmed; handshake rejected"
+                );
+                if published {
+                    // `BanList` считает время в миллисекундах.
+                    self.ban.ban(remote.ip(), now_ms);
+                }
+                self.remove_session(key);
+                return;
+            }
+            if !self.sessions.contains_key(&key) {
+                return;
+            }
+        }
+
         // Ответчик: `QuickAck` (i2pd `SendQuickAck` в конце
         // `ProcessSessionConfirmed`) — сразу после установки intro-ключа.
         if report.quick_ack_pending {
@@ -1792,7 +1825,7 @@ impl PoolState {
         }
 
         if let Some(data) = report.data {
-            self.apply_data_report(key, data, out);
+            self.apply_data_report(key, data, out, true);
         }
 
         for packet in report.packets {
@@ -1801,6 +1834,10 @@ impl PoolState {
     }
 
     /// Проверяет `RouterInfo` из `SessionConfirmed` и запоминает собеседника.
+    ///
+    /// Возвращает хеш собеседника и признак «адрес опубликован» — второй нужен
+    /// вызывающему для бана при невалидном блоке в хвосте `SessionConfirmed`
+    /// (i2pd `SSU2Session.cpp:1461-1463`).
     ///
     /// Сами проверки — в [`confirm_ssu2`]; здесь книговедение сессии:
     /// intro-ключ для исходящих заголовков и «на роутер одна сессия».
@@ -1814,11 +1851,11 @@ impl PoolState {
         key: ConnectionId,
         ri_bytes: &[u8],
         static_key: Option<[u8; 32]>,
-    ) -> Result<IdentHash> {
+    ) -> Result<(IdentHash, bool)> {
         let Some(remote) = self.sessions.get(&key).map(|s| s.remote) else {
             return Err(I2PError::Malformed("ssu2 pool: session vanished"));
         };
-        let (now_ms, now_secs) = unix_now();
+        let (now_ms, _) = unix_now();
         let netdb = self.netdb();
         let confirmed = match confirm_ssu2(
             ri_bytes,
@@ -1837,7 +1874,8 @@ impl PoolState {
                         ip = %remote.ip(),
                         "accept_remote_router_info: `s` не совпал с рукопожатием — баню адрес"
                     );
-                    self.ban.ban(remote.ip(), u64::from(now_secs));
+                    // `BanList` считает время в миллисекундах.
+                    self.ban.ban(remote.ip(), now_ms);
                 }
                 return Err(error.into());
             }
@@ -1876,7 +1914,7 @@ impl PoolState {
             published, "accept_remote_router_info: address and intro key accepted"
         );
         self.ri_cache.insert(ident, ri_bytes.to_vec());
-        Ok(ident)
+        Ok((ident, published))
     }
 
     /// `Established` (i2pd `SSU2Session::Established` + `Transports::PeerConnected`).
@@ -1946,7 +1984,18 @@ impl PoolState {
     }
 
     /// Применяет отчёт data-слоя (i2pd `HandlePayload` + `FlushData`).
-    fn apply_data_report(&mut self, key: ConnectionId, report: RecvReport, out: &mut OutQueue) {
+    ///
+    /// `flush` — делать ли хвост `FlushData` (подтверждение/`QuickAck`).
+    /// Для хвоста `SessionConfirmed` он выключен: i2pd там `FlushData` не
+    /// зовёт, `QuickAck` отправится отдельно (`quick_ack_pending`), а блоки
+    /// обрабатываются до `Established ()`.
+    fn apply_data_report(
+        &mut self,
+        key: ConnectionId,
+        report: RecvReport,
+        out: &mut OutQueue,
+        flush: bool,
+    ) {
         let Some(session) = self.sessions.get(&key) else {
             return;
         };
@@ -2054,9 +2103,11 @@ impl PoolState {
 
         // i2pd `FlushData`: если ничего не отправили, а данные пришли —
         // отдельный `QuickAck`; иначе ACK уехал бы «прицепом» в `flush`.
-        let sent = self.flush_session(key, out);
-        if report.data_received && !sent {
-            self.send_quick_ack(key, out);
+        if flush {
+            let sent = self.flush_session(key, out);
+            if report.data_received && !sent {
+                self.send_quick_ack(key, out);
+            }
         }
     }
 

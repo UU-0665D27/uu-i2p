@@ -3650,3 +3650,94 @@ grep -n "SetLastEndpoint\|HasProfile\|GetProfile" -B4 -A12 \
 grep -n "bool RouterInfo::Update\|RouterInfo::IsUnreachable" -B2 -A30 \
   /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterInfo.cpp
 ```
+
+---
+
+# Итерация 2026-12-13 (54): SSU2-хвост `SessionConfirmed` и бан за невалидный блок
+
+## Что сделано
+
+- `Ssu2Connection::recv_session_confirmed` обрабатывает остаток payload'а
+  после блока `RouterInfo` так же, как i2pd `HandlePayload`
+  (`SSU2Session.cpp:1455`): `extract_router_info` возвращает
+  `(RouterInfo, offset)`, хвост уходит в
+  `Ssu2DataSession::apply_blocks` (новый публичный метод в
+  `src/ssu2_engine.rs`) с состоянием `SessionCreatedSent` — от него
+  зависят `DateTime`/`Termination`/`Path Challenge`.
+- `Ssu2DataSession::apply_blocks` прогоняет `ssu2_recv::handle_payload`
+  и `apply_event` без разбора пакета/`ReceiveState` — шов для тестов и
+  фаззинга (в бою i2pd шлёт в `SessionConfirmed` только RI + `Padding`,
+  `:1172-1186`).
+- `ConnReport::confirmed_extras: Option<RecvReport>` — отчёт по хвосту;
+  `ConnParams::session_confirmed_extras` — шов инициатора для тестов
+  (все четыре литерала `ConnParams` обновлены).
+- `Ssu2Pool::apply_report`: хвост применяется
+  (`apply_data_report(..., flush = false)`) **до** `QuickAck`/
+  `Established` — как в i2pd. При `invalid_message` опубликованный адрес
+  собеседника банится (`BanList`), сессия снимается, `Established()` не
+  зовётся; при валидном хвосте — `QuickAck` + установка, как раньше.
+  `accept_remote_router_info` теперь возвращает `(IdentHash, bool
+  published)` — признак нужен для бана (`SSU2Session.cpp:1461-1463`).
+- В `src/ssu2_recv.rs` добавлены недостающие проверки размеров:
+  `FirstFragment` (`len < 9` или не влезает в I2NP-буфер →
+  `invalid_message`) и `FollowOnFragment` (`len - 5 >
+  SSU2_MAX_PACKET_SIZE` → `invalid_message`), как `:2224-2242`,
+  `:2261-2291`. Раньше блоки просто уходили в sink.
+- Записаны баги i2pd: `notes/i2pd-bugs.md` §35 (`handshakeState` без
+  `SessionCreatedSent` — I2NP/фрагменты принимаются в
+  `SessionConfirmed`), §36 (`m_IsInvalidMessage` в data-фазе не
+  проверяется и не сбрасывается), §37 (`Done`+`Established` при
+  `Termination` в хвосте). В `notes/ban-reasons.md` — новый §7 и строка
+  в таблице покрытия.
+
+## Тесты и фаззинг
+
+- `tests/ssu2_conn.rs`:
+  `invalid_block_after_router_info_rejects_session` (I2NP-блок 8 байт →
+  `established == false`, `quick_ack_pending == false`, состояние
+  `SessionCreatedSent`, `confirmed_extras.invalid_message == true`) и
+  `valid_block_after_router_info_is_processed_and_session_establishes`
+  (`DateTime` в хвосте обрабатывается, сессия устанавливается).
+- `tests/ssu2_pool.rs`:
+  `invalid_block_in_session_confirmed_bans_published_address` — «сырой»
+  инициатор (`ConnParams` + `InitiatorHandshake` + настоящий UDP-сокет)
+  шлёт `SessionConfirmed` с невалидным блоком; ответчик банит
+  опубликованный loopback и не оставляет сессию в пуле.
+- Новый фаззер `fuzz/fuzz_targets/Ssu2Accept.rs` (bin `Ssu2Accept`):
+  оба конца — наши `Ssu2Connection` без сокетов/часов; вход задаёт
+  `RouterInfo`, хвост, токен, мусор до рукопожатия и «рандом».
+  Behavior assert'ы: мусор не устанавливает сессию; сессия не
+  устанавливается по неполному `SessionConfirmed`;
+  `established == !confirmed_extras.invalid_message`; независимое
+  `oracle_invalid` по сырым байтам (те же проверки размеров, что в C++)
+  запрещает установку и `QuickAck`; `NumericRange` — находка; RI и
+  статический ключ установленной сессии совпадают с отправленными.
+  Прогон 120 с: 26 653 исполнения, 2 377 новых путей, `peak_rss_mb:
+  438`, артефактов нет.
+- `Ssu2Session` (фаззер) получил op 14 — прямой `apply_blocks` на
+  произвольном payload'е с тем же `oracle_invalid`; повторный прогон
+  90 с: 37 422 исполнения, 2 503 новых пути, артефактов нет.
+- `cargo fmt --check`, `cargo clippy --all-targets`,
+  `cargo clippy --manifest-path fuzz/Cargo.toml --bin Ssu2Accept --bin
+  Ssu2Session`, `cargo test --all-targets` — зелёные.
+
+## Остаётся (перед реальной сетью)
+
+- `RouterInfo::Update` (слияние с имеющимся RI при равном/старом
+  timestamp) — по-прежнему заменяем RI целиком, если он новее
+  (`NetDb::add_router_info`);
+- `RouterProfile::SetLastEndpoint` для неопубликованного SSU2-адреса
+  (`SSU2Session.cpp:1431-1435`) — в профиле нет `m_LastEndpoint`
+  (`src/profiling.rs`).
+
+## Грепы следующей итерации
+
+```sh
+grep -rn "session_confirmed_extras\|confirmed_extras\|apply_blocks" -B4 -A16 src/ tests/ fuzz/fuzz_targets/
+grep -n "SetLastEndpoint\|m_LastEndpoint" -B6 -A18 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2Session.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Profiling.cpp \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Profiling.h
+grep -n "bool RouterInfo::Update" -A40 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/RouterInfo.cpp
+grep -rn "fn add_router_info" -A40 src/netdb.rs src/netdb_storage.rs
+```

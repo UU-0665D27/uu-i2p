@@ -95,6 +95,26 @@ Java банит выходные узлы Tor. На нашей стороне н
   `PEER_PROFILE_UNREACHABLE_INTERVAL = 480` секунд;
 - `IsBad` также смотрит на declined/nonreplied (`Profiling.h:61-116`).
 
+### 7. Невалидный блок в хвосте `SessionConfirmed` (SSU2)
+
+i2pd обрабатывает остаток payload'а `SessionConfirmed` после блока
+`RouterInfo` тем же `HandlePayload`, что и data-пакеты
+(`SSU2Session.cpp:1455`). Если там окажется I2NP-блок короче 9 байт,
+I2NP-блок больше буфера `NewI2NPShortMessage`/`NewI2NPTunnelMessage`,
+`FirstFragment` не по размеру или слишком большой `FollowOnFragment`
+(`:1852`, `:1859`, `:2231`, `:2238`, `:2291`), выставляется
+`m_IsInvalidMessage`, и рукопожатие отвергается: сессия не переходит в
+`Established`, а если адрес собеседника в RI опубликован — его IP
+уходит в `AddBan` (`:1459-1465`). Неопубликованный адрес не банится.
+
+Наш аналог: `Ssu2Connection::recv_session_confirmed` разбирает хвост
+через `Ssu2DataSession::apply_blocks` в состоянии `SessionCreatedSent`,
+`ConnReport::confirmed_extras` отдаёт отчёт пулу; `Ssu2Pool::apply_report`
+применяет его (I2NP/`RouterInfo`/`Termination`) до `QuickAck`/
+`Established`, а при `invalid_message` банит опубликованный адрес и
+снимает сессию (`src/ssu2_conn.rs`, `src/ssu2_pool.rs`). Проверки длины
+блоков живут в `src/ssu2_recv.rs` (`handle_payload`).
+
 ## Что должны гарантировать мы (чек-лист для uu_i2p)
 
 1. `s` в нашем `RouterInfo` — тот же ключ, которым мы делаем
@@ -120,6 +140,7 @@ Java банит выходные узлы Tor. На нашей стороне н
 | published host == peer IP | есть | есть |
 | `s` == ключ рукопожатия | есть | есть |
 | бан IP при `s`-mismatch | есть (`BanList`) | есть (`BanList`) |
+| бан IP при невалидном блоке в хвосте `SessionConfirmed` | есть (`BanList`, только published) | — (в NTCP2 хвоста нет) |
 | «старый RI» + `Duplicated` | есть | есть |
 | пометка `Duplicated` при host mismatch старого RI | есть | есть |
 

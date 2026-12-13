@@ -269,6 +269,58 @@ fn check_i2np(reports: &[RecvReport], enqueued: &BTreeMap<u32, Vec<u8>>, label: 
     }
 }
 
+/// Независимое ожидание `m_IsInvalidMessage` по сырому payload'у.
+///
+/// Повторяет проверки i2pd из `HandlePayload`/`HandleFirstFragment`/
+/// `HandleFollowOnFragment` (`SSU2Session.cpp:1843-1861`, `:2224-2266`)
+/// по сырым байтам — без вызова разборщика библиотеки.
+fn oracle_invalid(payload: &[u8]) -> bool {
+    use uu_i2p::i2np::{I2NP_MAX_MESSAGE_SIZE, I2NP_MAX_SHORT_MESSAGE_SIZE};
+    use uu_i2p::ssu2_block::{SSU2_BLOCK_HEADER_SIZE, Ssu2BlockType};
+    use uu_i2p::ssu2_policy::SSU2_MAX_PACKET_SIZE;
+
+    // `NewI2NPTunnelMessage` — большой буфер, иначе `NewI2NPShortMessage`
+    // (`I2NPProtocol.cpp:29-42`); `offset = 2`, 7 байт заголовка.
+    let limit = |first: u8| {
+        if first == I2npMessageType::TunnelData.as_u8() {
+            I2NP_MAX_MESSAGE_SIZE
+        } else {
+            I2NP_MAX_SHORT_MESSAGE_SIZE
+        }
+    };
+    let mut offset = 0usize;
+    let mut invalid = false;
+    while offset + SSU2_BLOCK_HEADER_SIZE <= payload.len() {
+        let block_type = payload[offset];
+        let size = usize::from(u16::from_be_bytes([payload[offset + 1], payload[offset + 2]]));
+        offset += SSU2_BLOCK_HEADER_SIZE;
+        if offset + size > payload.len() {
+            break; // i2pd: `Unexpected block length` — разбор прекращается
+        }
+        let body = &payload[offset..offset + size];
+        match Ssu2BlockType::from_u8(block_type) {
+            Some(Ssu2BlockType::I2npMessage) => {
+                if size < 9 || size + 9 > limit(body[0]) {
+                    invalid = true;
+                }
+            }
+            Some(Ssu2BlockType::FirstFragment) => {
+                if size < 9 || size + 9 > limit(body[0]) {
+                    invalid = true;
+                }
+            }
+            Some(Ssu2BlockType::FollowOnFragment)
+                if size >= 5 && size - 5 > SSU2_MAX_PACKET_SIZE =>
+            {
+                invalid = true;
+            }
+            _ => {}
+        }
+        offset += size;
+    }
+    invalid
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut input = Input::new(data);
     // Начинаем с установленных сессий, но вход может «сбросить» их
@@ -293,7 +345,7 @@ fuzz_target!(|data: &[u8]| {
     let mut steps = 0usize;
     while !input.exhausted() && steps < 512 {
         steps = steps.saturating_add(1);
-        let op = input.byte() % 14;
+        let op = input.byte() % 15;
         let advance = u64::from(input.u16()) % 5_000;
         now = now.saturating_add(Duration::from_millis(advance));
         now_ms = now_ms.saturating_add(advance);
@@ -466,6 +518,33 @@ fuzz_target!(|data: &[u8]| {
                 alice.request_termination(uu_i2p::ssu2_block::Ssu2TerminationReason::NormalClose);
                 alice.terminate();
                 recv_raw(&mut alice, &mut wire, now, now_secs);
+            }
+            // `apply_blocks`: хвост `SessionConfirmed` (i2pd `HandlePayload`
+            // на остатке payload'а, `SSU2Session.cpp:1455`).
+            14 => {
+                let payload = input.bytes(5_000);
+                let expect_invalid = oracle_invalid(&payload);
+                let target = if input.byte() & 1 == 0 {
+                    &mut alice
+                } else {
+                    &mut bob
+                };
+                match target.apply_blocks(
+                    &payload,
+                    &I2pdPolicy,
+                    &I2pdCongestionPolicy,
+                    now,
+                    now_secs,
+                ) {
+                    Ok(report) => assert_eq!(
+                        report.invalid_message, expect_invalid,
+                        "invalid_message не совпал с правилами i2pd"
+                    ),
+                    Err(error) if classify(&error) => {
+                        panic!("apply_blocks: NumericRange: {error}")
+                    }
+                    Err(error) => panic!("apply_blocks: {error}"),
+                }
             }
             _ => unreachable!(),
         }

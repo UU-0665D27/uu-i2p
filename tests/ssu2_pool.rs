@@ -24,10 +24,16 @@ use uu_i2p::{
     private_keys::I2PPrivateKeys,
     router_info::{FullRouterInfo, RouterInfo, RouterInfoBuilder, RouterInfoCaps},
     router_info_address::I2PAddress,
+    ssu2_block::{Ssu2BlockType, write_block},
+    ssu2_conn::{ConnContext, ConnParams, ConnReport, ResponderEnv, Ssu2Connection},
+    ssu2_handshake::{HandshakeConfig, InitiatorHandshake},
+    ssu2_header::ConnectionId,
+    ssu2_policy::{I2pdCongestionPolicy, I2pdPolicy},
     ssu2_pool::{
         Ssu2Event, Ssu2Local, Ssu2Pool, check_session_confirmed_router_info,
         published_static_key_mismatch,
     },
+    ssu2_send::RandomSource,
 };
 
 fn init_tracing() {
@@ -480,6 +486,184 @@ async fn connect_to_explicit_address() {
         external.iter().all(|addr| *addr == alice.addr),
         "собеседник видит нас не по нашему сокету: {external:?}"
     );
+}
+
+/// «Сырой» инициатор нужен, чтобы вложить в `SessionConfirmed` лишний блок:
+/// наш пул (как и i2pd `SendSessionConfirmed`) так не делает, а через
+/// [`ConnParams::session_confirmed_extras`] это доступно.
+struct RawRng(u32);
+
+impl RandomSource for RawRng {
+    fn roll(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+}
+
+/// `RouterInfo` «сырого» инициатора: опубликованный SSU2-адрес на loopback,
+/// `s=` — ключ рукопожатия, `i=` — его intro-ключ.
+fn raw_initiator_identity(port: u16) -> (Vec<u8>, I2PX25519Keys, [u8; 32]) {
+    let keys = I2PPrivateKeys::generate_default().expect("generate keys");
+    let static_keys = I2PX25519Keys::generate();
+    let mut intro = [0u8; 32];
+    rand::rng().fill_bytes(&mut intro);
+    let address = I2PAddress::ssu2_published(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        I2PTag::from_array(*static_keys.public_key()),
+        I2PTag::from_array(intro),
+    );
+    let body = RouterInfo::builder()
+        .timestamp(now_ms())
+        .add_address(address)
+        .caps(RouterInfoCaps::parse(b"L"))
+        .version(DEFAULT_VERSION)
+        .net_id(i32::from(DEFAULT_NET_ID))
+        .build();
+    let ri = FullRouterInfo::from_keys(&keys, body).expect("initiator RouterInfo");
+    (ri.to_buffer().expect("serialize"), static_keys, intro)
+}
+
+/// Хвост `SessionConfirmed`, который i2pd обязан отвергнуть: I2NP-блок
+/// короче 9 байт (`SSU2Session.cpp:1848-1856` → `m_IsInvalidMessage`).
+fn invalid_confirmed_extras() -> Vec<u8> {
+    let mut extras = Vec::new();
+    write_block(&mut extras, Ssu2BlockType::I2npMessage, &[0u8; 8]).expect("block");
+    extras
+}
+
+#[tokio::test]
+async fn invalid_block_in_session_confirmed_bans_published_address() {
+    init_tracing();
+    let ban = Arc::new(BanList::new());
+    let bob = make_node_with_ban(Arc::clone(&ban)).await;
+    let bob_ri = FullRouterInfo::from_buffer(&bob.ri).expect("bob RouterInfo");
+    let bob_address = bob_ri.body().ssu2_v4_address().expect("bob SSU2 v4");
+    let bob_static = *bob_address.s.as_bytes();
+    let bob_intro = *bob_address.i.as_bytes();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("alice socket");
+    let alice_addr = socket.local_addr().expect("alice addr");
+    let (alice_ri, alice_static, alice_intro) = raw_initiator_identity(alice_addr.port());
+
+    let config = HandshakeConfig::default();
+    let handshake = InitiatorHandshake::new(alice_static, bob_static, bob_intro, config);
+    let params = ConnParams {
+        config: HandshakeConfig::default(),
+        local_intro_key: alice_intro,
+        remote_intro_key: bob_intro,
+        max_payload: 1200,
+        relay_tag_requested: false,
+        local_router_info: alice_ri,
+        session_confirmed_extras: invalid_confirmed_extras(),
+        testing: false,
+        sync_clock_from_peers: false,
+    };
+    let mut alice = Ssu2Connection::initiator(
+        params,
+        handshake,
+        ConnectionId::from_u64(0xA1),
+        ConnectionId::from_u64(0xB2),
+    );
+    let now = Duration::from_millis(now_ms());
+    let mut rng = RawRng(0x5EED_0A1B);
+
+    // TokenRequest → Retry → SessionRequest → SessionCreated → SessionConfirmed.
+    let tok = {
+        let mut ctx = ConnContext {
+            now,
+            now_ms: now_ms(),
+            now_secs: unix_secs(),
+            now_micros: 0,
+            rng: &mut rng,
+        };
+        alice.connect(&I2pdPolicy, &mut ctx, None).expect("connect")
+    };
+    socket
+        .send_to(&tok[0], bob.addr)
+        .await
+        .expect("send TokenRequest");
+
+    let mut buf = vec![0u8; 2048];
+    let (n, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+        .await
+        .expect("Retry timeout")
+        .expect("recv Retry");
+    let mut retry = buf[..n].to_vec();
+    let report = raw_recv(&mut alice, &mut rng, now, &mut retry);
+    let request = report.packets.first().expect("SessionRequest").clone();
+    socket
+        .send_to(&request, bob.addr)
+        .await
+        .expect("send SessionRequest");
+
+    let (n, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+        .await
+        .expect("SessionCreated timeout")
+        .expect("recv SessionCreated");
+    let mut created = buf[..n].to_vec();
+    let report = raw_recv(&mut alice, &mut rng, now, &mut created);
+    assert!(
+        !report.packets.is_empty(),
+        "SessionCreated принят, SessionConfirmed отправлен"
+    );
+    for packet in &report.packets {
+        socket
+            .send_to(packet, bob.addr)
+            .await
+            .expect("send SessionConfirmed");
+    }
+
+    // Ответчик обязан забанить опубликованный адрес и не устанавливать сессию
+    // (i2pd `SSU2Session.cpp:1459-1465`).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ban.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST), now_ms()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        ban.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST), now_ms()),
+        "адрес с невалидным блоком в SessionConfirmed должен быть забанен"
+    );
+    assert!(
+        bob.pool.session_idents().await.expect("idents").is_empty(),
+        "отвергнутая сессия не должна оставаться в пуле"
+    );
+}
+
+/// `recv` «сырого» инициатора с детерминированным генератором.
+fn raw_recv(
+    conn: &mut Ssu2Connection,
+    rng: &mut RawRng,
+    now: Duration,
+    packet: &mut [u8],
+) -> ConnReport {
+    let mut ctx = ConnContext {
+        now,
+        now_ms: now_ms(),
+        now_secs: unix_secs(),
+        now_micros: 0,
+        rng,
+    };
+    conn.recv(
+        &I2pdPolicy,
+        &I2pdCongestionPolicy,
+        packet,
+        &mut ctx,
+        &ResponderEnv {
+            expected_token: 0,
+            address: None,
+            extra_blocks: &[],
+        },
+    )
+    .expect("raw recv")
+}
+
+fn unix_secs() -> u32 {
+    u32::try_from(now_ms() / 1000).unwrap_or(u32::MAX)
 }
 
 /// Забаненный адрес не пускается в новую сессию: i2pd проверяет

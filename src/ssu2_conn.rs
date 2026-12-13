@@ -36,8 +36,8 @@ use tracing::{debug, trace, warn};
 
 use crate::error::{I2PError, Result};
 use crate::ssu2_block::{
-    AddressBlock, Blocks, NewTokenBlock, RouterInfoBlock, Ssu2Block, Ssu2BlockType,
-    Ssu2TerminationReason, TerminationBlock,
+    AddressBlock, Blocks, NewTokenBlock, RouterInfoBlock, SSU2_BLOCK_HEADER_SIZE, Ssu2Block,
+    Ssu2BlockType, Ssu2TerminationReason, TerminationBlock,
 };
 use crate::ssu2_crypto::DataPhaseKeys;
 use crate::ssu2_engine::{
@@ -86,6 +86,13 @@ pub struct ConnParams {
     pub relay_tag_requested: bool,
     /// Наш `RouterInfo` для `SessionConfirmed` (значимо только у инициатора).
     pub local_router_info: Vec<u8>,
+    /// Блоки, которые инициатор добавит в `SessionConfirmed` после `RouterInfo`.
+    ///
+    /// i2pd шлёт только `RouterInfo` + `Padding` (`SSU2Session.cpp:1172-1186`),
+    /// поэтому в бою всегда пусто. Шов для тестов и фаззинга: ответчик обязан
+    /// обработать такой хвост (`HandlePayload` на остатке payload'а, `:1455`)
+    /// и отвергнуть сессию при `m_IsInvalidMessage`.
+    pub session_confirmed_extras: Vec<u8>,
     /// Роутер в тестовом режиме.
     pub testing: bool,
     /// `m_Server.IsSyncClockFromPeers()`.
@@ -163,6 +170,15 @@ pub struct ConnReport {
     pub quick_ack_pending: bool,
     /// Отчёт data-слоя, если входящий пакет оказался data-пакетом.
     pub data: Option<RecvReport>,
+    /// Блоки payload'а `SessionConfirmed` после `RouterInfo` (ответчик).
+    ///
+    /// i2pd обрабатывает их через `HandlePayload` **до** `Established ()`
+    /// (`SSU2Session.cpp:1455`); `RecvReport::invalid_message` — повод
+    /// забанить адрес (если адрес собеседника опубликован) и отказать в
+    /// сессии (`SSU2Session.cpp:1459-1465`). При непустом отчёте с
+    /// `invalid_message` сессия не устанавливается (`established == false`,
+    /// `quick_ack_pending == false`).
+    pub confirmed_extras: Option<RecvReport>,
 }
 
 impl ConnReport {
@@ -923,6 +939,9 @@ impl Ssu2Connection {
         let params = SessionConfirmedParams {
             dest_conn_id: self.dest_conn_id,
             router_info: &self.params.local_router_info,
+            // i2pd кладёт в `SessionConfirmed` только `RouterInfo` + `Padding`
+            // (`SSU2Session.cpp:1172-1186`); хвост — шов для тестов.
+            extra_blocks: &self.params.session_confirmed_extras,
             pad_roll: roll_u8(ctx.rng),
             frag_roll: roll_u8(ctx.rng),
         };
@@ -1130,10 +1149,11 @@ impl Ssu2Connection {
             trace!("recv_session_confirmed: fragment stored; waiting for the other");
             return Ok(ConnReport::default());
         };
-        let router_info = extract_router_info(&confirmed.payload)?;
+        let (router_info, extras_offset) = extract_router_info(&confirmed.payload)?;
         debug!(
             static_key = %hex32(&confirmed.static_key),
             router_info_len = router_info.len(),
+            extras_len = confirmed.payload.len().saturating_sub(extras_offset),
             "recv_session_confirmed: SessionConfirmed complete"
         );
         // Проверки `RouterInfo` (i2pd `:1360`: подпись, свежесть, версия, адрес
@@ -1152,18 +1172,47 @@ impl Ssu2Connection {
             ))?
         };
         let mut data = self.data_session(DataSessionRole::Responder, keys, congestion, ctx.now);
-        data.set_state(Ssu2SessionState::Established);
-        // i2pd `:1453`: Established(). `QuickAck` шлёт вызывающий — после
-        // того как задаст intro-ключ инициатора из полученного `RouterInfo`
-        // ([`Self::send_quick_ack`], [`ConnReport::quick_ack_pending`]).
-        self.data = Some(data);
-        self.establish(policy, ctx);
-        debug!("recv_session_confirmed: session established (responder)");
+        // i2pd обрабатывает остаток payload'а ещё в `SessionCreatedSent`
+        // (`HandlePayload (decryptedPayload.data () + riSize + 3, ...)`,
+        // `SSU2Session.cpp:1455`), то есть до `Established ()`. От состояния
+        // зависят `DateTime`/`Termination`/`Path Challenge`.
+        data.set_state(Ssu2SessionState::SessionCreatedSent);
+        let extras = data.apply_blocks(
+            &confirmed.payload[extras_offset..],
+            policy,
+            congestion,
+            ctx.now,
+            u64::from(ctx.now_secs),
+        )?;
+        let invalid = extras.invalid_message;
+        // i2pd `:1459-1465`: невалидный блок в хвосте `SessionConfirmed`
+        // рвёт рукопожатие (а вызывающий банит адрес, если он опубликован).
+        // Состояние остаётся `SessionCreatedSent` — `Established ()` не
+        // зовётся.
+        if invalid {
+            warn!(
+                static_key = %hex32(&confirmed.static_key),
+                "recv_session_confirmed: invalid block after RouterInfo; session rejected"
+            );
+            // data-сессия остаётся в соединении: вызывающему нужно применить
+            // содержимое хвоста (I2NP/`RouterInfo`/`Termination`), как это
+            // делает i2pd до отказа, а затем снять сессию.
+            self.data = Some(data);
+        } else {
+            data.set_state(Ssu2SessionState::Established);
+            self.data = Some(data);
+            // i2pd `:1453`: Established(). `QuickAck` шлёт вызывающий — после
+            // того как задаст intro-ключ инициатора из полученного `RouterInfo`
+            // ([`Self::send_quick_ack`], [`ConnReport::quick_ack_pending`]).
+            self.establish(policy, ctx);
+            debug!("recv_session_confirmed: session established (responder)");
+        }
         Ok(ConnReport {
-            established: true,
-            quick_ack_pending: true,
+            established: !invalid,
+            quick_ack_pending: !invalid,
             remote_router_info: Some(router_info),
             remote_static_key: Some(confirmed.static_key),
+            confirmed_extras: Some(extras),
             ..ConnReport::default()
         })
     }
@@ -1245,7 +1294,11 @@ impl Ssu2Connection {
 
 /// Первый блок `RouterInfo` из payload'а `SessionConfirmed`
 /// (i2pd `ProcessSessionConfirmed`, `:1339`).
-fn extract_router_info(payload: &[u8]) -> Result<Vec<u8>> {
+///
+/// Возвращает «сырой» `RouterInfo` (с распаковкой gzip, как `ExtractRouterInfo`,
+/// `SSU2Session.cpp:3290`) и смещение, с которого начинается остаток payload'а:
+/// его i2pd отдаёт в `HandlePayload` (`:1455`).
+fn extract_router_info(payload: &[u8]) -> Result<(Vec<u8>, usize)> {
     let first = Blocks::new(payload)
         .next()
         .ok_or(I2PError::Malformed("ssu2: empty SessionConfirmed payload"))??;
@@ -1254,10 +1307,11 @@ fn extract_router_info(payload: &[u8]) -> Result<Vec<u8>> {
             "ssu2: SessionConfirmed first block is not RouterInfo",
         ));
     }
+    let offset = SSU2_BLOCK_HEADER_SIZE + first.body.len();
     let block: RouterInfoBlock = first.parse()?;
     // `body()` снимает флаги/`frag` и распаковывает gzip — как
     // `ExtractRouterInfo` в i2pd (`SSU2Session.cpp:3290`).
-    Ok(block.body()?.into_owned())
+    Ok((block.body()?.into_owned(), offset))
 }
 
 /// Младший байт броска генератора.

@@ -11,7 +11,9 @@ use uu_i2p::{
     crypto::I2PX25519Keys,
     i2np::I2npMessageType,
     i2np_message::I2npMessage,
-    ssu2_block::{AddressBlock, RouterInfoBlock, Ssu2Block, Ssu2TerminationReason},
+    ssu2_block::{
+        AddressBlock, RouterInfoBlock, Ssu2Block, Ssu2BlockType, Ssu2TerminationReason, write_block,
+    },
     ssu2_conn::{
         ConnContext, ConnParams, ConnReport, HandshakeRole, ResponderEnv, Ssu2Connection,
         peek_dest_conn_id, peek_long_header_ids,
@@ -94,6 +96,7 @@ fn alice_params(local_router_info: Vec<u8>) -> ConnParams {
         max_payload: MAX_PAYLOAD,
         relay_tag_requested: false,
         local_router_info,
+        session_confirmed_extras: Vec::new(),
         testing: false,
         sync_clock_from_peers: false,
     }
@@ -109,6 +112,7 @@ fn bob_params() -> ConnParams {
         max_payload: MAX_PAYLOAD,
         relay_tag_requested: false,
         local_router_info: Vec::new(),
+        session_confirmed_extras: Vec::new(),
         testing: false,
         sync_clock_from_peers: false,
     }
@@ -124,14 +128,22 @@ struct World {
 
 impl World {
     fn new(alice_ri: Vec<u8>) -> Self {
+        Self::with_extras(alice_ri, Vec::new())
+    }
+
+    /// Как [`Self::new`], но инициатор кладёт в `SessionConfirmed` хвост после
+    /// `RouterInfo` (i2pd так не делает — шов для проверки ответчика).
+    fn with_extras(alice_ri: Vec<u8>, extras: Vec<u8>) -> Self {
         let config = HandshakeConfig::default();
         let bob_static = I2PX25519Keys::generate();
         let alice_static = I2PX25519Keys::generate();
         let alice =
             InitiatorHandshake::new(alice_static, *bob_static.public_key(), BOB_INTRO, config);
         let bob = ResponderHandshake::new(bob_static, BOB_INTRO, config);
+        let mut alice_params = alice_params(alice_ri);
+        alice_params.session_confirmed_extras = extras;
         Self {
-            alice: Ssu2Connection::initiator(alice_params(alice_ri), alice, ALICE_ID, BOB_ID),
+            alice: Ssu2Connection::initiator(alice_params, alice, ALICE_ID, BOB_ID),
             bob: Ssu2Connection::responder(bob_params(), bob, BOB_ID, ALICE_ID),
             rng_a: Rng::new(0xA1),
             rng_b: Rng::new(0xB2),
@@ -355,7 +367,52 @@ fn fragmented_session_confirmed_establishes_on_second_fragment() {
     assert_eq!(report.remote_router_info.expect("RouterInfo").len(), 2000);
 }
 
-// ---- токены -------------------------------------------------------------
+#[test]
+fn invalid_block_after_router_info_rejects_session() {
+    // i2pd `HandlePayload` на остатке `SessionConfirmed` (`:1455`) ставит
+    // `m_IsInvalidMessage` на I2NP-блок короче 9 байт (`:1848-1856`), после
+    // чего рукопожатие отвергается (`:1459-1465`).
+    let mut extras = Vec::new();
+    write_block(&mut extras, Ssu2BlockType::I2npMessage, &[0u8; 8]).expect("block");
+    let mut w = World::with_extras(vec![0xAB; RI_LEN], extras);
+    let mut created = w.through_session_created(base_time());
+    let confirmed = w.alice_recv(base_time() + ms(40), &mut created, 0);
+
+    let mut first = confirmed.packets[0].clone();
+    let report = w.bob_recv(base_time() + ms(50), &mut first, TOKEN);
+    assert!(!report.established, "невалидный хвост рвёт рукопожатие");
+    assert!(!report.quick_ack_pending, "QuickAck не шлётся");
+    assert_eq!(
+        w.bob.state(),
+        Ssu2SessionState::SessionCreatedSent,
+        "Established () не зовётся"
+    );
+    let extras = report.confirmed_extras.expect("отчёт по хвосту");
+    assert!(extras.invalid_message);
+    assert!(extras.i2np.is_empty(), "невалидный I2NP не доставляется");
+    assert_eq!(report.remote_router_info.expect("RouterInfo").len(), RI_LEN);
+}
+
+#[test]
+fn valid_block_after_router_info_is_processed_and_session_establishes() {
+    // `DateTime` в `SessionCreatedSent` i2pd обрабатывает (ветка `default`
+    // `HandleDateTime`, `:2050`) и сессию не рвёт.
+    let mut extras = Vec::new();
+    let now = u32::try_from(base_time().as_secs()).expect("secs");
+    write_block(&mut extras, Ssu2BlockType::DateTime, &now.to_be_bytes()).expect("block");
+    let mut w = World::with_extras(vec![0xAB; RI_LEN], extras);
+    let mut created = w.through_session_created(base_time());
+    let confirmed = w.alice_recv(base_time() + ms(40), &mut created, 0);
+
+    let mut first = confirmed.packets[0].clone();
+    let report = w.bob_recv(base_time() + ms(50), &mut first, TOKEN);
+    assert!(report.established);
+    assert!(report.quick_ack_pending);
+    assert_eq!(w.bob.state(), Ssu2SessionState::Established);
+    let extras = report.confirmed_extras.expect("отчёт по хвосту");
+    assert!(!extras.invalid_message);
+    assert_eq!(extras.datetime, Some(DateTimeAction::Ignore));
+}
 
 #[test]
 fn retry_from_session_request_sent_updates_token_and_resends() {

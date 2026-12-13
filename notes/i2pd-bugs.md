@@ -1554,6 +1554,77 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   Проверка — `tests/config.rs::yggdrasil_address_is_published_as_ntcp2_mesh`
   (порт mesh-адреса равен порту NTCP2-endpoint'а).
 
+## 35. SSU2: `handshakeState` не включает `SessionCreatedSent` — I2NP/fragments принимаются в `SessionConfirmed` (категория: логика / лояльность парсера)
+
+- Файл: `libi2pd/SSU2Session.cpp`, `SSU2Session::HandlePayload`
+  (`:1809-1812`).
+- Что не так: комментарий говорит «I2NP and fragment blocks are not
+  valid in handshake messages, reject them in those states», но
+  `handshakeState` вычисляется как `m_State != Established && (Token
+  RequestReceived || SessionRequestReceived || SessionCreatedReceived)`.
+  Состояния `SessionCreatedSent` — в котором принимается
+  `SessionConfirmed` — в списке нет. Поэтому в хвосте
+  `SessionConfirmed` (`ProcessSessionConfirmed` зовёт `HandlePayload` на
+  остатке payload'а, `:1455`) I2NP-блоки и фрагменты **не** отсекаются
+  как «unexpected», а обрабатываются: `HandleI2NPMsg` / сборка
+  фрагментов.
+- Триггер: собеседник кладёт в `SessionConfirmed` после `RouterInfo`
+  блок `I2NPMessage`/`FirstFragment` (i2pd сам так не делает,
+  `SendSessionConfirmed` шлёт только RI + `Padding`, `:1172-1186`).
+- Последствие: рукопожатие — единственная точка, где невалидный
+  I2NP-блок приводит к бану; при этом валидный I2NP-блок в этом же
+  пакете доставляется роутеру до `Established()`, хотя в остальных
+  handshake-состояниях такие блоки игнорируются. Также фрагменты
+  собираются до установки data-ключей.
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+- Наш код: поведение повторено — `recv_session_confirmed` обрабатывает
+  хвост через `Ssu2DataSession::apply_blocks` в состоянии
+  `SessionCreatedSent`, I2NP/фрагменты доходят до пула
+  (`tests/ssu2_conn.rs::valid_block_after_router_info_is_processed_and_session_establishes`,
+  фаззер `Ssu2Accept`).
+
+## 36. SSU2: `m_IsInvalidMessage` в data-фазе выставляется и никогда не проверяется (категория: логика)
+
+- Файл: `libi2pd/SSU2Session.cpp`; запись — `:1852`, `:1859`,
+  `:2231`, `:2238`, `:2291`, единственное чтение — `:1461`.
+- Что не так: флаг получает значение при неверном размере
+  I2NP/`FirstFragment`/`FollowOnFragment`, но читается только в
+  `ProcessSessionConfirmed`. В установленной сессии `HandlePayload`
+  флаг выставляет и идёт дальше; сброса флага в `Established()` тоже
+  нет.
+- Триггер: data-пакет с блоком `I2NPMessage` короче 9 байт (или
+  фрагментом не по размеру) уже после установки сессии.
+- Последствие: невалидный блок молча игнорируется, сессия живёт,
+  адрес не банится; флаг остаётся `true` до конца сессии (на поведение
+  не влияет, но и смысла не несёт).
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+- Наш код: `apply_data_report` при `invalid_message` пишет `warn!` и
+  продолжает — как i2pd после установки; при хвосте
+  `SessionConfirmed` `apply_report` банит и снимает сессию, как `:1459-1465`.
+
+## 37. SSU2: `Termination` в хвосте `SessionConfirmed` — `Done()` срабатывает после `Established()` (категория: логика / порядок)
+
+- Файл: `libi2pd/SSU2Session.cpp`; `HandlePayload` → `eSSU2BlkTermination`
+  (`:1889-1904`), `ProcessSessionConfirmed` (`:1455-1467`), `Done`
+  (`:374-377`), `Established` (`:348-372`), `Terminate` (`:279-345`).
+- Что не так: в состоянии `SessionCreatedSent` ветка `Termination`
+  вызывает `Done()`, а тот лишь `post`-ит `Terminate` в io_service.
+  Управление возвращается в `ProcessSessionConfirmed`, где
+  `m_IsInvalidMessage == false`, поэтому вызывается `Established()`:
+  сессия становится `Establish`-ed, `SendQueue()`, `PeerConnected()`,
+  `m_OnEstablished`, и только после этого отложенный `Terminate` её
+  снимает. `Terminate` при этом не отправляет `Termination` в ответ.
+- Триггер: злонамеренный `SessionConfirmed` с блоком `Termination`
+  после `RouterInfo`.
+- Последствие: роутер на мгновение сообщает наверх о «подключении» и
+  сразу — об отключении; профиль собеседника может получить
+  `StanSession` с нулевой длительностью (в `eRouterStatusStan`). Наш пул
+  в этом случае снимает сессию сразу (`apply_data_report` →
+  `TerminationAction::CloseNow`) и `Established` не зовёт — сознательное
+  расхождение: повторять гонку `Done`/`Established` бессмысленно, а
+  наблюдаемое состояние (сессия не живёт) совпадает.
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+
 ## Шаблон новой записи
 
 ```markdown

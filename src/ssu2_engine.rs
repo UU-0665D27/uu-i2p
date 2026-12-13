@@ -665,6 +665,41 @@ impl Ssu2DataSession {
         Ok(report)
     }
 
+    /// Обрабатывает блоки готового payload'а, минуя разбор data-пакета.
+    ///
+    /// i2pd после блока `RouterInfo` в `SessionConfirmed` зовёт `HandlePayload`
+    /// на остатке расшифрованного payload'а (`SSU2Session.cpp:1455`): номер
+    /// пакета и флаги к этому моменту уже обработал handshake, поэтому
+    /// [`ssu2_recv::process_data`] (вместе с [`ReceiveState`]) не
+    /// применяется.
+    ///
+    /// # Errors
+    ///
+    /// Как у [`Self::apply_event`].
+    pub fn apply_blocks<P: Ssu2Policy, C: Ssu2CongestionPolicy>(
+        &mut self,
+        payload: &[u8],
+        policy: &P,
+        congestion: &C,
+        now: Duration,
+        now_secs: u64,
+    ) -> crate::Result<RecvReport> {
+        let mut collector = Collector::default();
+        let result = ssu2_recv::handle_payload(payload, &mut collector);
+        let mut report = RecvReport {
+            data_received: result.data_received,
+            invalid_message: result.invalid_message,
+            ..RecvReport::default()
+        };
+        if result.invalid_message {
+            warn!("apply_blocks: invalid message in payload");
+        }
+        for event in collector.events {
+            self.apply_event(event, policy, congestion, now, now_secs, &mut report)?;
+        }
+        Ok(report)
+    }
+
     /// Применяет одно событие блока к состоянию сессии.
     ///
     /// # Errors

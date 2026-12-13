@@ -281,6 +281,7 @@ fn confirmed_params(router_info: &[u8]) -> SessionConfirmedParams<'_> {
     SessionConfirmedParams {
         dest_conn_id: BOB_ID,
         router_info,
+        extra_blocks: &[],
         pad_roll: 0xFF,
         frag_roll: 0,
     }

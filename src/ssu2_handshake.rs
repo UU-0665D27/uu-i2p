@@ -169,6 +169,13 @@ pub struct SessionConfirmedParams<'a> {
     pub dest_conn_id: ConnectionId,
     /// `RouterInfo` отправителя (не блок, а «сырой» `RouterInfo`).
     pub router_info: &'a [u8],
+    /// Готовые блоки **после** `RouterInfo` (i2pd в `SendSessionConfirmed`
+    /// кладёт только `RouterInfo` и `Padding`, `SSU2Session.cpp:1172-1186`).
+    ///
+    /// Шов для тестов и фаззинга: ответчик обязан обработать такой хвост
+    /// (`HandlePayload` на остатке payload'а, `SSU2Session.cpp:1455`) и
+    /// отвергнуть сессию при `m_IsInvalidMessage`.
+    pub extra_blocks: &'a [u8],
     /// «Бросок» для выбора размера padding'а.
     pub pad_roll: u8,
     /// «Бросок» для регулировки границы фрагментов (`% 16`).
@@ -543,6 +550,7 @@ impl InitiatorHandshake {
 
         let mut block = Vec::new();
         write_router_info_block(&mut block, params.router_info)?;
+        block.extend_from_slice(params.extra_blocks);
         // i2pd: блок считается влезающим лишь при `size + 5 < len` (строго).
         let (max_used, flags0) = if block.len() < max_single {
             (max_single, CONFIRMED_FLAG_SINGLE)

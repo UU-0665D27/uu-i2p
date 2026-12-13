@@ -106,6 +106,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "Ssu2Accept"
+path = "fuzz_targets/Ssu2Accept.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "Ssu2Block"
 path = "fuzz_targets/Ssu2Block.rs"
 test = false

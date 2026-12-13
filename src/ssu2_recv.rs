@@ -42,7 +42,7 @@ use crate::ssu2_block::Ssu2BlockType;
 use crate::ssu2_header::SSU2_FLAG_IMMEDIATE_ACK_REQUESTED;
 use crate::ssu2_policy::{
     DateTimeAction, DateTimeSession, SSU2_DECAY_INTERVAL, SSU2_MAX_NUM_RECEIVED_I2NP_MSGIDS,
-    SSU2_RECEIVED_I2NP_MSGIDS_CLEANUP_TIMEOUT, Ssu2Policy,
+    SSU2_MAX_PACKET_SIZE, SSU2_RECEIVED_I2NP_MSGIDS_CLEANUP_TIMEOUT, Ssu2Policy,
 };
 use crate::ssu2_session::ReceiveState;
 use std::collections::BTreeMap;
@@ -188,11 +188,28 @@ fn dispatch_block<S: PayloadSink>(
             }
         }
         Some(Ssu2BlockType::FirstFragment) => {
-            sink.on_first_fragment(body);
+            // i2pd `HandleFirstFragment` (`SSU2Session.cpp:2224-2242`):
+            // `len < 9` или не влезает в буфер I2NP — `m_IsInvalidMessage`,
+            // блок не обрабатывается. `m_IsDataReceived` при этом i2pd
+            // всё равно ставит (`:1866`).
+            if body.len() < 9 || body.len() + 9 > i2np_buffer_size(body[0]) {
+                result.invalid_message = true;
+            } else {
+                sink.on_first_fragment(body);
+            }
             result.data_received = true;
         }
         Some(Ssu2BlockType::FollowOnFragment) => {
-            sink.on_follow_on_fragment(body);
+            // i2pd `HandleFollowOnFragment` (`SSU2Session.cpp:2261-2266`):
+            // `len < 5` — тихий возврат, тело больше `SSU2_MAX_PACKET_SIZE`
+            // — `m_IsInvalidMessage`.
+            if body.len() >= 5 {
+                if body.len() - 5 > SSU2_MAX_PACKET_SIZE {
+                    result.invalid_message = true;
+                } else {
+                    sink.on_follow_on_fragment(body);
+                }
+            }
             result.data_received = true;
         }
         Some(Ssu2BlockType::Termination) => {
