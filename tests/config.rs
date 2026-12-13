@@ -697,6 +697,34 @@ mod tests {
     }
 
     #[test]
+    fn ygg_only_router_publishes_only_mesh_address() {
+        // `ntcp2.enabled = false` + mesh: обычный NTCP2-адрес не
+        // публикуется — все `AddNTCP2Address` в i2pd под `if (ntcp2)`
+        // (`RouterContext.cpp:138-215`), а слушатель нужен только как
+        // несущий слой Yggdrasil (`Transports.cpp:222`). Так выглядит
+        // endpoint от `conf::Config::ntcp2_v6_plan` для ygg-only.
+        let (static_key, iv) = ntcp2();
+        let ygg: std::net::Ipv6Addr = "200::1".parse().unwrap();
+        let cfg = RouterConfig::builder()
+            .keys(keys())
+            .ntcp2_keys(static_key, iv)
+            .listen_published("[::]:2827".parse().unwrap(), IpAddr::V6(ygg))
+            .yggdrasil_address(Some(ygg))
+            .build()
+            .unwrap();
+        let ri = cfg.build_router_info(1_700_000_000_000).unwrap();
+        assert_eq!(ri.body().addresses.len(), 1, "только mesh-адрес");
+        let mesh = ri.body().ntcp2_v6_mesh_address().expect("mesh-адрес");
+        assert_eq!(mesh.host, IpAddr::V6(ygg));
+        assert_eq!(mesh.port, 2827);
+        assert!(mesh.published);
+        assert!(ri.body().ntcp2_v4_address().is_none());
+        assert!(ri.body().ntcp2_v6_address().is_none());
+        assert!(ri.body().is_mesh());
+        assert!(!ri.body().is_v6());
+    }
+
+    #[test]
     fn yggdrasil_address_is_not_duplicated() {
         // Если endpoint уже публикует этот ygg-host, отдельной записи
         // нет — как проверка `eNTCP2V6MeshIdx` в `SetSupportsMesh`.

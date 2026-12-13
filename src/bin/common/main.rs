@@ -38,7 +38,7 @@ use std::{
     error::Error as StdError,
     fs,
     io::ErrorKind,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv6Addr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -262,30 +262,10 @@ async fn bind_transport_sockets(
         ntcp2.push((listener, config.advertise_v4(config.ntcp2)));
     }
 
-    let advertise_v6 = config.advertise_v6(config.ntcp2);
-    // `NTCP2.cpp:1831`: v6-acceptor нужен при `SupportsV6 () ||
-    // SupportsMesh ()` и наличии v6-адреса в RI. Наш RI получает
-    // v6-адрес, если он опубликован или если IPv4 выключен
-    // (`RouterContext.cpp:150-180`), плюс отдельный mesh-адрес.
-    let v6_needed =
-        (config.ntcp2.enabled && config.ipv6 && (advertise_v6.is_some() || !config.ipv4))
-            || yggdrasil.is_some();
-    if v6_needed {
-        let port = config.transport_port(config.ntcp2);
-        let bind = match yggdrasil {
-            // ygg-only или `ipv4 = true, ipv6 = false`: acceptor на
-            // самом ygg-адресе (`NTCP2.cpp:1849-1852`).
-            Some(ygg) if !config.ipv6 => SocketAddr::new(IpAddr::V6(ygg), port),
-            // mesh + IPv6: `[::]`, чтобы принимать и clearnet v6, и ygg.
-            Some(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
-            None => SocketAddr::new(
-                config.address6.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
-                port,
-            ),
-        };
-        let listener = net_bind::bind_tcp(bind)?;
+    if let Some(plan) = config.ntcp2_v6_plan(yggdrasil) {
+        let listener = net_bind::bind_tcp(plan.bind)?;
         info!(addr = %listener.local_addr()?, "common: NTCP2 слушает TCP (v6)");
-        ntcp2.push((listener, advertise_v6));
+        ntcp2.push((listener, plan.advertise));
     }
 
     Ok(TransportSockets {

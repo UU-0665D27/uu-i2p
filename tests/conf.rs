@@ -673,6 +673,98 @@ fn yggdrasil_works_without_ntcp2() {
     .expect("mesh без ntcp2");
     assert!(config.yggdrasil);
     assert!(!config.ntcp2.enabled);
+    // Слушатель всё равно есть — но в RI он идёт как ygg-адрес, а не
+    // как обычный v6 (`RouterContext.cpp:138-215`: все `AddNTCP2Address`
+    // под `if (ntcp2)`).
+    let ygg: std::net::Ipv6Addr = "200::1".parse().unwrap();
+    let plan = config.ntcp2_v6_plan(Some(ygg)).expect("mesh-слушатель");
+    assert_eq!(
+        plan.bind,
+        SocketAddr::new(IpAddr::V6(ygg), config.selected_port)
+    );
+    assert_eq!(plan.advertise, Some(IpAddr::V6(ygg)));
+
+    // Без mesh v6-сокет не нужен вовсе.
+    assert_eq!(config.ntcp2_v6_plan(None), None);
+}
+
+#[test]
+fn ntcp2_v6_plan_covers_mesh_and_clearnet() {
+    let ygg: std::net::Ipv6Addr = "200::1".parse().unwrap();
+
+    // Обычный v6 + mesh: один слушатель на `[::]` принимает оба
+    // (`NTCP2.cpp:1849-1852`), в RI идёт обычный v6-адрес, mesh
+    // добавляется отдельно (`RouterContext.cpp:138-215`).
+    let both = Settings::load(
+        "ipv6 = true\naddress6 = 2001:db8::1\n[meshnets]\nyggdrasil = true\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    let plan = both.ntcp2_v6_plan(Some(ygg)).expect("слушатель");
+    assert_eq!(
+        plan.bind,
+        SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            both.selected_port
+        )
+    );
+    assert_eq!(
+        plan.advertise,
+        Some("2001:db8::1".parse::<IpAddr>().unwrap())
+    );
+
+    // Mesh без обычного v6: acceptor на самом ygg-адресе
+    // (`NTCP2.cpp:1849-1852`, ветка `m_YggdrasilAddress && !SupportsV6`).
+    let v4_mesh = Settings::load(
+        "ipv4 = true\nipv6 = false\n[meshnets]\nyggdrasil = true\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    let plan = v4_mesh.ntcp2_v6_plan(Some(ygg)).expect("слушатель");
+    assert_eq!(
+        plan.bind,
+        SocketAddr::new(IpAddr::V6(ygg), v4_mesh.selected_port)
+    );
+    assert_eq!(plan.advertise, Some(IpAddr::V6(ygg)));
+
+    // `ntcp2.published = false` при включённом IPv4: обычного v6-адреса
+    // в RI нет (`if (!ipv4)` не срабатывает), слушатель нужен только
+    // ради mesh.
+    let unpublished = Settings::load(
+        "ipv6 = true\naddress6 = 2001:db8::1\n[ntcp2]\npublished = false\n[meshnets]\nyggdrasil = true\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    let plan = unpublished.ntcp2_v6_plan(Some(ygg)).expect("слушатель");
+    assert_eq!(plan.advertise, Some(IpAddr::V6(ygg)));
+
+    // IPv4 выключен — i2pd добавляет неопубликованный v6 с одними caps.
+    let v6_only = Settings::load(
+        "ipv4 = false\nipv6 = true\naddress6 = 2001:db8::1\n[ntcp2]\npublished = false\n",
+        &[],
+    )
+    .expect("разбор")
+    .resolve()
+    .expect("валидно");
+    let plan = v6_only.ntcp2_v6_plan(None).expect("слушатель");
+    assert_eq!(
+        plan.bind,
+        SocketAddr::new(v6_only.address6.unwrap(), v6_only.selected_port)
+    );
+    assert_eq!(plan.advertise, None);
+
+    // Ни обычного v6, ни mesh — сокет не нужен.
+    let v4_only = Settings::load("ipv4 = true\nipv6 = false\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert_eq!(v4_only.ntcp2_v6_plan(None), None);
 }
 
 #[test]

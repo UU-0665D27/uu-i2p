@@ -784,6 +784,59 @@ impl Config {
     pub const fn allow_reserved_advertise(&self) -> bool {
         !self.reserved_range
     }
+
+    /// План v6-слушателя NTCP2 — `Transports::Start`
+    /// (`Transports.cpp:222`), `NTCP2Server::Start`
+    /// (`NTCP2.cpp:1831-1852`) и `RouterContext::NewRouterInfo`
+    /// (`RouterContext.cpp:138-215`).
+    ///
+    /// `None` — v6-сокет не нужен: обычного v6-адреса нет и mesh
+    /// выключен. Иначе возвращает адрес bind и адрес для RI.
+    ///
+    /// Правила i2pd:
+    ///
+    /// - NTCP2-сервер поднимается при `ntcp2.enabled` **или** mesh
+    ///   (он несёт Yggdrasil);
+    /// - обычный v6-адрес в RI есть, только если транспорт включён и
+    ///   `NewRouterInfo` его добавляет (опубликованный — при
+    ///   `ntcp2.published`, неопубликованный — при выключенном IPv4);
+    /// - без обычного v6 слушатель привязывается к ygg-адресу, с
+    ///   обычным v6 — один слушатель на `[::]` принимает оба.
+    #[must_use]
+    pub fn ntcp2_v6_plan(&self, yggdrasil: Option<Ipv6Addr>) -> Option<Ntcp2V6Plan> {
+        let port = self.transport_port(self.ntcp2);
+        let advertise_v6 = self.advertise_v6(self.ntcp2);
+        let clearnet = self.ntcp2.enabled && self.ipv6 && (advertise_v6.is_some() || !self.ipv4);
+        if !clearnet && yggdrasil.is_none() {
+            return None;
+        }
+        let bind = match yggdrasil {
+            Some(ygg) if !self.ipv6 => SocketAddr::new(IpAddr::V6(ygg), port),
+            Some(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
+            None => SocketAddr::new(
+                self.address6.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+                port,
+            ),
+        };
+        // В RI идёт обычный v6-адрес; если его нет, слушатель — несущий
+        // слой mesh, и публикуется сам ygg-адрес (`if (ygg)`).
+        let advertise = if clearnet {
+            advertise_v6
+        } else {
+            yggdrasil.map(IpAddr::V6)
+        };
+        Some(Ntcp2V6Plan { bind, advertise })
+    }
+}
+
+/// План v6-слушателя NTCP2, см. [`Config::ntcp2_v6_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ntcp2V6Plan {
+    /// Адрес bind v6-acceptor'а.
+    pub bind: SocketAddr,
+    /// Адрес этого endpoint'а в `RouterInfo`; `None` — неопубликованный
+    /// v6 (только caps), `Some` — опубликованный (обычный или mesh).
+    pub advertise: Option<IpAddr>,
 }
 
 /// Проверенная секция транспорта.
