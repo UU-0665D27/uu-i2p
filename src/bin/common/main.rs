@@ -352,7 +352,7 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
     let own_ri = context.own_ri().to_buffer()?;
     info!(ident = %own.to_base64(), "common: собран RouterInfo");
     save_router_info(datadir, &own_ri);
-    let netdb_store = load_netdb(&mut context, datadir, i32::from(config.net_id));
+    let netdb_store = load_netdb(&context, datadir, i32::from(config.net_id));
     reseed_if_needed(&mut context, config, datadir).await?;
 
     // `Tunnels::ManageTunnels` (`Tunnel.cpp:990-1003`): exploratory-пул
@@ -485,15 +485,10 @@ async fn reseed_if_needed(
 /// Свой RI в хранилище не лежит — его отсекает
 /// [`NetDbStore::load_into`]. Сеть без единого RI бесполезна, поэтому
 /// вызывающий следом решает, нужен ли reseed.
-fn load_netdb(context: &mut RouterContext, datadir: &Path, net_id: i32) -> NetDbStore {
+fn load_netdb(context: &RouterContext, datadir: &Path, net_id: i32) -> NetDbStore {
     let own = *context.own_ident_hash();
     let mut store = NetDbStore::new(datadir);
-    let loaded = store.load_into(
-        context.netdb_mut(),
-        &own,
-        uu_i2p::timestamp::now_ms(),
-        net_id,
-    );
+    let loaded = store.load_into(context.netdb(), &own, uu_i2p::timestamp::now_ms(), net_id);
     info!(
         loaded = loaded.routers.len(),
         rejected = loaded.rejected,

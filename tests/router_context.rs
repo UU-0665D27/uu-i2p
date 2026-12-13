@@ -103,7 +103,7 @@ fn signed_lease_set2_store(expires_in: u16) -> (IdentHash, DatabaseStore) {
 /// Timestamp фиксирован: `build_router_info` иначе читает системные
 /// часы, и golden-проверки в других тестах становились бы
 /// нестабильными.
-fn add_ri_to_netdb(ctx: &mut RouterContext, seed: u8, is_floodfill: bool) -> IdentHash {
+fn add_ri_to_netdb(ctx: &RouterContext, seed: u8, is_floodfill: bool) -> IdentHash {
     let keys = I2PPrivateKeys::generate_default().expect("keys");
     let ntcp2 = I2PX25519Keys::generate();
     let iv = [seed; 16];
@@ -119,7 +119,7 @@ fn add_ri_to_netdb(ctx: &mut RouterContext, seed: u8, is_floodfill: bool) -> Ide
     let ri = cfg.build_router_info(1_700_000_000_000).expect("build ri");
 
     let ident = *ri.ident_hash();
-    ctx.netdb_mut().insert(ri);
+    ctx.netdb().insert(ri);
     ident
 }
 /// Собирает конфиг для теста: `EdDSA` + ECIES-X25519, один
@@ -262,10 +262,10 @@ fn find_router_unknown_returns_none() {
 
 #[test]
 fn find_router_returns_from_netdb_after_insert() {
-    let mut ctx = ctx();
+    let ctx = ctx();
     let ri = foreign_ri(1_700_000_000_000, &[0xAA; 32], [0x11; 16]);
     let ident = *ri.ident_hash();
-    ctx.netdb_mut().insert(ri);
+    ctx.netdb().insert(ri);
 
     let found = ctx.find_router(&ident).unwrap();
     assert_eq!(found.ident_hash(), &ident);
@@ -659,8 +659,8 @@ fn debug_does_not_panic() {
 
 #[test]
 fn lookup_router_info_present_returns_database_store() {
-    let mut ctx = minimal_ctx();
-    let target = add_ri_to_netdb(&mut ctx, 0x11, false);
+    let ctx = minimal_ctx();
+    let target = add_ri_to_netdb(&ctx, 0x11, false);
 
     let lookup = DatabaseLookup::new_router_info(target, *ctx.own_ident_hash(), None, Vec::new());
     let reply = ctx.build_lookup_reply(&lookup).unwrap().expect("reply");
@@ -700,13 +700,13 @@ fn lookup_router_info_missing_returns_search_reply() {
 
 #[test]
 fn lookup_router_info_missing_returns_closest_floodfills() {
-    let mut ctx = minimal_ctx();
+    let ctx = minimal_ctx();
     // Три floodfill'а в netdb.
-    let f1 = add_ri_to_netdb(&mut ctx, 0x11, true);
-    let f2 = add_ri_to_netdb(&mut ctx, 0x22, true);
-    let f3 = add_ri_to_netdb(&mut ctx, 0x33, true);
+    let f1 = add_ri_to_netdb(&ctx, 0x11, true);
+    let f2 = add_ri_to_netdb(&ctx, 0x22, true);
+    let f3 = add_ri_to_netdb(&ctx, 0x33, true);
     // Плюс один не-floodfill — он не должен попасть в SearchReply.
-    let _non_ff = add_ri_to_netdb(&mut ctx, 0x44, false);
+    let _non_ff = add_ri_to_netdb(&ctx, 0x44, false);
 
     let unknown = IdentHash::from_array([0x77u8; 32]);
     let lookup = DatabaseLookup::new_router_info(unknown, *ctx.own_ident_hash(), None, Vec::new());
@@ -731,10 +731,10 @@ fn lookup_router_info_missing_returns_closest_floodfills() {
 
 #[test]
 fn lookup_exploratory_returns_non_floodfills() {
-    let mut ctx = minimal_floodfill_ctx();
-    let _f1 = add_ri_to_netdb(&mut ctx, 0x11, true);
-    let n1 = add_ri_to_netdb(&mut ctx, 0x22, false);
-    let n2 = add_ri_to_netdb(&mut ctx, 0x33, false);
+    let ctx = minimal_floodfill_ctx();
+    let _f1 = add_ri_to_netdb(&ctx, 0x11, true);
+    let n1 = add_ri_to_netdb(&ctx, 0x22, false);
+    let n2 = add_ri_to_netdb(&ctx, 0x33, false);
 
     let target = IdentHash::from_array([0x77u8; 32]);
     let lookup = DatabaseLookup::new_exploratory(target, *ctx.own_ident_hash(), None, Vec::new());
@@ -755,9 +755,9 @@ fn lookup_exploratory_returns_non_floodfills() {
 
 #[test]
 fn lookup_excluded_are_not_in_reply() {
-    let mut ctx = minimal_ctx();
-    let f1 = add_ri_to_netdb(&mut ctx, 0x11, true);
-    let f2 = add_ri_to_netdb(&mut ctx, 0x22, true);
+    let ctx = minimal_ctx();
+    let f1 = add_ri_to_netdb(&ctx, 0x11, true);
+    let f2 = add_ri_to_netdb(&ctx, 0x22, true);
 
     let target = IdentHash::from_array([0x77u8; 32]);
     let lookup = DatabaseLookup::new_router_info(target, *ctx.own_ident_hash(), None, vec![f1]);
@@ -778,14 +778,14 @@ fn lookup_excluded_are_not_in_reply() {
 
 #[test]
 fn lookup_self_is_not_in_reply() {
-    let mut ctx = minimal_ctx();
+    let ctx = minimal_ctx();
 
     // Кладём в netdb три floodfill'а — без своего RI, но в
     // excluded у нас всегда добавляется `own_ident_hash()`,
     // так что даже если бы он там был — не вернулся бы.
-    let _f1 = add_ri_to_netdb(&mut ctx, 0x11, true);
-    let _f2 = add_ri_to_netdb(&mut ctx, 0x22, true);
-    let _f3 = add_ri_to_netdb(&mut ctx, 0x33, true);
+    let _f1 = add_ri_to_netdb(&ctx, 0x11, true);
+    let _f2 = add_ri_to_netdb(&ctx, 0x22, true);
+    let _f3 = add_ri_to_netdb(&ctx, 0x33, true);
 
     let target = IdentHash::from_array([0x77u8; 32]);
     let lookup = DatabaseLookup::new_router_info(target, *ctx.own_ident_hash(), None, Vec::new());
@@ -814,7 +814,7 @@ fn process_lookup_bad_payload_fails() {
 #[test]
 fn process_lookup_roundtrip_via_wire() {
     let mut ctx = minimal_ctx();
-    let target = add_ri_to_netdb(&mut ctx, 0x11, false);
+    let target = add_ri_to_netdb(&ctx, 0x11, false);
 
     // Собираем входящий DatabaseLookup, сериализуем, разбираем.
     let lookup = DatabaseLookup::new_router_info(target, *ctx.own_ident_hash(), None, Vec::new());
@@ -876,7 +876,7 @@ fn tick_empty_no_floodfills_yields_nothing() {
 #[test]
 fn tick_asks_closest_floodfill() {
     let mut ctx = minimal_ctx();
-    let ff = add_ri_to_netdb(&mut ctx, 0x11, true);
+    let ff = add_ri_to_netdb(&ctx, 0x11, true);
     let target = ident(0xAA);
 
     let _ = ctx.request_router(target, 1_000);
@@ -909,7 +909,7 @@ fn tick_does_not_ask_self() {
 #[test]
 fn database_store_completes_pending_lookup() {
     let mut ctx = minimal_ctx();
-    let target = add_ri_to_netdb(&mut ctx, 0x11, false);
+    let target = add_ri_to_netdb(&ctx, 0x11, false);
 
     // Регистрируем запрос на этот же RI.
     let _ = ctx.request_router(target, 1_000);
@@ -1605,14 +1605,14 @@ fn expected_flood_targets(
 
 #[test]
 fn flood_targets_are_closest_floodfills() {
-    let mut ctx = minimal_floodfill_ctx();
+    let ctx = minimal_floodfill_ctx();
     let ids = [
-        add_ri_to_netdb(&mut ctx, 0x11, true),
-        add_ri_to_netdb(&mut ctx, 0x22, true),
-        add_ri_to_netdb(&mut ctx, 0x33, true),
-        add_ri_to_netdb(&mut ctx, 0x44, true),
+        add_ri_to_netdb(&ctx, 0x11, true),
+        add_ri_to_netdb(&ctx, 0x22, true),
+        add_ri_to_netdb(&ctx, 0x33, true),
+        add_ri_to_netdb(&ctx, 0x44, true),
     ];
-    let non_floodfill = add_ri_to_netdb(&mut ctx, 0x55, false);
+    let non_floodfill = add_ri_to_netdb(&ctx, 0x55, false);
     let key = IdentHash::from_array([0x77u8; 32]);
 
     let targets = ctx.database_store_flood_targets_at(&key, StoreType::RouterInfo, FLOOD_NOON_TS);
@@ -1652,9 +1652,9 @@ fn flood_targets_empty_without_floodfills() {
 
 #[test]
 fn flood_targets_use_current_day_routing_key() {
-    let mut ctx = minimal_floodfill_ctx();
+    let ctx = minimal_floodfill_ctx();
     let ids: Vec<IdentHash> = (1..=6)
-        .map(|seed| add_ri_to_netdb(&mut ctx, seed, true))
+        .map(|seed| add_ri_to_netdb(&ctx, seed, true))
         .collect();
     let key = IdentHash::from_array([0x77u8; 32]);
 
@@ -1672,7 +1672,7 @@ fn flood_targets_use_current_day_routing_key() {
 /// Идентификаторы RI случайны, поэтому без такого условия тест на
 /// «плюс два на завтра» иногда проверял бы только отсутствие дублей.
 fn add_floodfills_until_next_day(
-    ctx: &mut RouterContext,
+    ctx: &RouterContext,
     key: &IdentHash,
     store_type: StoreType,
     now_s: u64,
@@ -1693,9 +1693,9 @@ fn add_floodfills_until_next_day(
 
 #[test]
 fn flood_targets_add_next_day_for_router_info_before_midnight() {
-    let mut ctx = minimal_floodfill_ctx();
+    let ctx = minimal_floodfill_ctx();
     let key = IdentHash::from_array([0x77u8; 32]);
-    let ids = add_floodfills_until_next_day(&mut ctx, &key, StoreType::RouterInfo, FLOOD_23_30_TS);
+    let ids = add_floodfills_until_next_day(&ctx, &key, StoreType::RouterInfo, FLOOD_23_30_TS);
 
     let targets = ctx.database_store_flood_targets_at(&key, StoreType::RouterInfo, FLOOD_23_30_TS);
     let expected = expected_flood_targets(
@@ -1717,9 +1717,9 @@ fn flood_targets_add_next_day_for_router_info_before_midnight() {
 
 #[test]
 fn flood_targets_skip_next_day_for_leaseset_at_30_minutes() {
-    let mut ctx = minimal_floodfill_ctx();
+    let ctx = minimal_floodfill_ctx();
     let ids: Vec<IdentHash> = (1..=8)
-        .map(|seed| add_ri_to_netdb(&mut ctx, seed, true))
+        .map(|seed| add_ri_to_netdb(&ctx, seed, true))
         .collect();
     let key = IdentHash::from_array([0x77u8; 32]);
 
@@ -1738,9 +1738,9 @@ fn flood_targets_skip_next_day_for_leaseset_at_30_minutes() {
 
 #[test]
 fn flood_targets_add_next_day_for_leaseset_at_5_minutes() {
-    let mut ctx = minimal_floodfill_ctx();
+    let ctx = minimal_floodfill_ctx();
     let key = IdentHash::from_array([0x77u8; 32]);
-    let ids = add_floodfills_until_next_day(&mut ctx, &key, StoreType::LeaseSet2, FLOOD_23_55_TS);
+    let ids = add_floodfills_until_next_day(&ctx, &key, StoreType::LeaseSet2, FLOOD_23_55_TS);
 
     let targets = ctx.database_store_flood_targets_at(&key, StoreType::LeaseSet2, FLOOD_23_55_TS);
     let expected = expected_flood_targets(
@@ -1899,7 +1899,7 @@ fn foreign_ssu2_ri(caps: &[u8]) -> FullRouterInfo {
 #[test]
 fn exploratory_pool_allows_medium_congestion() {
     let mut exploratory = published_ssu2_ctx();
-    exploratory.netdb_mut().insert(foreign_ssu2_ri(b"PD"));
+    exploratory.netdb().insert(foreign_ssu2_ri(b"PD"));
     let mut config = TunnelPoolConfig::new(1, 1, 1, 1, 0, 0);
     config.set_exploratory(true);
     exploratory.enable_tunnel_pool(config);
@@ -1907,7 +1907,7 @@ fn exploratory_pool_allows_medium_congestion() {
     assert_eq!(built.builds.len(), 1, "exploratory-пул должен взять D-хоп");
 
     let mut client = published_ssu2_ctx();
-    client.netdb_mut().insert(foreign_ssu2_ri(b"PD"));
+    client.netdb().insert(foreign_ssu2_ri(b"PD"));
     client.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
     let skipped = client.manage_tunnels(1_700_000_000, 1_700_000_000_000);
     assert!(
@@ -1922,7 +1922,7 @@ fn exploratory_pool_allows_medium_congestion() {
 fn manage_tunnels_builds_inbound_from_netdb() {
     let mut ctx = published_ssu2_ctx();
     for _ in 0..4 {
-        ctx.netdb_mut().insert(foreign_published_ri());
+        ctx.netdb().insert(foreign_published_ri());
     }
     ctx.enable_tunnel_pool(TunnelPoolConfig::new(2, 2, 1, 1, 0, 0));
 
@@ -2063,7 +2063,7 @@ fn tunnel_build_reply_updates_hop_profiles() {
     let mut hops_state = Vec::new();
     for _ in 0..2 {
         let (ri, hop) = foreign_hop();
-        ctx.netdb_mut().insert(ri);
+        ctx.netdb().insert(ri);
         hops_state.push(hop);
     }
     ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
@@ -2112,7 +2112,7 @@ fn manage_tunnels_wraps_and_accepts_tunnel_test() {
     let mut hops_state = Vec::new();
     for _ in 0..4 {
         let (ri, hop) = foreign_hop();
-        ctx.netdb_mut().insert(ri);
+        ctx.netdb().insert(ri);
         hops_state.push(hop);
     }
     ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
@@ -2357,7 +2357,7 @@ fn manage_lease_sets_publishes_through_own_outbound() {
     let mut hops_state = Vec::new();
     for _ in 0..4 {
         let (ri, hop) = foreign_hop();
-        ctx.netdb_mut().insert(ri);
+        ctx.netdb().insert(ri);
         hops_state.push(hop);
     }
     ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
@@ -2372,7 +2372,7 @@ fn manage_lease_sets_publishes_through_own_outbound() {
     establish_in_context(&mut ctx, &mut hops_state, &outbound.builds[0], now_s + 20);
     // Флудфилл кладём в netDb только после установления туннелей: иначе
     // выбор хопа может взять его, а `TestHop` у флудфилла нет.
-    ctx.netdb_mut().insert(floodfill_ri);
+    ctx.netdb().insert(floodfill_ri);
     let outbound_key = outbound.builds[0].key;
     let inbound_key = inbound.builds[0].key;
     let inbound_lease = ctx
@@ -2483,7 +2483,7 @@ fn request_lease_set_sends_ecies_lookup_and_completes_on_tag_reply() {
     let mut hops_state = Vec::new();
     for _ in 0..4 {
         let (ri, hop) = foreign_hop();
-        ctx.netdb_mut().insert(ri);
+        ctx.netdb().insert(ri);
         hops_state.push(hop);
     }
     ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
@@ -2491,7 +2491,7 @@ fn request_lease_set_sends_ecies_lookup_and_completes_on_tag_reply() {
     establish_in_context(&mut ctx, &mut hops_state, &inbound.builds[0], start_s);
     let outbound = ctx.manage_tunnels(start_s + 20, (start_s + 20) * 1000);
     establish_in_context(&mut ctx, &mut hops_state, &outbound.builds[0], start_s + 20);
-    ctx.netdb_mut().insert(floodfill_ri);
+    ctx.netdb().insert(floodfill_ri);
     let outbound_key = outbound.builds[0].key;
     let inbound_key = inbound.builds[0].key;
     let inbound_lease = ctx
@@ -2657,7 +2657,7 @@ fn lease_set_lookup_picks_floodfill_by_routing_key() {
     let mut hops_state = Vec::new();
     for _ in 0..4 {
         let (ri, hop) = foreign_hop();
-        ctx.netdb_mut().insert(ri);
+        ctx.netdb().insert(ri);
         hops_state.push(hop);
     }
     ctx.enable_tunnel_pool(TunnelPoolConfig::new(1, 1, 1, 1, 0, 0));
@@ -2665,8 +2665,8 @@ fn lease_set_lookup_picks_floodfill_by_routing_key() {
     establish_in_context(&mut ctx, &mut hops_state, &inbound.builds[0], start_s);
     let outbound = ctx.manage_tunnels(start_s + 20, (start_s + 20) * 1000);
     establish_in_context(&mut ctx, &mut hops_state, &outbound.builds[0], start_s + 20);
-    ctx.netdb_mut().insert(first_ri);
-    ctx.netdb_mut().insert(second_ri);
+    ctx.netdb().insert(first_ri);
+    ctx.netdb().insert(second_ri);
 
     let outbound_key = outbound.builds[0].key;
     let inbound_key = inbound.builds[0].key;

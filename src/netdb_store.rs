@@ -242,7 +242,7 @@ impl Store {
     /// оставшийся от старого запуска) не подхватываем.
     pub fn load_into(
         &mut self,
-        netdb: &mut NetDb,
+        netdb: &NetDb,
         own: &IdentHash,
         now_ms: u64,
         net_id: i32,

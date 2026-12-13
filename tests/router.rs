@@ -448,10 +448,10 @@ fn foreign_ri(floodfill: bool) -> (IdentHash, Vec<u8>) {
 }
 
 /// То же, но сразу в netDb; возвращает `IdentHash`.
-fn add_foreign_ri(ctx: &mut RouterContext, floodfill: bool) -> IdentHash {
+fn add_foreign_ri(ctx: &RouterContext, floodfill: bool) -> IdentHash {
     let (ident, ri_bytes) = foreign_ri(floodfill);
     let ri = FullRouterInfo::from_buffer(&ri_bytes).expect("ri");
-    ctx.netdb_mut().insert(ri);
+    ctx.netdb().insert(ri);
     ident
 }
 
@@ -667,8 +667,8 @@ async fn database_store_ack_goes_through_reply_tunnel() {
 #[tokio::test]
 async fn database_lookup_is_answered_when_policy_allows() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let target = add_foreign_ri(&mut ctx, false);
+    let ctx = context(false);
+    let target = add_foreign_ri(&ctx, false);
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
@@ -690,8 +690,8 @@ async fn database_lookup_is_answered_when_policy_allows() {
 async fn database_lookup_is_ignored_off_floodfill() {
     // Политика i2pd по умолчанию: отвечает только флудфилл.
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let target = add_foreign_ri(&mut ctx, false);
+    let ctx = context(false);
+    let target = add_foreign_ri(&ctx, false);
     let router = Router::new(ctx).with_clock(Box::new(clock.clone()));
     let mut router = router;
     let fake = attach_fake(&mut router, Transport::Ssu2);
@@ -709,8 +709,8 @@ async fn database_lookup_is_ignored_off_floodfill() {
 async fn database_lookup_is_answered_by_floodfill() {
     // Тот же путь, но с политикой по умолчанию и caps `f`.
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(true);
-    let target = add_foreign_ri(&mut ctx, false);
+    let ctx = context(true);
+    let target = add_foreign_ri(&ctx, false);
     let mut router = Router::new(ctx).with_clock(Box::new(clock.clone()));
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
@@ -733,8 +733,8 @@ async fn database_lookup_answer_goes_through_reply_tunnel() {
     const REPLY_TUNNEL_ID: u32 = 0x00AA_BBCC;
 
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let target = add_foreign_ri(&mut ctx, false);
+    let ctx = context(false);
+    let target = add_foreign_ri(&ctx, false);
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
@@ -775,8 +775,8 @@ async fn encrypted_database_lookup_reply_is_wrapped_in_garlic() {
     const TAG: u64 = 0x1122_3344_5566_7788;
 
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let target = add_foreign_ri(&mut ctx, false);
+    let ctx = context(false);
+    let target = add_foreign_ri(&ctx, false);
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
@@ -846,8 +846,8 @@ async fn encrypted_database_lookup_reply_is_wrapped_in_garlic() {
 #[tokio::test]
 async fn encrypted_database_lookup_without_tags_is_not_answered() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let target = add_foreign_ri(&mut ctx, false);
+    let ctx = context(false);
+    let target = add_foreign_ri(&ctx, false);
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
@@ -883,8 +883,8 @@ async fn encrypted_database_lookup_without_tags_is_not_answered() {
 #[tokio::test]
 async fn search_reply_makes_router_ask_for_new_routers() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let floodfill = add_foreign_ri(&mut ctx, true);
+    let ctx = context(false);
+    let floodfill = add_foreign_ri(&ctx, true);
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (from, _) = foreign_ri(false);
@@ -933,8 +933,8 @@ fn sent_store(message: &I2npMessage) -> DatabaseStore {
 #[tokio::test]
 async fn own_router_info_is_published_after_initial_interval() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let floodfill = add_foreign_ri(&mut ctx, true);
+    let ctx = context(false);
+    let floodfill = add_foreign_ri(&ctx, true);
     let own = *ctx.own_ident_hash();
     let (mut router, _observer) =
         new_router(ctx, &clock, TestPolicy::publishing(Duration::from_secs(10)));
@@ -966,8 +966,8 @@ async fn own_router_info_is_published_after_initial_interval() {
 #[tokio::test]
 async fn own_router_info_is_not_republished_too_soon() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let floodfill = add_foreign_ri(&mut ctx, true);
+    let ctx = context(false);
+    let floodfill = add_foreign_ri(&ctx, true);
     let (mut router, _observer) = new_router(
         ctx,
         &clock,
@@ -998,8 +998,8 @@ async fn own_router_info_is_not_republished_too_soon() {
 #[tokio::test]
 async fn own_router_info_republish_is_delayed_by_jitter() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let floodfill = add_foreign_ri(&mut ctx, true);
+    let ctx = context(false);
+    let floodfill = add_foreign_ri(&ctx, true);
     let (mut router, _observer) = new_router(
         ctx,
         &clock,
@@ -1033,8 +1033,8 @@ async fn own_router_info_republish_is_delayed_by_jitter() {
 #[tokio::test]
 async fn initial_publish_has_no_jitter() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let _floodfill = add_foreign_ri(&mut ctx, true);
+    let ctx = context(false);
+    let _floodfill = add_foreign_ri(&ctx, true);
     let (mut router, _observer) = new_router(
         ctx,
         &clock,
@@ -1072,7 +1072,7 @@ async fn publish_refreshes_stale_own_router_info_timestamp() {
     // По флудфиллу на каждую публикацию: после отправки адресат попадает
     // в `publish_excluded` до подтверждения `DeliveryStatus`.
     for _ in 0..4 {
-        add_foreign_ri(&mut ctx, true);
+        add_foreign_ri(&ctx, true);
     }
     let (mut router, _observer) =
         new_router(ctx, &clock, TestPolicy::publishing(Duration::from_secs(10)));
@@ -1112,9 +1112,9 @@ async fn publish_refreshes_stale_own_router_info_timestamp() {
 #[tokio::test]
 async fn unconfirmed_publish_is_resent_to_another_floodfill() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let first = add_foreign_ri(&mut ctx, true);
-    let second = add_foreign_ri(&mut ctx, true);
+    let ctx = context(false);
+    let first = add_foreign_ri(&ctx, true);
+    let second = add_foreign_ri(&ctx, true);
     let (mut router, _observer) = new_router(
         ctx,
         &clock,
@@ -1150,11 +1150,11 @@ async fn unconfirmed_publish_is_resent_to_another_floodfill() {
 #[tokio::test]
 async fn delivery_status_with_foreign_token_does_not_confirm_publish() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let floodfill = add_foreign_ri(&mut ctx, true);
+    let ctx = context(false);
+    let floodfill = add_foreign_ri(&ctx, true);
     // Нужен второй флудфилл: после таймаута повтор уходит ему, а не
     // «некому» (первый уже в m_PublishExcluded).
-    add_foreign_ri(&mut ctx, true);
+    add_foreign_ri(&ctx, true);
     let (mut router, _observer) = new_router(
         ctx,
         &clock,
@@ -1186,9 +1186,9 @@ async fn delivery_status_with_foreign_token_does_not_confirm_publish() {
 #[tokio::test]
 async fn publish_excluded_list_is_cleared_after_max_attempts() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
+    let ctx = context(false);
     for _ in 0..=RI_PUBLISH_MAX_EXCLUDED + 1 {
-        add_foreign_ri(&mut ctx, true);
+        add_foreign_ri(&ctx, true);
     }
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::publishing(Duration::ZERO));
     let fake = attach_fake(&mut router, Transport::Ssu2);
@@ -1525,7 +1525,7 @@ async fn garlic_clove_delivery_status_confirms_publish() {
 
     let clock = FakeClock::new(NOW_MS);
     let mut ctx = context(false);
-    let floodfill = add_foreign_ri(&mut ctx, true);
+    let floodfill = add_foreign_ri(&ctx, true);
     let router_static = *ctx.ecies().local_static_public();
     let alice_static = I2PX25519Keys::generate();
     let mut alice = EciesGarlicDestination::new(alice_static);
@@ -1584,8 +1584,8 @@ async fn garlic_clove_delivery_status_confirms_publish() {
 #[tokio::test]
 async fn router_garlic_answers_inner_database_lookup() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let target = add_foreign_ri(&mut ctx, false);
+    let ctx = context(false);
+    let target = add_foreign_ri(&ctx, false);
     let router_pub = array32(
         ctx.config()
             .keys()
@@ -1709,8 +1709,8 @@ fn next_exploratory_interval_halves_for_small_netdb() {
 #[tokio::test]
 async fn exploratory_requests_are_sent_after_interval() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let floodfill = add_foreign_ri(&mut ctx, true);
+    let ctx = context(false);
+    let floodfill = add_foreign_ri(&ctx, true);
     let (mut router, _observer) = new_router(
         ctx,
         &clock,
@@ -1946,10 +1946,10 @@ fn assert_garlic_reply(
 #[tokio::test]
 async fn short_tunnel_build_is_accepted_and_forwarded() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
+    let ctx = context(false);
     // Следующему хопу нужен RI в netDb: `send_to_peer` дозванивается,
     // как i2pd `Transports::SendMessage`.
-    let next = add_foreign_ri(&mut ctx, false);
+    let next = add_foreign_ri(&ctx, false);
     let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
     hop.is_gateway = false; // транзитный хоп: пересылает, не разбирает
     let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
@@ -1973,10 +1973,10 @@ async fn short_tunnel_build_is_accepted_and_forwarded() {
 #[tokio::test]
 async fn short_tunnel_build_endpoint_replies_to_creator() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
+    let ctx = context(false);
     // Создателю нужен RI в netDb — иначе ответ дропнется (i2pd тоже
     // сначала ищет RI, а без него сообщение теряет).
-    let creator = add_foreign_ri(&mut ctx, false);
+    let creator = add_foreign_ri(&ctx, false);
     let hop = our_hop(&ctx, creator, 0x1234, 0x5678, true);
     let (request, keys) = build_request_for_us(&ctx, &hop, 0xBEEF);
     let garlic = keys.garlic.clone().expect("endpoint получает garlic-ключ");
@@ -2008,8 +2008,8 @@ async fn short_tunnel_build_endpoint_replies_to_creator() {
 #[tokio::test]
 async fn incoming_tunnel_builds_are_throttled_per_session() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let next = add_foreign_ri(&mut ctx, false);
+    let ctx = context(false);
+    let next = add_foreign_ri(&ctx, false);
     let peer = IdentHash::from_array([0x01; 32]);
     // 15 сообщений: шесть проходят в первом окне, седьмое
     // отбрасывается, после `Established` окно новое (ещё шесть), а
@@ -2120,8 +2120,8 @@ async fn tick_expires_participating_tunnels() {
 #[tokio::test]
 async fn tunnel_data_is_forwarded_through_participating_tunnel() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
-    let next = add_foreign_ri(&mut ctx, false);
+    let ctx = context(false);
+    let next = add_foreign_ri(&ctx, false);
     let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
     hop.is_gateway = false; // транзитный хоп: пересылает, не разбирает
     let (request, keys) = build_request_for_us(&ctx, &hop, 0xABCD);
@@ -2198,10 +2198,10 @@ async fn transit_forward_with_unknown_next_hop_requests_router_info() {
 #[tokio::test]
 async fn transit_forward_skips_unreachable_next_hop() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
+    let ctx = context(false);
     let ri = peer_ri(970, false);
     let next = *ri.ident_hash();
-    ctx.netdb_mut().insert(ri);
+    ctx.netdb().insert(ri);
     let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
     hop.is_gateway = false;
     let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
@@ -2226,10 +2226,10 @@ async fn transit_forward_skips_unreachable_next_hop() {
 #[tokio::test]
 async fn transit_forward_skips_too_old_next_hop() {
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
+    let ctx = context(false);
     let ri = peer_ri(950, true);
     let next = *ri.ident_hash();
-    ctx.netdb_mut().insert(ri);
+    ctx.netdb().insert(ri);
     let mut hop = our_hop(&ctx, next, 0x1234, 0x5678, false);
     hop.is_gateway = false;
     let (request, _keys) = build_request_for_us(&ctx, &hop, 0xABCD);
@@ -2327,7 +2327,7 @@ async fn router_tick_sends_tunnel_builds() {
         let (ident, bytes) = foreign_ri(false);
         let ri = FullRouterInfo::from_buffer(&bytes).expect("ri");
         assert_eq!(*ri.ident_hash(), ident);
-        ctx.netdb_mut().insert(ri);
+        ctx.netdb().insert(ri);
     }
     ctx.enable_tunnel_pool(TunnelPoolConfig::new(2, 2, 1, 1, 0, 0));
 
@@ -2411,16 +2411,16 @@ async fn outbound_endpoint_delivers_router_and_tunnel() {
     let request_minutes = u32::try_from(NOW_MS / 60_000).expect("minutes");
 
     let clock = FakeClock::new(NOW_MS);
-    let (mut ctx, our_ident, static_keys) = router_static_context();
+    let (ctx, our_ident, static_keys) = router_static_context();
     // Получатель `Router`/`Tunnel`-доставки: его RI нужен, чтобы
     // `send_to_peer` дозвонился (i2pd `Transports::SendMessage`).
     let (peer, peer_bytes) = foreign_ri(false);
-    ctx.netdb_mut()
+    ctx.netdb()
         .insert(FullRouterInfo::from_buffer(&peer_bytes).expect("peer ri"));
     // Этот RI придёт `Local`-доставкой.
     let (stored_ident, stored_bytes) = foreign_ri(false);
     // Создателю туннеля отвечаем garlic-ом: его RI нужен для дозвона.
-    let creator = add_foreign_ri(&mut ctx, false);
+    let creator = add_foreign_ri(&ctx, false);
 
     let (mut router, observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
@@ -2526,7 +2526,7 @@ async fn tick_marks_expired_router_infos_unreachable() {
     // `NetDb::SaveUpdated` (`NetDb.cpp:639-741`): после 10 минут uptime
     // и при >90 роутерах старые RI помечаются недостижимыми.
     let clock = FakeClock::new(NOW_MS);
-    let mut ctx = context(false);
+    let ctx = context(false);
     let stale_ts = NOW_MS - 27 * 60 * 60 * 1000;
     for _ in 0..NETDB_MIN_ROUTERS {
         let keys = I2PPrivateKeys::generate_default().expect("keys");
@@ -2542,7 +2542,7 @@ async fn tick_marks_expired_router_infos_unreachable() {
                 I2PTag::from_array([0x22; 32]),
             ))
             .build();
-        ctx.netdb_mut()
+        ctx.netdb()
             .insert(FullRouterInfo::from_keys(&keys, body).expect("ri"));
     }
 
@@ -2577,7 +2577,7 @@ async fn zombies_threshold_revives_unreachable_router_infos() {
             .zombies(zombies)
             .build()
             .expect("config");
-        let mut ctx = RouterContext::new(config).expect("ctx");
+        let ctx = RouterContext::new(config).expect("ctx");
         // Свежие RI: истекать должны только два помеченных вручную,
         // иначе `total - deleted < 90` само снимало бы флаг
         // (`NetDb.cpp:687`) и тест зависел бы от порядка обхода.
@@ -2598,12 +2598,12 @@ async fn zombies_threshold_revives_unreachable_router_infos() {
                 .build();
             let ri = FullRouterInfo::from_keys(&keys, body).expect("ri");
             idents.push(*ri.ident_hash());
-            ctx.netdb_mut().insert(ri);
+            ctx.netdb().insert(ri);
         }
         let marked = [idents[0], idents[1]];
         for ident in &marked {
             assert!(
-                ctx.netdb_mut()
+                ctx.netdb()
                     .set_unreachable(ident, true, real_now_ms() / 1000)
             );
         }

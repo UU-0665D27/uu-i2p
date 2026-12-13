@@ -106,7 +106,7 @@ mod tests {
     }
 
     fn db_of(ris: Vec<FullRouterInfo>) -> NetDb {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for ri in ris {
             assert!(db.insert(ri));
         }

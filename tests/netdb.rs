@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn insert_and_get() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let ri = make_ri(1, 100, false);
         let h = *ri.ident_hash();
 
@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn insert_same_ri_twice_is_noop() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let ri = make_ri(1, 100, false);
         let h = *ri.ident_hash();
 
@@ -115,7 +115,7 @@ mod tests {
         let ri_new = FullRouterInfo::from_keys(&keys, body_new).unwrap();
         let h = *ri_old.ident_hash();
 
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         assert!(db.insert(ri_old));
         assert!(db.insert(ri_new));
         assert_eq!(db.get(&h).unwrap().body().timestamp, 200);
@@ -130,7 +130,7 @@ mod tests {
         let ri_new = FullRouterInfo::from_keys(&keys, body_new).unwrap();
         let h = *ri_old.ident_hash();
 
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         assert!(db.insert(ri_new));
         assert!(!db.insert(ri_old));
         assert_eq!(db.get(&h).unwrap().body().timestamp, 200);
@@ -144,7 +144,7 @@ mod tests {
         let ri1 = FullRouterInfo::from_keys(&keys, body1).unwrap();
         let ri2 = FullRouterInfo::from_keys(&keys, body2).unwrap();
 
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         assert!(db.insert(ri1));
         assert!(!db.insert(ri2), "equal timestamp must not replace");
     }
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn add_router_info_inserts_reachable() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let ri = make_ri(1, 100, false);
         let h = *ri.ident_hash();
 
@@ -181,7 +181,7 @@ mod tests {
     fn add_router_info_rejects_unreachable_new_entry() {
         // i2pd `NetDb.cpp:315`: новый RI без валидных адресов в netDb не
         // попадает вовсе.
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let ri = make_unreachable_ri(100, false);
         let h = *ri.ident_hash();
 
@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn add_router_info_reports_stale() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let keys = I2PPrivateKeys::generate_default().unwrap();
         let addr = I2PAddress::ntcp2_published(
             "127.0.0.1".parse().unwrap(),
@@ -222,7 +222,7 @@ mod tests {
     fn add_router_info_removes_entry_on_unreachable_update() {
         // i2pd `NetDb.cpp:272-284`: обновление, принёсшее недостижимый
         // RI, удаляет запись целиком.
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let keys = I2PPrivateKeys::generate_default().unwrap();
         let addr = I2PAddress::ntcp2_published(
             "127.0.0.1".parse().unwrap(),
@@ -252,7 +252,7 @@ mod tests {
     fn add_router_info_keeps_entry_when_unreachable_is_older() {
         // i2pd сначала проверяет `IsNewer`, и только потом достижимость:
         // старый недостижимый RI не должен выбивать живую запись.
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let keys = I2PPrivateKeys::generate_default().unwrap();
         let addr = I2PAddress::ntcp2_published(
             "127.0.0.1".parse().unwrap(),
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn add_router_info_updates_reachable_newer() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let keys = I2PPrivateKeys::generate_default().unwrap();
         let addr = I2PAddress::ntcp2_published(
             "127.0.0.1".parse().unwrap(),
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn remove_returns_ri() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let ri = make_ri(1, 100, false);
         let h = *ri.ident_hash();
         db.insert(ri);
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn clear_empties_store() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for s in 0..10 {
             db.insert(make_ri(s, 100, false));
         }
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn floodfills_filters_by_caps() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         db.insert(make_ri(1, 100, true));
         db.insert(make_ri(2, 100, false));
         db.insert(make_ri(3, 100, true));
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn floodfills_empty_when_no_floodfill() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for s in 0..5 {
             db.insert(make_ri(s, 100, false));
         }
@@ -392,7 +392,7 @@ mod tests {
         // Создаём фейковые RI с известными идентичностями — но
         // они генерируются случайно. Значит, проверяем свойство:
         // среди возвращённых `n` расстояние монотонно возрастает.
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for s in 0..20 {
             db.insert(make_ri(s, 100, false));
         }
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn closest_to_zero_returns_empty() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         db.insert(make_ri(1, 100, false));
         let closest = db.closest_to(&ident(0), 0, |_| true);
         assert_eq!(closest.len(), 0);
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn closest_to_more_than_available() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         db.insert(make_ri(1, 100, false));
         db.insert(make_ri(2, 100, false));
         let closest = db.closest_to(&ident(0), 10, |_| true);
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn closest_floodfills_only_floodfills() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for s in 0..10 {
             let is_flood = s % 3 == 0;
             db.insert(make_ri(s, 100, is_flood));
@@ -442,7 +442,7 @@ mod tests {
 
     #[test]
     fn closest_floodfills_excluding_skips_excluded() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for s in 0..10 {
             db.insert(make_ri(s, 100, true));
         }
@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn closest_with_filter() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for s in 0..10 {
             let is_flood = s % 2 == 0;
             db.insert(make_ri(s, 100, is_flood));
@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn retain_removes_by_predicate() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for s in 0..10 {
             db.insert(make_ri(s, u64::from(s) * 100, false));
         }
@@ -500,7 +500,7 @@ mod tests {
 
     #[test]
     fn iter_yields_all() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for s in 0..5 {
             db.insert(make_ri(s, 100, false));
         }
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn iter_entries_match_get() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for s in 0..5 {
             db.insert(make_ri(s, 100, false));
         }
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn closest_routers_skips_unreachable() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         db.insert(make_ri(1, 100, false));
         let bad = make_unreachable_ri(100, false);
         let bad_hash = *bad.ident_hash();
@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn closest_floodfills_skips_unreachable() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         db.insert(make_ri(1, 100, true));
         db.insert(make_unreachable_ri(100, true));
 
@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn accept_all_reachability_keeps_synthetic_ris() {
-        let mut db = NetDb::with_reachability(uu_i2p::AcceptAllReachability);
+        let db = NetDb::with_reachability(uu_i2p::AcceptAllReachability);
         db.insert(make_unreachable_ri(100, true));
         db.insert(make_unreachable_ri(100, false));
 
@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn net_db_for_foreign_network_rejects_default_ris() {
-        let mut db = NetDb::with_net_id(42);
+        let db = NetDb::with_net_id(42);
         db.insert(make_ri(1, 100, true));
         assert_eq!(db.closest_floodfills(&ident(0), 5).len(), 0);
     }
@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn exploratory_selection_returns_only_reachable_non_floodfills() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let wanted_ri = make_ri(1, 100, false);
         let wanted = *wanted_ri.ident_hash();
         db.insert(wanted_ri);
@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn exploratory_selection_sorts_by_daily_routing_key() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         db.insert(make_ri(1, 100, false));
         db.insert(make_ri(2, 100, false));
         db.insert(make_ri(3, 100, false));
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn exploratory_selection_is_cached_until_interval() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let first_ri = make_ri(1, 100, false);
         let first = *first_ri.ident_hash();
         db.insert(first_ri);
@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn exploratory_selection_respects_excluded_and_limit() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let ri_a = make_ri(1, 100, false);
         let ri_b = make_ri(2, 100, false);
         let ri_c = make_ri(3, 100, false);
@@ -710,7 +710,7 @@ mod tests {
     fn exploratory_selection_respects_check_is_real() {
         let now = 1_700_000_000_000u64;
         let now_s = now / 1000;
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let known_ri = make_ri(1, now_s, false);
         let known = *known_ri.ident_hash();
         db.insert(known_ri);
@@ -726,7 +726,7 @@ mod tests {
         assert_eq!(all.len(), 2, "без checkIsReal — все не-флудфиллы");
 
         // Другой netDb, чтобы не попасть в кэш выборки 82 с.
-        let mut strict = NetDb::new();
+        let strict = NetDb::new();
         let known_ri = make_ri(1, now_s, false);
         let known = *known_ri.ident_hash();
         strict.insert(known_ri);
@@ -774,7 +774,7 @@ mod tests {
     fn set_unreachable_syncs_profile() {
         let now = 1_700_000_000_000u64;
         let now_s = now / 1000;
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let ri = make_ri(1, now_s, false);
         let peer = *ri.ident_hash();
         db.insert(ri);
@@ -795,7 +795,7 @@ mod tests {
     fn profile_unreachable_marks_router_info() {
         let now = 1_700_000_000_000u64;
         let now_s = now / 1000;
-        let mut db = db_over_threshold(now);
+        let db = db_over_threshold(now);
         let peer = db.iter().next().map(|(ident, _)| ident).unwrap();
         db.update_profile(&peer, now_s, |profile| {
             profile.set_unreachable(true, now_s);
@@ -824,7 +824,7 @@ mod tests {
     fn stale_profile_unreachable_does_not_mark_router_info() {
         let now = 1_700_000_000_000u64;
         let now_s = now / 1000;
-        let mut db = db_over_threshold(now);
+        let db = db_over_threshold(now);
         let peer = db.iter().next().map(|(ident, _)| ident).unwrap();
         // Пометка старше `PEER_PROFILE_UNREACHABLE_INTERVAL`.
         db.update_profile(&peer, now_s, |profile| {
@@ -849,7 +849,7 @@ mod tests {
     #[test]
     fn delete_obsolete_profiles_keeps_recent() {
         let now_s = 1_700_000_000u64;
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let recent = ident(1);
         let stale = ident(2);
         db.update_profile(&recent, now_s, |_| ());
@@ -898,7 +898,7 @@ mod tests {
     /// `NETDB_MIN_ROUTERS` записей + своя: ровно столько, чтобы
     /// `checkForExpiration` включился (`total > 90`).
     fn db_over_threshold(timestamp: u64) -> NetDb {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         for _ in 0..NETDB_MIN_ROUTERS {
             db.insert(make_ri(0, timestamp, false));
         }
@@ -929,7 +929,7 @@ mod tests {
     #[test]
     fn expiration_is_skipped_before_ten_minutes() {
         let now = 1_700_000_000_000u64;
-        let mut db = db_over_threshold(now - 26 * 60 * 60 * 1000);
+        let db = db_over_threshold(now - 26 * 60 * 60 * 1000);
         let own = ident(0);
         let connected = HashSet::new();
         let report = db.expire_router_infos(&facts(
@@ -953,7 +953,7 @@ mod tests {
         let now = 1_700_000_000_000u64;
         // 27 ч — больше сокращённого срока при total = 91
         // (90 мин + (27 ч - 90 мин) * 90 / 91 ≈ 26.7 ч).
-        let mut db = db_over_threshold(now - 27 * 60 * 60 * 1000);
+        let db = db_over_threshold(now - 27 * 60 * 60 * 1000);
         let own = ident(0);
         let connected = HashSet::new();
         let report = db.expire_router_infos(&facts(
@@ -1005,7 +1005,7 @@ mod tests {
     #[test]
     fn floodfill_router_uses_one_hour_timeout() {
         let now = 1_700_000_000_000u64;
-        let mut db = db_over_threshold(now - 2 * 60 * 60 * 1000);
+        let db = db_over_threshold(now - 2 * 60 * 60 * 1000);
         let own = ident(0);
         let connected = HashSet::new();
         let mut facts = facts(
@@ -1027,7 +1027,7 @@ mod tests {
         let now = 1_700_000_000_000u64;
         let ri = make_ri(1, now - 27 * 60 * 60 * 1000, false);
         let ident_ri = *ri.ident_hash();
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         db.insert(ri);
         db.set_unreachable(&ident_ri, true, now / 1000);
 
@@ -1046,7 +1046,7 @@ mod tests {
     #[test]
     fn future_and_old_version_are_unreachable() {
         let now = 1_700_000_000_000u64;
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let future = make_ri(1, now + 60 * 60 * 1000, false);
         let future_ident = *future.ident_hash();
         let old = make_ri_version(now, 950, false);
@@ -1095,7 +1095,7 @@ mod tests {
                 .build();
             FullRouterInfo::from_keys(&keys, body).unwrap()
         };
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let ri = build(now);
         let ident_ri = *ri.ident_hash();
         db.insert(ri);

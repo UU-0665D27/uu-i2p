@@ -244,7 +244,7 @@ pub struct DestinationTransmit {
 pub struct RouterContext {
     config: RouterConfig,
     own_ri: FullRouterInfo,
-    netdb: NetDb,
+    netdb: Arc<NetDb>,
     lsdb: Lsdb,
     /// Чужие `LeaseSet2` клиентского слоя (i2pd
     /// `LeaseSetDestination::m_RemoteLeaseSets`, `Destination.h:214`).
@@ -1069,7 +1069,7 @@ impl RouterContext {
         let tunnels = TunnelParticipation::new(*own_ri.ident_hash(), tunnel_keys);
         // Достижимость RI проверяется по нашей сети: i2pd сравнивает
         // `netId` из RI с `context.GetNetID ()` (`RouterInfo.cpp:508`).
-        let netdb = NetDb::with_net_id(i32::from(config.net_id()));
+        let netdb = Arc::new(NetDb::with_net_id(i32::from(config.net_id())));
 
         Ok(Self {
             config,
@@ -1158,13 +1158,17 @@ impl RouterContext {
 
     /// `NetDb`.
     #[must_use]
-    pub const fn netdb(&self) -> &NetDb {
+    pub fn netdb(&self) -> &NetDb {
         &self.netdb
     }
 
-    /// `NetDb`, изменяемо.
-    pub const fn netdb_mut(&mut self) -> &mut NetDb {
-        &mut self.netdb
+    /// Разделяемый `NetDb` — тот же экземпляр получают транспортные
+    /// пулы (`TransportPool::attach_netdb`), чтобы проверять
+    /// `SessionConfirmed` и обновлять RI, как i2pd
+    /// (`netdb.AddRouterInfo`).
+    #[must_use]
+    pub fn netdb_handle(&self) -> Arc<NetDb> {
+        Arc::clone(&self.netdb)
     }
 
     /// Забирает `msg_id` из `DeliveryStatus`, пришедших локальными

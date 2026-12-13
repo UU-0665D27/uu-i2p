@@ -160,7 +160,7 @@ mod tests {
     fn netdb_routes_router_infos_through_storage() {
         let counting = Arc::new(CountingStorage::new());
         let storage: Arc<dyn NetDbStorage> = counting.clone();
-        let mut db = netdb_with(Arc::clone(&storage));
+        let db = netdb_with(Arc::clone(&storage));
 
         let ri = make_ri(1, 1_000);
         let ident = *ri.ident_hash();
@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn netdb_default_uses_memory_storage() {
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         let ri = make_ri(4, 1_000);
         let ident = *ri.ident_hash();
         db.insert(ri);

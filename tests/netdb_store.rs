@@ -241,8 +241,8 @@ mod tests {
         let own = *own_ri.ident_hash();
         store.save(&own_ri).expect("сохраняется");
 
-        let mut db = NetDb::new();
-        let loaded = store.load_into(&mut db, &own, now, 2);
+        let db = NetDb::new();
+        let loaded = store.load_into(&db, &own, now, 2);
         assert!(matches!(loaded.routers.as_slice(), []));
         assert_eq!(db.len(), 0);
         // Файл оставлен (i2pd тоже не трогает чужой/свой файл), но
@@ -262,8 +262,8 @@ mod tests {
         let ident = *ri.ident_hash();
         store.save(&ri).unwrap();
 
-        let mut db = NetDb::new();
-        let loaded = store.load_into(&mut db, &zeros_ident(), now, 2);
+        let db = NetDb::new();
+        let loaded = store.load_into(&db, &zeros_ident(), now, 2);
         assert_eq!(loaded.routers.len(), 1);
         assert!(db.contains(&ident));
     }
@@ -289,7 +289,7 @@ mod tests {
         let ri = FullRouterInfo::from_keys(&keys, body).unwrap();
         let ident = *ri.ident_hash();
 
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         db.insert(ri);
         assert_eq!(store.sync(&db, &zeros_ident()).saved, 1);
         assert_eq!(
@@ -331,7 +331,7 @@ mod tests {
         let ri = make_ri(now, 970, b"R");
         let ident = *ri.ident_hash();
 
-        let mut db = NetDb::new();
+        let db = NetDb::new();
         db.insert(ri);
         assert_eq!(store.sync(&db, &zeros_ident()).saved, 1);
         assert!(path_for(store.root(), &ident).exists());

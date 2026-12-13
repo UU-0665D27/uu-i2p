@@ -700,7 +700,7 @@ async fn run_router(
         // кладёт — добавляем собеседника руками.
         router
             .context_mut()
-            .netdb_mut()
+            .netdb()
             .insert(FullRouterInfo::from_buffer(ri_bytes)?);
         println!("Свой destination включён: ищем чужой LeaseSet2");
     }

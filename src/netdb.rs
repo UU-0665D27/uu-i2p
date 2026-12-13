@@ -456,7 +456,7 @@ impl NetDb {
     /// Ре-включение ранее выключенного флудфилла
     /// (`r->SetFloodfill ()`) не реализовано: `// TODO(floodfill)`,
     /// у нас нет отдельного признака «объявлен, но выключен».
-    pub fn set_unreachable(&mut self, ident: &IdentHash, unreachable: bool, now_s: u64) -> bool {
+    pub fn set_unreachable(&self, ident: &IdentHash, unreachable: bool, now_s: u64) -> bool {
         if !self.storage.contains(ident) {
             return false;
         }
@@ -591,7 +591,7 @@ impl NetDb {
     ///
     /// Возвращает число удалённых профилей. `now_s` — секунды с epoch,
     /// как у `last_update_time` профиля.
-    pub fn delete_obsolete_profiles(&mut self, now_s: u64) -> usize {
+    pub fn delete_obsolete_profiles(&self, now_s: u64) -> usize {
         let before = self.storage.profile_count();
         self.storage.retain_profiles(&mut |_, profile| {
             now_s.saturating_sub(profile.last_update_time()) < PEER_PROFILE_EXPIRATION_TIMEOUT
@@ -641,7 +641,7 @@ impl NetDb {
     /// netDb). Правило «из будущего / старше
     /// [`NETDB_MAX_EXPIRATION_TIMEOUT`]» из i2pd живёт в
     /// [`crate::router_context::RouterContext::handle_database_store`].
-    pub fn insert(&mut self, ri: FullRouterInfo) -> bool {
+    pub fn insert(&self, ri: FullRouterInfo) -> bool {
         let ident = *ri.ident_hash();
         let changed = self.storage.insert(Arc::new(ri));
         if changed {
@@ -669,7 +669,7 @@ impl NetDb {
     ///
     /// Правило «флудфилл без профиля не считается настоящим»
     /// (`NetDb.cpp:297`) не переносим: профилей пиров у нас нет.
-    pub fn add_router_info(&mut self, ri: FullRouterInfo) -> InsertOutcome {
+    pub fn add_router_info(&self, ri: FullRouterInfo) -> InsertOutcome {
         let ident = *ri.ident_hash();
         let reachable = self.is_reachable(&ri);
 
@@ -701,13 +701,13 @@ impl NetDb {
     }
 
     /// Удаляет RI, возвращает его, если был.
-    pub fn remove(&mut self, ident: &IdentHash) -> Option<Arc<FullRouterInfo>> {
+    pub fn remove(&self, ident: &IdentHash) -> Option<Arc<FullRouterInfo>> {
         self.lock_unreachable().remove(ident);
         self.storage.remove(ident)
     }
 
     /// Удаляет всё.
-    pub fn clear(&mut self) {
+    pub fn clear(&self) {
         self.storage.clear();
         self.lock_unreachable().clear();
     }
@@ -753,7 +753,7 @@ impl NetDb {
     /// `total`/`total_floodfills` считаются как в i2pd, где в
     /// `m_RouterInfos` всегда лежит свой RI (`NetDb::Start`,
     /// `NetDb.cpp:77-88`): к длине хранилища прибавляется единица.
-    pub fn expire_router_infos(&mut self, facts: &ExpirationFacts<'_>) -> ExpirationReport {
+    pub fn expire_router_infos(&self, facts: &ExpirationFacts<'_>) -> ExpirationReport {
         let total = self.storage.len() + 1; // + свой RI, как в i2pd
         let total_floodfills = self.floodfills().count() + usize::from(facts.is_floodfill);
         let mut check_for_expiration =
@@ -859,7 +859,7 @@ impl NetDb {
     /// Используется для очистки устаревших RI (по timestamp), для
     /// удаления недостижимых, для лимита размера — критерий целиком
     /// на caller'е.
-    pub fn retain<F>(&mut self, mut keep: F)
+    pub fn retain<F>(&self, mut keep: F)
     where
         F: FnMut(&IdentHash, &FullRouterInfo) -> bool,
     {

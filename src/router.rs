@@ -1856,7 +1856,7 @@ impl Router {
     /// `limits.zombies` (без пула — начальные 10%, как у i2pd до первой
     /// сборки). Доверенных роутеров нет (`TODO(transports)`), поэтому
     /// множество пустое.
-    fn expire_netdb(&mut self) {
+    fn expire_netdb(&self) {
         // Timestamp RI сравнивается с системными часами
         // (`GetMillisecondsSinceEpoch` в `SaveUpdated`), а uptime — с
         // таймером роутера (`RouterContext::GetUptime`, монотонные
@@ -1885,14 +1885,11 @@ impl Router {
             connected: &connected,
             trusted: &trusted,
         };
-        let report = self.context.netdb_mut().expire_router_infos(&facts);
+        let report = self.context.netdb().expire_router_infos(&facts);
         // `DeleteObsoleteProfiles` (`Profiling.cpp:407-422`): профили,
         // не обновлявшиеся 1.5 суток, больше не нужны. Заодно чистятся
         // профили роутеров, давно ушедших из сети.
-        let removed_profiles = self
-            .context
-            .netdb_mut()
-            .delete_obsolete_profiles(now_ms / 1000);
+        let removed_profiles = self.context.netdb().delete_obsolete_profiles(now_ms / 1000);
         if removed_profiles != 0 {
             debug!(
                 removed = removed_profiles,
@@ -1957,9 +1954,7 @@ impl Router {
                 // `NetDb::SetUnreachable` заодно обнуляет пометку в
                 // профиле (`NetDb.cpp:468-471`).
                 let now_s = crate::timestamp::now_s();
-                self.context
-                    .netdb_mut()
-                    .set_unreachable(&ident, false, now_s);
+                self.context.netdb().set_unreachable(&ident, false, now_s);
                 // `Transports.cpp:965-1010`: `RouterProfile::Connected`
                 // зовётся для входящей сессии любого транспорта и для
                 // исходящей только NTCP2. Успешное исходящее SSU2-соединение
