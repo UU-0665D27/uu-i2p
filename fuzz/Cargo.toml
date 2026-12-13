@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-tokio = { version = "1.54.0", features = ["sync"] }
+tokio = { version = "1.54.2", features = ["sync"] }
 # Для целей `Conf`/`Keys`: модули `src/bin/common/{conf,keys}.rs`
 # подключаются через `#[path]`, значит их зависимости нужны и здесь.
 config = { version = "0.15", default-features = false, features = ["ini"] }
