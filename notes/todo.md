@@ -3811,3 +3811,125 @@ grep -n "IsConnectedRecently\|AddConnectedRecently\|SSU2_MIN_HOLE_PUNCH\|SSU2_MA
   /home/u_uu/Documents/o/code/c/I2PD/libi2pd/SSU2.h
 grep -rn "verify(&ri_bytes)\|verify(bytes)" src/router_context.rs
 ```
+
+---
+
+# Итерация 2026-12-13 (56): подписи streaming-пакетов
+
+## Что сделано
+
+- `IdentityEx::verify` теперь принимает и `RedDsaSha512Ed25519` (у i2pd
+  это тот же верификатор, `typedef EDDSA25519Verifier RedDSA25519Verifier`,
+  `Signature.h:583`); добавлен `identity::verify_signing_key(key_type,
+  public_key, buf, signature)` — аналог `IdentityEx::CreateVerifier(keyType)`
+  для transient-ключей offline-подписи.
+- `streaming::process_options` — построчный перенос
+  `Stream::ProcessOptions` (`Streaming.cpp:459-730`) без I/O и часов:
+  - `DELAY_REQUESTED` (2 байта, 0 = immediate ack);
+  - `FROM_INCLUDED`: известная identity не переразбирается;
+    `full_len` берётся от неё, RSA отвергается, `verified = false`;
+  - `MAX_PACKET_SIZE_INCLUDED` (2 байта);
+  - `CLOSE`/`RESET` без ratchet-сессии — `verified = false`;
+  - `OFFLINE_SIGNATURE`: `parse_offline_signature` повторяет
+    `ProcessOfflineSignature` (`LeaseSet.h:202-222`), включая его
+    `offset + N >= len` и «срок < now»; известный transient-ключ просто
+    пропускается, неизвестный тип — ошибка;
+  - `SIGNATURE_INCLUDED`: подпись проверяется по **всему** wire-пакету
+    (`packet.to_bytes()`), у которого байты подписи обнулены; учитывается
+    `packet->len`, а не конец options (особенность i2pd сохранена);
+  - если пакет остался непроверенным — `Missing signature`.
+- `Stream` хранит `remote_identity`, `transient`, `dont_sign`; каждый
+  входящий пакет проходит `process_options` в
+  `HandleNextPacket`-порядке: ACK всегда, options — на своём seqn и при
+  доставке отложенных; ошибка → `Terminated` (как `Terminate ()` в i2pd).
+- Исходящие SYN/SYNACK и CLOSE подписываются, data/ACK — нет. Первый SYN
+  несёт 8 NACK'ов = `IdentHash` получателя; при `dont_sign` — 0 NACK'ов.
+  Первый пакет (`m_LastReceivedSequenceNumber < 0`) получает
+  `FLAG_NO_ACK`, `ackThrough = 0` (`htobuf32`), а не `0xFFFFFFFF`.
+- Разметка исходящих пакетов повторяет `SendBuffer`/`SendQuickAck`/
+  `SendClose`:
+  - `resend_delay = m_RTO/1000` у SYN и data (усечение `uint8_t`,
+    выход за диапазон — `NumericRange`), у CLOSE — 0
+    (`Streaming.cpp:1109`, `:1470`);
+  - SYN несёт первые байты из `m_SendBuffer` (до `m_MTU`), как
+    `Streaming.cpp:1160-1215`;
+  - follow-on data просит немедленный ACK (`DELAY_REQUESTED` + 2 байта
+    нулевого интервала) не чаще `m_MinRTT/10` (`:1175-1195`);
+  - plain ACK выставляет `DELAY_REQUESTED` после
+    `REQUEST_IMMEDIATE_ACK_INTERVAL` (7500 мс) + случайный разброс до
+    `..._VARIANCE` (3200 мс) от `m_LastSendTime`; у нас разброс
+    детерминирован от `receiveStreamId` (`:1350-1375`). Choking-флагов
+    нет — congestion control не реализован.
+- `Stream::incoming` проверяет NACK-хеш получателя, создаёт поток и
+  терминирует его при ошибке options; шов
+  `has_lease_set: &dyn Fn(&IdentHash) -> bool` повторяет
+  `FindLeaseSet` клиентского netDb и порядок
+  `StreamingDestination::HandleNextPacket` (`Streaming.cpp:2310-2332`):
+  без `LeaseSet` — `Err` и acceptor'а нет, с известным `LeaseSet` —
+  acceptor получает **терминированный** поток, как i2pd
+  (`notes/i2pd-bugs.md`, запись 38). `RouterContext` передаёт
+  `remote_lease_sets.contains`.
+- `StreamManager::handle_payload`/`RouterContext` принимают `now_s` —
+  шов для срока offline-подписи; в проде `timestamp::now_s()`.
+- Module-docs `stream.rs`/`streaming.rs` обновлены: что реализовано и
+  чего нет (ratchets, congestion control, delayed ACK, offline-ключи на
+  отправку).
+
+## Тесты и фаззинг
+
+- `tests/streaming.rs`: валидная подпись SYN; порча подписи; порча
+  payload; `FROM` без подписи; CLOSE с подписью и без; offline-подпись
+  transient-ключом; истёкший срок; подпись ключа не от destination'а.
+- `tests/stream.rs`: первый SYN — `SIGNATURE_INCLUDED` + `FROM` +
+  `NO_ACK`, `ackThrough = 0`, 8 NACK'ов с хешем получателя, `resend_delay
+  = m_RTO/1000`; SYN с битой подписью без известного `LeaseSet` →
+  ошибка и `accept() == None`; с известным `LeaseSet` — acceptor
+  получает `Terminated`-поток; SYN с чужим NACK-хешем молча
+  отбрасывается; SYN без подписи отвергается; follow-on data ставит
+  `DELAY_REQUESTED` только вне `m_MinRTT/10`; CLOSE с `resend_delay =
+  0`.
+- Новый фаззер `fuzz/fuzz_targets/Streaming.rs` (state machine, без I/O):
+  честный обмен двумя `StreamManager`, произвольные wire-байты,
+  произвольные `StreamingPacket` в живой поток, запись/чтение/закрытие.
+  Инварианты: SYN/CLOSE подписаны и проходят `process_options` с identity
+  отправителя, изменение seqn ломает подпись, data/ACK не подписаны,
+  первый SYN — 8 NACK'ов, без `LeaseSet` отправителя acceptor не
+  вызывается, `resend_delay`/`DELAY_REQUESTED` как в i2pd, после
+  RESET/TERMINATE поток заморожен и не шлёт пакетов, `NumericRange` —
+  находка, `to_bytes(from_buffer(x))` воспроизводит вход.
+  Прогон 90 с (после правок разметки и шва `has_lease_set`): 14 978
+  исполнений, 660 новых путей, `peak_rss_mb: 463`, артефактов нет.
+- `cargo fmt --check`, `cargo clippy --all-targets`,
+  `cargo clippy --manifest-path fuzz/Cargo.toml --bin Streaming`,
+  `cargo test --all-targets` — зелёные.
+
+## Не сделано
+
+- Отправка offline-подписей: `I2PPrivateKeys` умеет только Ed25519, нет
+  `IsOfflineSignature`/`GetOfflineSignature`; входящие offline-подписи
+  уже проверяются.
+- Ratchet-сессии (`packet->from`): из-за них i2pd может не проверять
+  подпись и выставляет `m_DontSign` для собеседника без подписи. У нас
+  `dont_sign` всегда `false`, подпись обязательна.
+- `PACKET_FLAG_DELAY_REQUESTED` в исходящих data-пакетах (i2pd шлёт
+  `delay = 0` не чаще `m_MinRTT/10`) и `SIGNATURE_REQUESTED`.
+- `Ping`/`Pong` (`ECHO`) и сжатие payload'а (`COMPRESSION_THRESHOLD_SIZE`).
+- Живой прогон streaming против i2pd не снимался: для этого нужен
+  destination с LeaseSet2 и туннелями; следующий шаг — на netns-стенде.
+- Раскопанные баги/странности i2pd записаны в `notes/i2pd-bugs.md`,
+  записи 38-44: acceptor получает терминированный поток; `>=` в
+  `ProcessOfflineSignature`; лимит потоков превышается на один; счётчик
+  входящих соединений тратится до проверки SYN; повтор с битой подписью
+  не терминирует; FIN при неподтверждённых data; `m_LastACKRequestTime
+  == 0` как sentinel.
+
+## Грепы следующей итерации
+
+```sh
+grep -rn "process_options\|TransientVerifier\|OFFLINE_SIGNATURE" -B4 -A12 src/streaming.rs src/stream.rs
+grep -n "PACKET_FLAG_DELAY_REQUESTED\|SIGNATURE_REQUESTED\|PACKET_FLAG_ECHO\|COMPRESSION_THRESHOLD" -B6 -A16 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Streaming.h
+grep -n "IsOfflineSignature\|GetOfflineSignature\|Sign (" -B4 -A12 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Identity.h /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Identity.cpp
+grep -rn "dont_sign\|FLAG_NO_ACK\|ack_through" -B6 -A12 src/stream.rs tests/stream.rs
+```

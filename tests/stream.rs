@@ -11,8 +11,30 @@
 use uu_i2p::{
     AppState, Command, Control, I2PPrivateKeys, I2PX25519Keys, IdentHash, RouterConfig,
     RouterContext, StreamConfig, StreamDatagram, StreamManager, StreamStatus,
-    router_context::DestinationData, streaming::PROTOCOL_TYPE_STREAMING, tunnel_pool::InboundLease,
+    router_context::DestinationData,
+    streaming::{
+        FLAG_FROM_INCLUDED, FLAG_NO_ACK, FLAG_SIGNATURE_INCLUDED, FLAG_SYNCHRONIZE,
+        PROTOCOL_TYPE_STREAMING, StreamingPacket,
+    },
+    tunnel_pool::InboundLease,
 };
+
+/// Секунды epoch для проверки срока offline-подписи (у нас её нет).
+const NOW_S: u64 = 1_700_000_000;
+
+/// i2pd отдаёт входящий поток acceptor'у только если в клиентском
+/// netDb есть `LeaseSet` отправителя (`Streaming.cpp:2312-2317`).
+/// В тестах менеджеров клиентского netDb нет, поэтому все отправители
+/// считаются известными — проверяется сам streaming-протокол.
+fn lease_set_known(_ident: &IdentHash) -> bool {
+    true
+}
+
+/// Клиентский netDb без ни одного `LeaseSet` — i2pd терминирует
+/// входящий поток.
+fn lease_set_unknown(_ident: &IdentHash) -> bool {
+    false
+}
 
 /// Конфиг с коротким RTO, чтобы тесты не ждали 9 секунд.
 fn test_config() -> StreamConfig {
@@ -30,8 +52,14 @@ fn pump_managers(from: &mut StreamManager, to: &mut StreamManager, now_ms: u64) 
     let mut delivered = false;
     for datagram in datagrams {
         delivered = true;
-        to.handle_payload(&datagram.packet, datagram.from_port, datagram.to_port)
-            .expect("peer accepts packet");
+        to.handle_payload(
+            &datagram.packet,
+            datagram.from_port,
+            datagram.to_port,
+            NOW_S,
+            &lease_set_known,
+        )
+        .expect("peer accepts packet");
     }
     delivered
 }
@@ -95,6 +123,217 @@ fn managers_complete_handshake_data_and_close() {
     assert_eq!(alice_stream.status(), StreamStatus::Closed);
 }
 
+/// SYN инициатора: `FROM`, подпись и NACK'и — хеш получателя
+/// (`Streaming.cpp:1090-1112`).
+fn signed_syn(keys: &I2PPrivateKeys, nacks: Vec<u32>, corrupt_signature: bool) -> Vec<u8> {
+    let identity = keys.public();
+    let mut options = vec![0u8; identity.full_len()];
+    identity.to_buffer(&mut options).expect("identity");
+    let signature_len = keys.signature_len().expect("signature length");
+    options.resize(options.len() + signature_len, 0);
+
+    let mut packet = StreamingPacket::new(0, 0x1234_5678);
+    packet.nacks = nacks;
+    packet.flags = FLAG_SYNCHRONIZE | FLAG_FROM_INCLUDED | FLAG_SIGNATURE_INCLUDED;
+    packet.options = options;
+    let bytes = packet.to_bytes().expect("serialize");
+    let mut signature = keys.sign(&bytes).expect("sign");
+    if corrupt_signature {
+        signature[0] ^= 0xFF;
+    }
+    let at = bytes.len() - signature_len;
+    let mut bytes = bytes;
+    bytes[at..].copy_from_slice(&signature);
+    bytes
+}
+
+/// Первые 32 байта `IdentHash` как 8 NACK'ов.
+fn nacks_of(ident: &IdentHash) -> Vec<u32> {
+    let bytes = ident.as_bytes();
+    (0..8)
+        .map(|i| {
+            let at = i * 4;
+            u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        })
+        .collect()
+}
+
+#[test]
+fn first_syn_carries_recipient_hash_and_signature() {
+    let alice_keys = I2PPrivateKeys::generate_default().expect("alice keys");
+    let bob_keys = I2PPrivateKeys::generate_default().expect("bob keys");
+    let bob_ident = *bob_keys.public().ident_hash();
+
+    let mut alice = StreamManager::new(&alice_keys, test_config());
+    alice.connect(bob_ident, 0, 4242).expect("connect");
+    let syn = alice.poll(0);
+    assert_eq!(syn.len(), 1);
+    let (packet, _) = StreamingPacket::from_buffer(&syn[0].packet).expect("parse");
+    assert!(packet.flags & FLAG_SIGNATURE_INCLUDED != 0);
+    assert!(packet.flags & FLAG_FROM_INCLUDED != 0);
+    // Первый пакет: `ackThrough = 0` (`htobuf32`) и `NO_ACK`
+    // (`isNoAck = m_LastReceivedSequenceNumber < 0`).
+    assert_eq!(packet.ack_through, 0);
+    assert!(packet.flags & FLAG_NO_ACK != 0);
+    assert_eq!(packet.nacks, nacks_of(&bob_ident));
+}
+
+#[test]
+fn syn_with_bad_signature_is_not_accepted() {
+    let alice_keys = I2PPrivateKeys::generate_default().expect("alice keys");
+    let bob_keys = I2PPrivateKeys::generate_default().expect("bob keys");
+    let bob_ident = *bob_keys.public().ident_hash();
+
+    let mut bob = StreamManager::new(&bob_keys, test_config());
+    bob.listen(4242);
+    let syn = signed_syn(&alice_keys, nacks_of(&bob_ident), true);
+    assert!(
+        bob.handle_payload(&syn, 0, 4242, NOW_S, &lease_set_unknown)
+            .is_err(),
+        "подпись SYN не сходится — поток терминируется"
+    );
+    assert!(bob.accept().is_none(), "поток не должен приниматься");
+}
+
+#[test]
+fn syn_with_bad_signature_and_known_lease_set_is_accepted_terminated() {
+    let alice_keys = I2PPrivateKeys::generate_default().expect("alice keys");
+    let bob_keys = I2PPrivateKeys::generate_default().expect("bob keys");
+    let bob_ident = *bob_keys.public().ident_hash();
+
+    let mut bob = StreamManager::new(&bob_keys, test_config());
+    bob.listen(4242);
+    let syn = signed_syn(&alice_keys, nacks_of(&bob_ident), true);
+    // `Streaming.cpp:2310-2332`: поток создаётся и терминируется в
+    // `ProcessPacket`, но `GetRemoteLeaseSet ()` уже непустой, поэтому
+    // acceptor всё равно вызывается — с мёртвым потоком.
+    bob.handle_payload(&syn, 0, 4242, NOW_S, &lease_set_known)
+        .expect("i2pd отдаёт терминированный поток");
+    let bob_id = bob.accept().expect("acceptor вызван");
+    assert_eq!(
+        bob.stream(bob_id).expect("stream").status(),
+        StreamStatus::Terminated
+    );
+}
+
+#[test]
+fn syn_with_foreign_nack_hash_is_dropped() {
+    let alice_keys = I2PPrivateKeys::generate_default().expect("alice keys");
+    let bob_keys = I2PPrivateKeys::generate_default().expect("bob keys");
+    let other = I2PPrivateKeys::generate_default().expect("other keys");
+
+    let mut bob = StreamManager::new(&bob_keys, test_config());
+    bob.listen(4242);
+    // NACK'и — хеш чужого destination'а, значит SYN не нам
+    // (`Streaming.cpp:213-227`).
+    let syn = signed_syn(&alice_keys, nacks_of(other.public().ident_hash()), false);
+    bob.handle_payload(&syn, 0, 4242, NOW_S, &lease_set_known)
+        .expect("ignored");
+    assert!(bob.accept().is_none(), "чужой SYN не должен приниматься");
+}
+
+#[test]
+fn syn_without_signature_is_rejected() {
+    let alice_keys = I2PPrivateKeys::generate_default().expect("alice keys");
+    let bob_keys = I2PPrivateKeys::generate_default().expect("bob keys");
+    let bob_ident = *bob_keys.public().ident_hash();
+
+    let mut bob = StreamManager::new(&bob_keys, test_config());
+    bob.listen(4242);
+    let mut options = vec![0u8; alice_keys.public().full_len()];
+    alice_keys
+        .public()
+        .to_buffer(&mut options)
+        .expect("identity");
+    let mut packet = StreamingPacket::new(0, 0x1234_5678);
+    packet.nacks = nacks_of(&bob_ident);
+    packet.flags = FLAG_SYNCHRONIZE | FLAG_FROM_INCLUDED;
+    packet.options = options;
+    let bytes = packet.to_bytes().expect("serialize");
+    assert!(
+        bob.handle_payload(&bytes, 0, 4242, NOW_S, &lease_set_unknown)
+            .is_err()
+    );
+    assert!(bob.accept().is_none());
+}
+
+#[test]
+fn outgoing_packets_match_i2pd_layout() {
+    let alice_keys = I2PPrivateKeys::generate_default().expect("alice keys");
+    let bob_keys = I2PPrivateKeys::generate_default().expect("bob keys");
+    let bob_ident = *bob_keys.public().ident_hash();
+
+    let mut alice = StreamManager::new(&alice_keys, test_config());
+    let mut bob = StreamManager::new(&bob_keys, test_config());
+    bob.listen(4242);
+    let alice_id = alice.connect(bob_ident, 0, 4242).expect("connect");
+
+    // SYN: `resend_delay = m_RTO/1000` (`Streaming.cpp:1109`); при RTO
+    // 100 мс это 0, а не «хотя бы 1 секунда».
+    let syn = alice.poll(0);
+    let (packet, _) = StreamingPacket::from_buffer(&syn[0].packet).expect("parse SYN");
+    assert_eq!(packet.resend_delay, 0);
+    assert!(packet.flags & FLAG_NO_ACK != 0);
+
+    bob.handle_payload(
+        &syn[0].packet,
+        syn[0].from_port,
+        syn[0].to_port,
+        NOW_S,
+        &lease_set_known,
+    )
+    .expect("SYN");
+    let _bob_id = bob.accept().expect("incoming");
+    for datagram in bob.poll(0) {
+        alice
+            .handle_payload(
+                &datagram.packet,
+                datagram.from_port,
+                datagram.to_port,
+                NOW_S,
+                &lease_set_known,
+            )
+            .expect("SYNACK");
+    }
+
+    // Первый follow-on data-пакет просит немедленный ACK
+    // (`DELAY_REQUESTED` + 2 байта интервала 0), второй в пределах
+    // `m_MinRTT/10` — нет (`Streaming.cpp:1175-1195`).
+    alice.write(alice_id, b"a").expect("write");
+    let first = alice.poll(100);
+    let first_data = first
+        .iter()
+        .map(|d| StreamingPacket::from_buffer(&d.packet).expect("parse").0)
+        .find(|p| !p.payload.is_empty())
+        .expect("data packet");
+    assert!(first_data.flags & uu_i2p::streaming::FLAG_DELAY_REQUESTED != 0);
+    assert_eq!(first_data.options, [0, 0]);
+    assert_eq!(first_data.resend_delay, 0);
+
+    alice.write(alice_id, b"b").expect("write");
+    let second = alice.poll(110);
+    let second_data = second
+        .iter()
+        .map(|d| StreamingPacket::from_buffer(&d.packet).expect("parse").0)
+        .find(|p| !p.payload.is_empty())
+        .expect("data packet");
+    assert_eq!(
+        second_data.flags & uu_i2p::streaming::FLAG_DELAY_REQUESTED,
+        0
+    );
+
+    // CLOSE: `resend_delay = 0` и `ackThrough = max(lastReceived, 0)`
+    // (`Streaming.cpp:1465-1470`).
+    alice.close(alice_id).expect("close");
+    let closing = alice.poll(200);
+    let close = closing
+        .iter()
+        .map(|d| StreamingPacket::from_buffer(&d.packet).expect("parse").0)
+        .find(|p| p.flags & uu_i2p::streaming::FLAG_CLOSE != 0)
+        .expect("CLOSE packet");
+    assert_eq!(close.resend_delay, 0);
+}
+
 #[test]
 fn lost_data_packet_is_retransmitted_after_rto() {
     let alice_keys = I2PPrivateKeys::generate_default().expect("alice keys");
@@ -109,19 +348,37 @@ fn lost_data_packet_is_retransmitted_after_rto() {
     // Установление.
     let syn = alice.poll(0);
     assert_eq!(syn.len(), 1);
-    bob.handle_payload(&syn[0].packet, syn[0].from_port, syn[0].to_port)
-        .expect("SYN");
+    bob.handle_payload(
+        &syn[0].packet,
+        syn[0].from_port,
+        syn[0].to_port,
+        NOW_S,
+        &lease_set_known,
+    )
+    .expect("SYN");
     let bob_id = bob.accept().expect("incoming");
     for datagram in bob.poll(0) {
         alice
-            .handle_payload(&datagram.packet, datagram.from_port, datagram.to_port)
+            .handle_payload(
+                &datagram.packet,
+                datagram.from_port,
+                datagram.to_port,
+                NOW_S,
+                &lease_set_known,
+            )
             .expect("SYNACK");
     }
 
     // Первый Data теряется.
     for datagram in alice.poll(1) {
-        bob.handle_payload(&datagram.packet, datagram.from_port, datagram.to_port)
-            .expect("ACK");
+        bob.handle_payload(
+            &datagram.packet,
+            datagram.from_port,
+            datagram.to_port,
+            NOW_S,
+            &lease_set_known,
+        )
+        .expect("ACK");
     }
     alice.write(alice_id, b"lost then found").expect("write");
     let lost = alice.poll(2);
@@ -136,6 +393,8 @@ fn lost_data_packet_is_retransmitted_after_rto() {
         &retransmit[0].packet,
         retransmit[0].from_port,
         retransmit[0].to_port,
+        NOW_S,
+        &lease_set_known,
     )
     .expect("retransmitted Data");
     assert_eq!(
@@ -198,7 +457,13 @@ fn send_datagram(
 fn feed_destination_data(manager: &mut StreamManager, data: &DestinationData) {
     assert_eq!(data.protocol, PROTOCOL_TYPE_STREAMING);
     manager
-        .handle_payload(&data.payload, data.from_port, data.to_port)
+        .handle_payload(
+            &data.payload,
+            data.from_port,
+            data.to_port,
+            NOW_S,
+            &lease_set_known,
+        )
         .expect("streaming payload");
 }
 

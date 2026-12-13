@@ -45,6 +45,8 @@
 use crate::endian::{read_u16_be, read_u32_be, write_u16_be};
 use crate::error::{I2PError, Result};
 use crate::gzip;
+use crate::identity::{IdentityEx, verify_signing_key};
+use crate::signature::SigningKeyType;
 
 /// Пакет открывает/подтверждает поток.
 pub const FLAG_SYNCHRONIZE: u16 = 0x0001;
@@ -250,6 +252,399 @@ impl StreamingPacket {
             buf.len(),
         ))
     }
+}
+
+/// Верификатор transient-ключа из offline-подписи.
+///
+/// В i2pd это `std::shared_ptr<i2p::crypto::Verifier>`, который создаёт
+/// `ProcessOfflineSignature` (`LeaseSet.h:204-220`) и который проверяет
+/// подпись самого streaming-пакета вместо identity destination'а.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransientVerifier {
+    key_type: SigningKeyType,
+    public_key: Vec<u8>,
+}
+
+impl TransientVerifier {
+    const fn new(key_type: SigningKeyType, public_key: Vec<u8>) -> Self {
+        Self {
+            key_type,
+            public_key,
+        }
+    }
+    /// Тип ключа offline-подписи.
+    #[must_use]
+    pub const fn key_type(&self) -> SigningKeyType {
+        self.key_type
+    }
+
+    /// Публичный ключ transient-подписи.
+    #[must_use]
+    pub fn public_key(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    /// Длина публичного ключа.
+    #[must_use]
+    pub const fn public_key_len(&self) -> usize {
+        self.public_key.len()
+    }
+
+    /// Длина подписи этого типа.
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Unsupported`], если тип подписи не описан.
+    pub fn signature_len(&self) -> Result<usize> {
+        self.key_type.signature_len().ok_or(I2PError::Unsupported(
+            "streaming: unsupported transient signing key type",
+        ))
+    }
+
+    /// Проверяет подпись пакета transient-ключом.
+    ///
+    /// # Errors
+    ///
+    /// См. [`verify_signing_key`].
+    pub fn verify(&self, msg: &[u8], signature: &[u8]) -> Result<()> {
+        verify_signing_key(self.key_type, &self.public_key, msg, signature)
+    }
+}
+
+/// Результат [`process_options`] — то, что `Stream::ProcessOptions`
+/// сохраняет в состоянии потока.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessedOptions {
+    /// Identity из `FROM` (или уже известная удалённая identity).
+    pub identity: Option<IdentityEx>,
+    /// Transient-верификатор из `OFFLINE_SIGNATURE`.
+    pub transient: Option<TransientVerifier>,
+    /// `MAX_PACKET_SIZE_INCLUDED` (i2pd только логирует значение).
+    pub max_packet_size: Option<u16>,
+    /// `DELAY_REQUESTED` (i2pd использует для RTT/ACK, у нас — видимость).
+    pub delay_requested: Option<u16>,
+    /// Запрошен немедленный ACK (`delay_requested == 0`).
+    pub immediate_ack: bool,
+}
+
+/// Разбирает и проверяет options streaming-пакета.
+///
+/// Повторяет `Stream::ProcessOptions` из `Streaming.cpp:470-730`:
+///
+/// 1. `DELAY_REQUESTED` — 2 байта (0 = немедленный ACK);
+/// 2. `FROM_INCLUDED` — identity destination'а; если она уже известна,
+///    i2pd её не разбирает, а только пропускает `full_len` байт
+///    (не сверяя содержимое — так и у нас); RSA отвергается;
+/// 3. `MAX_PACKET_SIZE_INCLUDED` — 2 байта;
+/// 4. `CLOSE`/`RESET` сбрасывают «пакет уже проверен ratchet-сессией»;
+/// 5. `OFFLINE_SIGNATURE` — transient-ключ и его подпись у identity
+///    (срок действия проверяется по `now_s`);
+/// 6. `SIGNATURE_INCLUDED` — подпись пакета поверх всего wire-буфера,
+///    у которого байты подписи обнулены (как `memset` в i2pd); если
+///    пакет уже «проверен» ratchet-сессией, подпись только пропускается;
+/// 7. если ни FROM, ни ratchet, ни подпись не дали проверки —
+///    «Missing signature» и пакет отбрасывается.
+///
+/// `packet->from` (ratchet-сессия) в нашем стеке всегда `None`, поэтому
+/// сверка статического ключа с `LeaseSet` и `m_DontSign` для ratchets
+/// здесь недостижимы — это отмечено в `Stream`.
+///
+/// Особенность i2pd: подпись проверяется по `packet->len`, а не по
+/// границе options, поэтому «подпись», залезшая в payload, тоже
+/// проверяется и принимается (если сходится). Это повторено.
+///
+/// # Errors
+///
+/// [`I2PError::Malformed`] на любой проверке, которая в i2pd приводит к
+/// `ProcessOptions == false` (пакет отбрасывается, поток
+/// терминируется), и [`I2PError::Unsupported`] для типов подписи,
+/// которых у нас нет.
+pub fn process_options(
+    packet: &StreamingPacket,
+    remote_identity: Option<&IdentityEx>,
+    transient: Option<&TransientVerifier>,
+    now_s: u64,
+) -> Result<ProcessedOptions> {
+    if packet.flags == 0 {
+        return Ok(ProcessedOptions::default());
+    }
+    let options = packet.options.as_slice();
+    let mut offset = 0usize;
+    let mut result = ProcessedOptions::default();
+    // i2pd: пакет считается проверенным, пока не встретился FROM или
+    // CLOSE/RESET без ratchet-сессии.
+    let mut verified = true;
+
+    if packet.flags & FLAG_DELAY_REQUESTED != 0 {
+        if options.len().saturating_sub(offset) < 2 {
+            return Err(I2PError::Malformed(
+                "streaming: options too short for requested delay",
+            ));
+        }
+        let delay = read_u16_be(&options[offset..offset + 2]);
+        result.delay_requested = Some(delay);
+        result.immediate_ack = delay == 0;
+        offset += 2;
+    }
+
+    if packet.flags & FLAG_FROM_INCLUDED != 0 {
+        verified = false;
+        let identity = if let Some(known) = remote_identity {
+            known.clone()
+        } else {
+            IdentityEx::from_buffer(&options[offset..])
+                .map_err(|_| I2PError::Malformed("streaming: invalid FROM identity"))?
+        };
+        if identity.full_len() > options.len().saturating_sub(offset) {
+            return Err(I2PError::Malformed(
+                "streaming: options too short for FROM identity",
+            ));
+        }
+        if identity.is_rsa() {
+            return Err(I2PError::Malformed(
+                "streaming: incoming stream from RSA destination",
+            ));
+        }
+        offset += identity.full_len();
+        // `packet->from` == None: ratchet-сессии нет, статический ключ с
+        // LeaseSet не сверяем; verified остаётся false — нужна подпись.
+        result.identity = Some(identity);
+    }
+
+    if packet.flags & FLAG_MAX_PACKET_SIZE_INCLUDED != 0 {
+        if options.len().saturating_sub(offset) < 2 {
+            return Err(I2PError::Malformed(
+                "streaming: options too short for max packet size",
+            ));
+        }
+        result.max_packet_size = Some(read_u16_be(&options[offset..offset + 2]));
+        offset += 2;
+    }
+
+    if packet.flags & (FLAG_CLOSE | FLAG_RESET) != 0 {
+        // i2pd переводит verified в true только при `packet->from` и
+        // совпадении статического ключа с LeaseSet. У нас ratchets нет.
+        verified = false;
+    }
+
+    if packet.flags & FLAG_OFFLINE_SIGNATURE != 0 {
+        apply_offline_signature(
+            options,
+            &mut offset,
+            &mut result,
+            remote_identity,
+            transient,
+            verified,
+            now_s,
+        )?;
+    }
+
+    if packet.flags & FLAG_SIGNATURE_INCLUDED != 0 {
+        verify_packet_signature(
+            packet,
+            offset,
+            &result,
+            remote_identity,
+            transient,
+            &mut verified,
+        )?;
+    }
+
+    if !verified {
+        return Err(I2PError::Malformed("streaming: missing signature"));
+    }
+    Ok(result)
+}
+
+/// Шаг `OFFLINE_SIGNATURE` из [`process_options`].
+fn apply_offline_signature(
+    options: &[u8],
+    offset: &mut usize,
+    result: &mut ProcessedOptions,
+    remote_identity: Option<&IdentityEx>,
+    transient: Option<&TransientVerifier>,
+    verified: bool,
+    now_s: u64,
+) -> Result<()> {
+    let identity = result
+        .identity
+        .as_ref()
+        .or(remote_identity)
+        .ok_or(I2PError::Malformed(
+            "streaming: offline signature without identity",
+        ))?;
+    let signature_len = identity.signature_len()?;
+    if verified {
+        // Пакет уже проверен ratchet-сессией — offline-подпись
+        // только пропускаем.
+        let key_type = offline_key_type(options, *offset)?;
+        let key_len = key_type.public_key_len().ok_or(I2PError::Malformed(
+            "streaming: unsupported offline signature key type",
+        ))?;
+        skip_offline_signature(options, *offset, key_len, signature_len)?;
+        *offset += 6 + key_len + signature_len;
+    } else if let Some(known) = transient {
+        skip_offline_signature(options, *offset, known.public_key_len(), signature_len)?;
+        *offset += 6 + known.public_key_len() + signature_len;
+        result.transient = Some(known.clone());
+    } else {
+        let Some((parsed, new_offset)) =
+            parse_offline_signature(identity, options, *offset, now_s)?
+        else {
+            return Err(I2PError::Malformed("streaming: offline signature failed"));
+        };
+        result.transient = Some(parsed);
+        *offset = new_offset;
+    }
+    Ok(())
+}
+
+/// Проверяет, что в options хватает `6 + key_len + signature_len` байт
+/// offline-подписи, и возвращает ошибку так же, как i2pd отбрасывает
+/// пакет.
+fn skip_offline_signature(
+    options: &[u8],
+    offset: usize,
+    key_len: usize,
+    signature_len: usize,
+) -> Result<()> {
+    let need = 6usize
+        .checked_add(key_len)
+        .and_then(|n| n.checked_add(signature_len))
+        .ok_or(I2PError::Malformed(
+            "streaming: offline signature length overflow",
+        ))?;
+    if options.len().saturating_sub(offset) < need {
+        return Err(I2PError::Malformed(
+            "streaming: options too short for offline signature",
+        ));
+    }
+    Ok(())
+}
+
+/// Шаг `SIGNATURE_INCLUDED` из [`process_options`].
+///
+/// Подпись проверяется по всему wire-буферу с обнулёнными байтами
+/// подписи (`Streaming.cpp:600-720`), а не только по options.
+fn verify_packet_signature(
+    packet: &StreamingPacket,
+    offset: usize,
+    result: &ProcessedOptions,
+    remote_identity: Option<&IdentityEx>,
+    transient: Option<&TransientVerifier>,
+    verified: &mut bool,
+) -> Result<()> {
+    let effective_transient = result.transient.as_ref().or(transient);
+    let identity = result.identity.as_ref().or(remote_identity);
+    if effective_transient.is_none() && identity.is_none() {
+        return Err(I2PError::Malformed(
+            "streaming: signature included without remote identity",
+        ));
+    }
+    let signature_len = if let Some(transient) = effective_transient {
+        transient.signature_len()?
+    } else {
+        identity
+            .ok_or(I2PError::Malformed(
+                "streaming: signature included without remote identity",
+            ))?
+            .signature_len()?
+    };
+
+    let bytes = packet.to_bytes()?;
+    let options_start = bytes
+        .len()
+        .checked_sub(packet.options.len() + packet.payload.len())
+        .ok_or(I2PError::Malformed("streaming: packet layout overflow"))?;
+    let signature_at = options_start + offset;
+    // i2pd проверяет по `packet->len`, а не по концу options.
+    if signature_at > bytes.len() || signature_len > bytes.len() - signature_at {
+        return Err(I2PError::Malformed(
+            "streaming: signature does not fit packet",
+        ));
+    }
+    if !*verified {
+        let mut signed = bytes;
+        let signature = signed[signature_at..signature_at + signature_len].to_vec();
+        signed[signature_at..signature_at + signature_len].fill(0);
+        if let Some(transient) = effective_transient {
+            transient.verify(&signed, &signature)?;
+        } else if let Some(identity) = identity {
+            identity.verify(&signed, &signature)?;
+        }
+        *verified = true;
+    }
+    Ok(())
+}
+
+/// Тип ключа из заголовка offline-подписи (4 байта срока + 2 байта типа).
+fn offline_key_type(options: &[u8], offset: usize) -> Result<SigningKeyType> {
+    if options.len().saturating_sub(offset) < 6 {
+        return Err(I2PError::Malformed(
+            "streaming: options too short for offline signature",
+        ));
+    }
+    SigningKeyType::from_u16(read_u16_be(&options[offset + 4..offset + 6]))
+        .map_err(|_| I2PError::Malformed("streaming: unknown offline signature key type"))
+}
+
+/// Разбирает и проверяет offline-подпись, повторяя
+/// `ProcessOfflineSignature` (`LeaseSet.h:204-220`).
+///
+/// Возвращает transient-верификатор и новый offset или `None`, если
+/// i2pd вернул бы `nullptr` (срок истёк, не хватает байт, подпись не
+/// сходится, неизвестный/RSA тип ключа).
+fn parse_offline_signature(
+    identity: &IdentityEx,
+    options: &[u8],
+    offset: usize,
+    now_s: u64,
+) -> Result<Option<(TransientVerifier, usize)>> {
+    // i2pd: `if (offset + 6 >= len) return nullptr;`
+    if options.len().saturating_sub(offset) < 7 {
+        return Ok(None);
+    }
+    let signed_start = offset;
+    let expires = u64::from(read_u32_be(&options[offset..offset + 4]));
+    if expires < now_s {
+        return Ok(None);
+    }
+    let Ok(key_type) = SigningKeyType::from_u16(read_u16_be(&options[offset + 4..offset + 6]))
+    else {
+        return Ok(None);
+    };
+    let Some(key_len) = key_type.public_key_len() else {
+        return Ok(None);
+    };
+    if !matches!(
+        key_type,
+        SigningKeyType::EdDsaSha512Ed25519 | SigningKeyType::RedDsaSha512Ed25519
+    ) {
+        return Err(I2PError::Unsupported(
+            "streaming: unsupported offline signature key type",
+        ));
+    }
+    let mut cursor = offset + 6;
+    // i2pd: `if (offset + keyLen >= len) return nullptr;`
+    if options.len().saturating_sub(cursor) < key_len + 1 {
+        return Ok(None);
+    }
+    let public_key = options[cursor..cursor + key_len].to_vec();
+    cursor += key_len;
+    let signature_len = identity.signature_len()?;
+    // i2pd: `if (offset + verifier->GetSignatureLen() >= len) ...`
+    if options.len().saturating_sub(cursor) < signature_len + 1 {
+        return Ok(None);
+    }
+    let signed = &options[signed_start..signed_start + 6 + key_len];
+    if identity
+        .verify(signed, &options[cursor..cursor + signature_len])
+        .is_err()
+    {
+        return Ok(None);
+    }
+    cursor += signature_len;
+    Ok(Some((TransientVerifier::new(key_type, public_key), cursor)))
 }
 
 /// Собирает тело I2NP `Data` из готового streaming-пакета.

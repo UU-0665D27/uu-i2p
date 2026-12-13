@@ -3,10 +3,170 @@
 //! Эталон формата — `libi2pd/Streaming.h:86-113` и
 //! `Streaming.cpp:2538-2564` (порты в gzip-заголовке).
 
+use uu_i2p::I2PPrivateKeys;
+use uu_i2p::signature::SigningKeyType;
 use uu_i2p::streaming::{
-    FLAG_CLOSE, FLAG_FROM_INCLUDED, FLAG_SYNCHRONIZE, PROTOCOL_TYPE_STREAMING, StreamingPacket,
+    FLAG_CLOSE, FLAG_FROM_INCLUDED, FLAG_OFFLINE_SIGNATURE, FLAG_SIGNATURE_INCLUDED,
+    FLAG_SYNCHRONIZE, PROTOCOL_TYPE_STREAMING, StreamingPacket, process_options,
     unwrap_data_message, wrap_data_message,
 };
+
+/// Секунды epoch для срока offline-подписи.
+const NOW_S: u64 = 1_700_000_000;
+
+/// Сериализованная identity для опции `FROM`.
+fn identity_bytes(keys: &I2PPrivateKeys) -> Vec<u8> {
+    let mut buf = vec![0u8; keys.public().full_len()];
+    keys.public()
+        .to_buffer(&mut buf)
+        .expect("identity serializes");
+    buf
+}
+
+/// `Data`-пакет, подписанный ключами `keys`: identity в `FROM`, подпись
+/// в конце options (`Stream::SendBuffer`, `Streaming.cpp:1090+`).
+fn signed_packet(keys: &I2PPrivateKeys, flags: u16, payload: &[u8]) -> StreamingPacket {
+    let identity = identity_bytes(keys);
+    let signature_len = keys.signature_len().expect("signature length");
+    let mut packet = StreamingPacket::new(0, 42);
+    packet.flags = flags | FLAG_FROM_INCLUDED | FLAG_SIGNATURE_INCLUDED;
+    packet.options = identity;
+    packet.options.resize(identity_len(keys) + signature_len, 0);
+    packet.payload = payload.to_vec();
+    let bytes = packet.to_bytes().expect("serialize");
+    let signature = keys.sign(&bytes).expect("sign");
+    packet.options[identity_len(keys)..].copy_from_slice(&signature);
+    packet
+}
+
+/// Длина `FROM` в options.
+fn identity_len(keys: &I2PPrivateKeys) -> usize {
+    keys.public().full_len()
+}
+
+#[test]
+fn syn_with_from_and_valid_signature_passes() {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let packet = signed_packet(&keys, FLAG_SYNCHRONIZE, &[]);
+    let options = process_options(&packet, None, None, NOW_S).expect("options");
+    let identity = options.identity.expect("identity");
+    assert_eq!(identity.ident_hash(), keys.public().ident_hash());
+}
+
+#[test]
+fn tampered_syn_signature_is_rejected() {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let mut packet = signed_packet(&keys, FLAG_SYNCHRONIZE, &[]);
+    let last = packet.options.len() - 1;
+    packet.options[last] ^= 0xFF;
+    assert!(process_options(&packet, None, None, NOW_S).is_err());
+}
+
+#[test]
+fn tampered_syn_payload_is_rejected() {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let mut packet = signed_packet(&keys, FLAG_SYNCHRONIZE, b"hello");
+    packet.payload[0] ^= 0x01;
+    assert!(process_options(&packet, None, None, NOW_S).is_err());
+}
+
+#[test]
+fn syn_from_without_signature_is_rejected() {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let mut packet = StreamingPacket::new(0, 42);
+    packet.flags = FLAG_SYNCHRONIZE | FLAG_FROM_INCLUDED;
+    packet.options = identity_bytes(&keys);
+    let error = process_options(&packet, None, None, NOW_S).expect_err("missing signature");
+    assert!(error.to_string().contains("missing signature"));
+}
+
+#[test]
+fn close_with_signature_passes_and_without_is_rejected() {
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let packet = signed_packet(&keys, FLAG_CLOSE, &[]);
+    process_options(&packet, None, None, NOW_S).expect("signed close");
+
+    let mut unsigned = packet;
+    unsigned.flags = FLAG_CLOSE | FLAG_FROM_INCLUDED;
+    unsigned.options.truncate(identity_len(&keys));
+    assert!(process_options(&unsigned, None, None, NOW_S).is_err());
+}
+
+/// Offline-подпись: `timestamp(4) + keyType(2) + transientKey +
+/// signature(destination)` (`LeaseSet.h:204-220`), затем весь пакет
+/// подписан transient-ключом.
+fn offline_packet(
+    destination: &I2PPrivateKeys,
+    transient: &I2PPrivateKeys,
+    expires: u32,
+    tamper_key: bool,
+) -> StreamingPacket {
+    let key_type = SigningKeyType::EdDsaSha512Ed25519;
+    let mut offline = Vec::new();
+    offline.extend_from_slice(&expires.to_be_bytes());
+    offline.extend_from_slice(&key_type.as_u16().to_be_bytes());
+    offline.extend_from_slice(
+        transient
+            .public()
+            .signing_public_key_buf()
+            .expect("ed25519 key"),
+    );
+    let mut key_signature = destination.sign(&offline).expect("sign offline key");
+    if tamper_key {
+        key_signature[0] ^= 0xFF;
+    }
+    offline.extend_from_slice(&key_signature);
+
+    let signature_len = transient.signature_len().expect("signature length");
+    let mut packet = StreamingPacket::new(0, 42);
+    packet.flags =
+        FLAG_SYNCHRONIZE | FLAG_FROM_INCLUDED | FLAG_OFFLINE_SIGNATURE | FLAG_SIGNATURE_INCLUDED;
+    packet.options = identity_bytes(destination);
+    packet.options.extend_from_slice(&offline);
+    packet
+        .options
+        .resize(packet.options.len() + signature_len, 0);
+    let bytes = packet.to_bytes().expect("serialize");
+    let signature = transient.sign(&bytes).expect("sign packet");
+    let at = packet.options.len() - signature_len;
+    packet.options[at..].copy_from_slice(&signature);
+    packet
+}
+
+#[test]
+fn offline_signature_with_transient_key_passes() {
+    let destination = I2PPrivateKeys::generate_default().expect("destination");
+    let transient = I2PPrivateKeys::generate_default().expect("transient");
+    let packet = offline_packet(&destination, &transient, 2_000_000_000, false);
+    let options = process_options(&packet, None, None, NOW_S).expect("options");
+    assert_eq!(
+        options.identity.expect("identity").ident_hash(),
+        destination.public().ident_hash()
+    );
+    assert_eq!(
+        options.transient.expect("transient").public_key_len(),
+        transient
+            .public()
+            .signing_public_key_len()
+            .expect("key len")
+    );
+}
+
+#[test]
+fn expired_offline_signature_is_rejected() {
+    let destination = I2PPrivateKeys::generate_default().expect("destination");
+    let transient = I2PPrivateKeys::generate_default().expect("transient");
+    let packet = offline_packet(&destination, &transient, 1_000, false);
+    assert!(process_options(&packet, None, None, NOW_S).is_err());
+}
+
+#[test]
+fn offline_key_signature_must_match_destination() {
+    let destination = I2PPrivateKeys::generate_default().expect("destination");
+    let transient = I2PPrivateKeys::generate_default().expect("transient");
+    let packet = offline_packet(&destination, &transient, 2_000_000_000, true);
+    assert!(process_options(&packet, None, None, NOW_S).is_err());
+}
 
 #[test]
 fn empty_packet_is_22_bytes() {

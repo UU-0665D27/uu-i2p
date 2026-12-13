@@ -999,9 +999,18 @@ impl RouterContext {
                 if data.protocol == streaming::PROTOCOL_TYPE_STREAMING
                     && let Some(manager) = self.stream_manager.as_mut()
                 {
-                    if let Err(error) =
-                        manager.handle_payload(&data.payload, data.from_port, data.to_port)
-                    {
+                    // i2pd ищет `LeaseSet` отправителя в клиентском netDb
+                    // (`FindLeaseSet`); без него входящий поток
+                    // терминируется и не отдаётся acceptor'у.
+                    let lease_sets = &self.remote_lease_sets;
+                    let now = now_ms();
+                    if let Err(error) = manager.handle_payload(
+                        &data.payload,
+                        data.from_port,
+                        data.to_port,
+                        now_s(),
+                        &|ident| lease_sets.contains(ident, now),
+                    ) {
                         warn!(
                             msg_id = clove.message_id,
                             %error,

@@ -425,11 +425,15 @@ impl IdentityEx {
         skt.signature_len()
             .ok_or(I2PError::UnknownSigningKeyType(skt.as_u16()))
     }
+
     /// Проверяет подпись над `buf` публичным ключом из этой identity.
     ///
-    /// Работает для `EdDsaSha512Ed25519` (type 7). Для остальных
-    /// типов подписи возвращает [`Error::Unsupported`] — они будут
-    /// добавлены отдельно (ECDSA, DSA, `RedDSA`).
+    /// Работает для `EdDsaSha512Ed25519` (type 7) и
+    /// `RedDsaSha512Ed25519` (type 11, проверка подписи у него такая же,
+    /// как у Ed25519 — `typedef EDDSA25519Verifier RedDSA25519Verifier`
+    /// в `libi2pd/Signature.h:583`). Для остальных типов подписи
+    /// возвращает [`Error::Unsupported`] — они будут добавлены отдельно
+    /// (ECDSA, DSA).
     ///
     /// # Errors
     ///
@@ -440,17 +444,16 @@ impl IdentityEx {
     /// - [`Error::InvalidLength`], если `signature` неверной длины.
     pub fn verify(&self, buf: &[u8], signature: &[u8]) -> Result<()> {
         let skt = self.signing_key_type()?;
-        match skt {
-            SigningKeyType::EdDsaSha512Ed25519 => {
-                let key = self.signing_public_key()?;
-                let verifier = crate::ed25519::I2PVerifier::new(&key)?;
-                verifier.verify(buf, signature)
-            }
-            _ => Err(I2PError::Unsupported(
-                "identity: unsupported signing key type",
-            )),
-        }
+        let key = self.signing_public_key()?;
+        verify_signing_key(skt, &key, buf, signature)
     }
+
+    /// RSA signing key (`IdentityEx::IsRSA` в i2pd).
+    #[must_use]
+    pub fn is_rsa(&self) -> bool {
+        self.signing_key_type().is_ok_and(SigningKeyType::is_rsa)
+    }
+
     /// Signing public key без padding (копия).
     ///
     /// Для P521 ключ разорван между standard и extended — возвращает
@@ -505,5 +508,39 @@ impl IdentityEx {
     #[must_use]
     pub const fn encryption_public_key_full(&self) -> &[u8; PUBLIC_KEY_LEN] {
         &self.standard.public_key
+    }
+}
+
+/// Проверяет подпись `signature` над `buf` публичным ключом `public_key`
+/// указанного типа.
+///
+/// Соответствует `IdentityEx::CreateVerifier (keyType)` +
+/// `Verifier::Verify` в i2pd (`Identity.cpp:395-424`). Нужен для
+/// transient-ключей offline-подписи, у которых нет `IdentityEx`:
+/// `ProcessOfflineSignature` создаёт верификатор прямо из типа и
+/// публичного ключа (`LeaseSet.h:204-220`).
+///
+/// Реализованы `EdDsaSha512Ed25519` и `RedDsaSha512Ed25519` — у i2pd
+/// это один и тот же верификатор (`Signature.h:583`).
+///
+/// # Errors
+///
+/// - [`Error::Unsupported`] — тип подписи ещё не реализован;
+/// - [`Error::Malformed`] / [`Error::InvalidLength`] — см.
+///   [`crate::ed25519::I2PVerifier::verify`].
+pub fn verify_signing_key(
+    key_type: SigningKeyType,
+    public_key: &[u8],
+    buf: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    match key_type {
+        SigningKeyType::EdDsaSha512Ed25519 | SigningKeyType::RedDsaSha512Ed25519 => {
+            let verifier = crate::ed25519::I2PVerifier::new(public_key)?;
+            verifier.verify(buf, signature)
+        }
+        _ => Err(I2PError::Unsupported(
+            "identity: unsupported signing key type",
+        )),
     }
 }

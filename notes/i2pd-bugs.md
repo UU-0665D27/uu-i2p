@@ -1625,6 +1625,154 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   наблюдаемое состояние (сессия не живёт) совпадает.
 - Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
 
+## 38. Streaming: acceptor получает уже терминированный поток (категория: логика)
+
+- Файл: `libi2pd/Streaming.cpp`, `StreamingDestination::HandleNextPacket`
+  (`:2310-2332`), `Stream::ProcessPacket` (`:411-418`), `Stream::Terminate`
+  (`:178-189`), `Stream::ProcessOptions` (`:459+`).
+- Что не так: для нового входящего SYN создаётся поток
+  (`CreateNewIncomingStream`), затем `HandleNextPacket` → `ProcessPacket`
+  → `ProcessOptions`. Любая ошибка в options (битая `FROM`-identity, RSA,
+  отсутствующая/неверная подпись, плохая offline-подпись) приводит к
+  `Terminate ()` с `deleteFromDestination = true`: поток получает статус
+  `eStreamStatusTerminated` и удаляется из `m_Streams`/`m_IncomingStreams`.
+  Но `StreamingDestination::HandleNextPacket` продолжает работу с локальным
+  `shared_ptr`: если `GetRemoteLeaseSet ()` непустой (identity уже была
+  известна destination'у по его netDb), проверка «No remote LeaseSet»
+  не срабатывает и вызывается `m_Acceptor (incomingStream)` — приложение
+  получает **терминированный** поток, которого больше нет в destination.
+- Триггер: SYN с неверной подписью/options от destination'а, чей
+  `LeaseSet` уже есть у получателя (типичный случай для повторных
+  соединений и для потока, пришедшего через ratchet-сессию).
+- Последствие: колбэк приёма видит «соединение», которое немедленно
+  мертво; `Stream::HandleNextPacket` для него уже не работает
+  (`m_Status == eStreamStatusTerminated` отбрасывает пакеты). Внешне это
+  ложный accept — приложение может выделить ресурсы/залогировать
+  соединение и обязано само проверять статус. Для нашего порта это
+  значит: невалидный SYN нельзя «принимать», даже если он создал объект.
+- Наш код: `StreamManager::handle_payload` передаёт в
+  `Stream::incoming` шов `has_lease_set: &dyn Fn(&IdentHash) -> bool` —
+  аналог `FindLeaseSet` клиентского netDb. Порядок повторён: поток
+  создаётся сразу после разбора NACK'ов и `FROM`, `process_options`
+  может его терминировать, затем проверяется «LeaseSet известен» и
+  только потом поток попадает в `pending` (acceptor). Ветки:
+  - ошибка options + LeaseSet неизвестен → `Err` и потока нет (i2pd:
+    `Terminate` + «No remote LeaseSet»);
+  - ошибка options + LeaseSet известен → в `pending` кладётся
+    `StreamStatus::Terminated` (i2pd: acceptor получает мёртвый поток);
+  - успешные options + LeaseSet неизвестен → `Err` (i2pd терминирует);
+  - успешные options + LeaseSet известен → обычный accept.
+  Тесты: `tests/stream.rs::syn_with_bad_signature_is_not_accepted`,
+  `::syn_with_bad_signature_and_known_lease_set_is_accepted_terminated`;
+  фаззер `Streaming` гоняет оба варианта шва.
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+
+
+## 39. `ProcessOfflineSignature`: `>=` вместо `>` отвергает блок ровно по размеру (категория: логика / лояльность парсера)
+
+- Файл: `libi2pd/LeaseSet.h`, `ProcessOfflineSignature` (`:202-220`).
+- Что не так: все три проверки длины — `offset + 6 >= len`,
+  `offset + keyLen >= len`, `offset + signatureLen >= len`. Если
+  offline-блок заканчивается ровно на конце буфера, валидный по формату
+  вход отвергается: требуется ещё хотя бы один байт после подписи.
+- Триггер: offline-signature как последний элемент входа; для
+  streaming/LS2/datagram2 обычно после блока есть подпись/лизы, поэтому
+  в живом протоколе почти не проявляется.
+- Последствие: ложный отказ `Offline signature failed`; наш
+  `streaming::parse_offline_signature` повторяет `>=` намеренно
+  (см. `notes/todo.md`, итерация 56).
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+
+## 40. Лимит одновременных streaming-потоков превышается на один (категория: логика)
+
+- Файл: `libi2pd/Streaming.cpp`, `StreamingDestination::HandleNextPacket`
+  (`:2290`).
+- Что не так: `if (m_Owner->GetStreamingMaxConcurrentStreams () > 0 &&
+  (int)m_Streams.size () > m_Owner->GetStreamingMaxConcurrentStreams ())`.
+  Строгое `>` пропускает новый поток, когда текущее число уже равно
+  лимиту, поэтому фактический максимум — `limit + 1`.
+- Триггер: ровно `StreamingMaxConcurrentStreams` открытых потоков и ещё
+  один входящий SYN.
+- Последствие: на один поток больше заявленного лимита (расход памяти/
+  сокетов); для consistency с проверкой «exceeds» ожидалось `>=`.
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+
+## 41. Счётчик входящих соединений тратится до проверки SYN (категория: логика / DoS)
+
+- Файл: `libi2pd/Streaming.cpp`, `StreamingDestination::HandleNextPacket`
+  (`:2296-2307` против `:2310-2317`).
+- Что не так: при `GetStreamingMaxConnsPerMinute () > 0 && packet->from`
+  метка времени добавляется в `m_NumIncomingConnectionsPerSecond` сразу
+  после проверки лимита — **до** `CreateNewIncomingStream` →
+  `HandleNextPacket` (проверка options/подписи/NACK) и до проверки
+  `GetRemoteLeaseSet ()`. Невалидный SYN (битая подпись, чужой
+  destination, отсутствующий `LeaseSet`) съедает бюджет, но никогда из
+  него не вычитается.
+- Триггер: серия SYN с seqn 0 через ratchet-сессию (`packet->from`):
+  каждый мусорный SYN уменьшает остаток `StreamingMaxConnsPerMinute` для
+  этой сессии.
+- Последствие: само-DoS — владелец ratchet-сессии может исчерпать свой
+  лимит мусорными SYN и получать отказ на валидные; при ошибке
+  `GetRemoteLeaseSet` запись тоже остаётся. Лимит ключуется статическим
+  ключом ratchet-сессии, поэтому чужие сессии не страдают.
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+
+## 42. Повтор SYN/SYNACK с битой подписью не терминирует поток (категория: логика / лояльность)
+
+- Файл: `libi2pd/Streaming.cpp`, `Stream::HandleNextPacket`
+  (`:245-256`), `Stream::ProcessOptions` (`:459+`).
+- Что не так: ветка «`receivedSeqn == 0` при уже полученных пакетах»
+  (plain ACK или повтор SYN/SYNACK) вызывает
+  `ProcessOptions (flags, packet)` и **игнорирует** результат. При
+  `false` пакет просто удаляется, `Terminate ()` не вызывается — в
+  отличие от обычного пути `ProcessPacket` (`:411-418`).
+- Триггер: повтор SYN/SYNACK с неверной подписью/options после
+  установления соединения.
+- Последствие: ошибка подписи на повторе не рвёт поток; состояние не
+  меняется, поэтому это скорее расхождение с «любая ошибка options →
+  Terminate», чем уязвимость. Наш `handle_packet` повторяет это
+  поведение (игнорирует `Err` в ветке `seqn == 0`).
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+
+## 43. FIN может быть отправлен при неподтверждённых data и потеряться (категория: логика / потеря данных — наблюдение)
+
+- Файл: `libi2pd/Streaming.cpp`, `Stream::SendBuffer` (`:1221`),
+  `Stream::Close` (`:1445`), `Stream::SendPacket` (`:1543-1560`),
+  `Stream::ProcessAck` → `Terminate` при `Closed` (`:960-963`),
+  `Stream::HandleNextPacket` (`:450-456`).
+- Что не так: `Close ()` отправляет FIN только при
+  `m_SentPackets.empty () && m_SendBuffer.IsEmpty ()`, а `SendBuffer`
+  после отправки данных шлёт FIN по одному условию
+  `m_SendBuffer.IsEmpty ()`, не глядя на `m_SentPackets`. Если хвостовой
+  data-пакет ещё не подтверждён, FIN уходит с бо́льшим seqn и встаёт в
+  `m_SentPackets`; `ScheduleResend` при этом не перевзводится, потому что
+  список не был пуст. При потере FIN и последующем ACK на data
+  `ProcessAck` видит `m_Status == eStreamStatusClosed` и вызывает
+  `Terminate ()`, отменяя таймеры — FIN уже не повторяется, а удалённая
+  сторона остаётся с открытым потоком до собственного таймаута.
+- Триггер: `close()` при непустом `m_SendBuffer` + потеря последнего data
+  или FIN.
+- Последствие: возможен «висящий» поток у получателя; при потере data
+  получатель держит out-of-order FIN до повтора data, а если поток уже
+  терминирован — данных не получит. Требует проверки на живом стенде с
+  `tc netem loss`.
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+
+## 44. `m_LastACKRequestTime` как sentinel: при `ts == 0` ACK запрашивается каждый пакет (категория: логика / косметика)
+
+- Файл: `libi2pd/Streaming.cpp`, `Stream::SendBuffer` (`:1177`).
+- Что не так: условие `if (!m_LastACKRequestTime || ts -
+  m_LastACKRequestTime > m_MinRTT / 10)` использует 0 как «ещё не
+  запрашивали». На старте процесса `GetMillisecondsSinceEpoch ()` может
+  быть 0 (или тестовые часы), тогда после установки
+  `m_LastACKRequestTime = ts` значение остаётся 0 и `DELAY_REQUESTED`
+  ставится в каждый следующий data-пакет.
+- Триггер: время процесса/стенда ровно 0 мс.
+- Последствие: лишние запросы немедленного ACK, повышенный трафик ACK;
+  в реальном времени (эпоха UNIX) не проявляется. Наш код повторяет
+  условие один в один.
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+
 ## Шаблон новой записи
 
 ```markdown

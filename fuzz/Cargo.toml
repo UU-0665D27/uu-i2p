@@ -36,6 +36,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "Streaming"
+path = "fuzz_targets/Streaming.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "LeaseSetRequests"
 path = "fuzz_targets/LeaseSetRequests.rs"
 test = false
