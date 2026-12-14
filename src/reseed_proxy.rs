@@ -29,7 +29,8 @@
 //! HTTP CONNECT шлёт `HTTP/1.1` с `Host` и `Proxy-Authorization:
 //! Basic ...` (только если задан пользователь или пароль) — как
 //! `CreateBasicAuthorizationString` (`HTTP.cpp:662`). SOCKS5 — без
-//! авторизации: i2pd её не поддерживает (`TODO` в `Reseed.cpp:707`).
+//! авторизации: i2pd её не поддерживает (`Reseed.cpp:707-712`:
+//! `Socks5Handshake` без пары логин/пароль, только хост и порт).
 //!
 //! Рукопожатия ([`http_connect`], [`socks5_connect`]) не знают про
 //! сокеты: они работают с любым `AsyncRead + AsyncWrite`, поэтому в

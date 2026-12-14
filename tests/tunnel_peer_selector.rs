@@ -3,11 +3,13 @@
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
+    use std::sync::{Arc, Mutex};
 
     use rand::{SeedableRng, rngs::StdRng};
     use uu_i2p::{
         I2PAddress, I2PTag, IdentHash, NetDb, NetDbPeerSelector, RouterInfo, RouterInfoCaps,
         TunnelPeerSelector,
+        ident_metrics::PeerOrdering,
         private_keys::I2PPrivateKeys,
         router_info::FullRouterInfo,
         router_info_address::{Introducer, SsuExt, TransportStyle, caps as addr_caps},
@@ -380,6 +382,157 @@ mod tests {
             selector
                 .find_peer(&IdentHash::from_array([0xAA; 32]))
                 .is_none()
+        );
+    }
+
+    // --- PeerOrdering -----------------------------------------------------
+
+    /// Пустой `PeerOrdering` с фиксированным ключом: группы стабильны,
+    /// как у пула, переживающего тики.
+    fn ordering() -> Arc<Mutex<PeerOrdering>> {
+        Arc::new(Mutex::new(PeerOrdering::with_key([0x5A; 16])))
+    }
+
+    fn group_is_last(ordering: &Arc<Mutex<PeerOrdering>>, ident: &IdentHash) -> bool {
+        ordering
+            .lock()
+            .expect("ordering")
+            .is_last_hop(ident, NOW_MS / 1000)
+    }
+
+    /// i2pd `GetRandomRouter` (`NetDb.cpp:1187-1192`): endpoint обязан
+    /// быть «последним хопом», поэтому селектор не должен отдавать
+    /// роутеров из остальных групп.
+    #[test]
+    fn endpoint_requires_last_hop_group() {
+        let own = own_ri();
+        let peers: Vec<_> = (0..16)
+            .map(|_| make_ri(970, b"R", Addr::PublishedV4, NOW_MS / 1000))
+            .collect();
+        let db = db_of(peers.clone());
+        let inbound = ordering();
+        let outbound = ordering();
+        // Заполняем группы заранее: тест сверяет выбор с теми же
+        // значениями, что увидит селектор.
+        for peer in &peers {
+            inbound
+                .lock()
+                .expect("ordering")
+                .group_of(peer.ident_hash(), NOW_MS / 1000);
+        }
+        let expected: Vec<IdentHash> = peers
+            .iter()
+            .map(FullRouterInfo::ident_hash)
+            .copied()
+            .filter(|ident| group_is_last(&inbound, ident))
+            .collect();
+        assert!(!expected.is_empty(), "нужен хотя бы один last hop");
+        assert!(
+            expected.len() < peers.len(),
+            "нужны и не-last хопы, иначе тест ничего не проверяет"
+        );
+
+        let selector = NetDbPeerSelector::new(&db, &own, NOW_MS)
+            .with_peer_ordering(Arc::clone(&inbound), outbound);
+        for seed in 0..8 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let request = HopRequest {
+                prev: Some(own.ident_hash()),
+                used: &[],
+                endpoint: true,
+                inbound: false,
+            };
+            let hop = selector.select_hop(request, &mut rng).expect("hop");
+            assert!(expected.contains(&hop.ident), "endpoint выбрал не last hop");
+        }
+    }
+
+    /// Не-endpoint не может быть last hop'ом, если он IPv4
+    /// (`NetDb.cpp:1190`); IPv6-исключения у нас нет в этом наборе.
+    #[test]
+    fn non_endpoint_skips_v4_last_hop() {
+        let own = own_ri();
+        let mut last_peer = None;
+        let mut plain_peer = None;
+        for _ in 0..64 {
+            let ri = make_ri(970, b"R", Addr::PublishedV4, NOW_MS / 1000);
+            let ident = *ri.ident_hash();
+            let inbound = ordering();
+            if group_is_last(&inbound, &ident) {
+                last_peer.get_or_insert(ri);
+            } else {
+                plain_peer.get_or_insert(ri);
+            }
+            if last_peer.is_some() && plain_peer.is_some() {
+                break;
+            }
+        }
+        let last_peer = last_peer.expect("last hop");
+        let plain_peer = plain_peer.expect("не-last hop");
+        let plain_ident = *plain_peer.ident_hash();
+
+        let db = db_of(vec![last_peer, plain_peer]);
+        let inbound = ordering();
+        let selector = NetDbPeerSelector::new(&db, &own, NOW_MS)
+            .with_peer_ordering(Arc::clone(&inbound), ordering());
+        let hop = select(&selector, own.ident_hash(), &[], false, false).expect("hop");
+        assert_eq!(hop, plain_ident, "v4 last hop не годится на не-endpoint");
+    }
+
+    /// Если клиентских кандидатов нет, i2pd второй попыткой зовёт
+    /// `GetRandomRouter(..., false)`: фильтр групп снимается, и путь
+    /// всё-таки собирается (`TunnelPool.cpp:577-600`).
+    #[test]
+    fn fallback_without_ordering_still_builds_path() {
+        let own = own_ri();
+        let mut peers = Vec::new();
+        for _ in 0..64 {
+            let ri = make_ri(970, b"R", Addr::PublishedV4, NOW_MS / 1000);
+            let ident = *ri.ident_hash();
+            let inbound = ordering();
+            if !group_is_last(&inbound, &ident) {
+                peers.push(ri);
+            }
+            if peers.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(peers.len(), 3, "нужны только не-last хопы");
+        let db = db_of(peers);
+        let selector =
+            NetDbPeerSelector::new(&db, &own, NOW_MS).with_peer_ordering(ordering(), ordering());
+        assert!(
+            select(&selector, own.ident_hash(), &[], true, false).is_some(),
+            "без клиентских кандидатов i2pd отключает фильтр групп"
+        );
+    }
+
+    /// Exploratory-пул идёт не-клиентским путём (`tryClient == false`),
+    /// поэтому `PeerOrdering` ему не передаётся вообще
+    /// (`TunnelPool.cpp:582-585`).
+    #[test]
+    fn exploratory_ignores_peer_ordering() {
+        let own = own_ri();
+        let mut peers = Vec::new();
+        for _ in 0..64 {
+            let ri = make_ri(970, b"R", Addr::PublishedV4, NOW_MS / 1000);
+            let ident = *ri.ident_hash();
+            let inbound = ordering();
+            if !group_is_last(&inbound, &ident) {
+                peers.push(ri);
+            }
+            if peers.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(peers.len(), 3);
+        let db = db_of(peers);
+        let selector = NetDbPeerSelector::new(&db, &own, NOW_MS)
+            .with_exploratory(true)
+            .with_peer_ordering(ordering(), ordering());
+        assert!(
+            select(&selector, own.ident_hash(), &[], true, false).is_some(),
+            "exploratory не должен фильтровать по группам"
         );
     }
 }

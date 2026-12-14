@@ -428,6 +428,24 @@ fn netdb_interval_is_clamped_like_netdb_start() {
 }
 
 #[test]
+fn persist_profiles_defaults_to_true_and_can_be_disabled() {
+    // `persist.profiles` (`Config.cpp:385`) по умолчанию `true`:
+    // i2pd выключает только запись, загрузка и удаление старых
+    // профилей работают всегда.
+    let config = Settings::load("", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert!(config.persist_profiles);
+
+    let config = Settings::load("[persist]\nprofiles = false\n", &[])
+        .expect("разбор")
+        .resolve()
+        .expect("валидно");
+    assert!(!config.persist_profiles);
+}
+
+#[test]
 fn parses_exploratory_pool() {
     let text = "
 [exploratory.inbound]

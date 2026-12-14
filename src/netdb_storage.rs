@@ -122,6 +122,20 @@ pub trait NetDbStorage: std::fmt::Debug + Send + Sync {
     /// Оставляет профили, для которых `keep` вернул `true`.
     fn retain_profiles(&self, keep: &mut dyn FnMut(&IdentHash, &RouterProfile) -> bool);
 
+    /// Кладёт профиль, **только если его ещё нет**.
+    ///
+    /// Так `GetRouterProfile` (`Profiling.cpp:296-299`) публикует
+    /// результат `RouterProfile::Load`: `g_Profiles.emplace` не
+    /// затирает профиль, который успели обновить параллельно. `true`,
+    /// если профиль вставлен.
+    fn put_profile_if_absent(&self, ident: &IdentHash, profile: RouterProfile) -> bool;
+
+    /// Обходит профили с правом изменения.
+    ///
+    /// Нужно `PersistProfiles` (`Profiling.cpp:349-372`): оно смотрит
+    /// `IsUpdated`/`GetLastPersistTime` и сбрасывает флаг обновления.
+    fn update_all_profiles(&self, update: &mut dyn FnMut(&IdentHash, &mut RouterProfile));
+
     /// Удаляет профиль, возвращает `true`, если он был.
     fn remove_profile(&self, ident: &IdentHash) -> bool;
 
@@ -267,6 +281,21 @@ impl NetDbStorage for MemoryStorage {
     fn retain_profiles(&self, keep: &mut dyn FnMut(&IdentHash, &RouterProfile) -> bool) {
         self.lock_profiles()
             .retain(|ident, profile| keep(ident, profile));
+    }
+
+    fn put_profile_if_absent(&self, ident: &IdentHash, profile: RouterProfile) -> bool {
+        let mut profiles = self.lock_profiles();
+        if profiles.contains_key(ident) {
+            return false;
+        }
+        profiles.insert(*ident, profile);
+        true
+    }
+
+    fn update_all_profiles(&self, update: &mut dyn FnMut(&IdentHash, &mut RouterProfile)) {
+        for (ident, profile) in self.lock_profiles().iter_mut() {
+            update(ident, profile);
+        }
     }
 
     fn remove_profile(&self, ident: &IdentHash) -> bool {

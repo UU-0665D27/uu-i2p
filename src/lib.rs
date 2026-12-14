@@ -115,7 +115,9 @@ pub use database_search_reply::DatabaseSearchReply;
 pub use database_store::{DatabaseStore, ReplyInstruction, StoreType};
 pub use delivery_status::{DELIVERY_STATUS_SIZE, DeliveryStatus};
 pub use ecies_destination::{EciesGarlicDestination, HandleResult};
-pub use ecies_ratchet::{RatchetSession, SessionState, symmetric_tag, unwrap_symmetric_message};
+pub use ecies_ratchet::{
+    LeaseSetAttachment, RatchetSession, SessionState, symmetric_tag, unwrap_symmetric_message,
+};
 pub use error::{I2PError, Result};
 pub use garlic::{Delivery, GarlicClove, parse_garlic_payload, serialize_garlic_payload};
 pub use garlic_block::{
@@ -209,8 +211,7 @@ pub use tunnel_pool::{
     TunnelReplyOutcome, TunnelState, TunnelTest, TunnelTransmit,
 };
 pub use tunnel_reassembly::{
-    FragmentReassembler, MAX_PARTIAL_MESSAGES, MAX_REASSEMBLED_MESSAGE_SIZE,
-    PARTIAL_MESSAGE_EXPIRATION_MS,
+    FragmentReassembler, MAX_REASSEMBLED_MESSAGE_SIZE, PARTIAL_MESSAGE_EXPIRATION_MS,
 };
 pub use variable_tunnel_build::{EncryptedLongRecord, VariableTunnelBuildBody};
 

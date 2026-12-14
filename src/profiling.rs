@@ -5,11 +5,10 @@
 //! отказывает, не отвечает на build-запросы или помечался unreachable,
 //! его не выбирают.
 //!
-//! Соответствует `RouterProfile` из `Profiling.cpp` / `Profiling.h`.
-//! Портирована только **логика**: структура полей, инкременты, пороги
-//! и `IsBad`. Файловая персистентность (`Save`/`Load` через INI,
-//! каталог `peerProfiles/`) — отдельный слой, который появится вместе
-//! с `fs`.
+//! Соответствует `RouterProfile` из `Profiling.cpp` / `Profiling.h`:
+//! структура полей, инкременты, пороги, `IsBad` и файловая
+//! персистентность (`Save`/`Load` в INI, каталог `peerProfiles/` из
+//! [`ProfileStore`]).
 //!
 //! ## Где живут профили
 //!
@@ -25,7 +24,10 @@
 //! - [`crate::netdb::NetDb::delete_obsolete_profiles`] —
 //!   `DeleteObsoleteProfiles`, вызывается из тика роутера.
 //!
-//! `PersistProfiles` (запись на диск) не реализован: `// TODO(fs)`.
+//! Запись на диск — [`ProfileStore`] и [`crate::NetDb`]:
+//! `PersistProfiles`/`SaveProfiles`/`DeleteFilesFromDisk`
+//! (`Profiling.cpp:343-422`). Профиль загружается лениво при первом
+//! обращении (`GetRouterProfile` → `RouterProfile::Load`).
 //!
 //! ## Что НЕ портировано
 //!
@@ -33,7 +35,14 @@
 //!   у нас обновление применяется сразу, а не через очередь на тике.
 
 use rand::Rng;
-use std::net::SocketAddr;
+use std::{
+    fs, io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+use crate::{IdentHash, error::I2PError};
 
 // --- константы -----------------------------------------------------------
 
@@ -308,6 +317,69 @@ impl RouterProfile {
         self.is_duplicated
     }
 
+    /// Сколько build-запросов роутер принял (`m_NumTunnelsAgreed`).
+    #[must_use]
+    pub const fn num_tunnels_agreed(&self) -> u32 {
+        self.num_tunnels_agreed
+    }
+
+    /// Сколько build-запросов роутер отклонил (`m_NumTunnelsDeclined`).
+    #[must_use]
+    pub const fn num_tunnels_declined(&self) -> u32 {
+        self.num_tunnels_declined
+    }
+
+    /// Накопленные «молчания» (`m_NumTunnelsNonReplied`).
+    #[must_use]
+    pub const fn num_tunnels_non_replied(&self) -> f32 {
+        self.num_tunnels_non_replied
+    }
+
+    /// Сколько раз роутера брали в путь (`m_NumTimesTaken`).
+    #[must_use]
+    pub const fn num_times_taken(&self) -> u32 {
+        self.num_times_taken
+    }
+
+    /// Сколько раз роутера отбросили как плохого
+    /// (`m_NumTimesRejected`).
+    #[must_use]
+    pub const fn num_times_rejected(&self) -> u32 {
+        self.num_times_rejected
+    }
+
+    /// Было ли успешное соединение (`m_HasConnected`).
+    #[must_use]
+    pub const fn has_connected(&self) -> bool {
+        self.has_connected
+    }
+
+    /// Время последней пометки unreachable (`m_LastUnreachableTime`).
+    #[must_use]
+    pub const fn last_unreachable_time(&self) -> u64 {
+        self.last_unreachable_time
+    }
+
+    /// Ставит `last_update_time` из файла профиля
+    /// (`RouterProfile::Load`).
+    pub const fn set_last_update_time(&mut self, ts: u64) {
+        self.last_update_time = ts;
+    }
+
+    /// Применяет поля, прочитанные из INI-профиля
+    /// (`RouterProfile::Load`, `Profiling.cpp:115-170`).
+    const fn apply_persisted(&mut self, ini: &ProfileIni) {
+        self.last_unreachable_time = ini.last_unreachable_time;
+        self.num_tunnels_agreed = ini.agreed;
+        self.num_tunnels_declined = ini.declined;
+        self.num_tunnels_non_replied = ini.non_replied;
+        self.num_times_taken = ini.taken;
+        self.num_times_rejected = ini.rejected;
+        self.has_connected = ini.connected;
+        self.is_duplicated = ini.duplicated;
+        self.is_updated = false;
+    }
+
     /// У роутера есть хоть какая-то осмысленная история?
     ///
     /// Соответствует `RouterProfile::IsReal`: успешное соединение,
@@ -457,5 +529,329 @@ impl RouterProfile {
     const fn update_time(&mut self, now_s: u64) {
         self.last_update_time = now_s;
         self.is_updated = true;
+    }
+}
+
+// --- персистентность -----------------------------------------------------
+
+/// Каталог профилей внутри `datadir`
+/// (`i2p::fs::HashedStorage ("peerProfiles", ...)`).
+pub const PROFILES_DIR: &str = "peerProfiles";
+
+/// Префикс файла профиля (`"profile-"`).
+pub const PROFILE_PREFIX: &str = "profile-";
+
+/// Расширение файла профиля (`"txt"`).
+pub const PROFILE_SUFFIX: &str = ".txt";
+
+/// Как часто обновлённые профили пишутся на диск
+/// (`PEER_PROFILE_PERSIST_INTERVAL`, `Profiling.h:49`), с.
+pub const PEER_PROFILE_PERSIST_INTERVAL: u64 = 1320;
+
+/// Подкаталог профиля: `p<первый символ base64>`.
+///
+/// Как `fs::HashedStorage` для netDb, но с префиксом `p`
+/// (`Profiling.cpp:22`).
+#[must_use]
+pub fn subdir_for(ident: &IdentHash) -> String {
+    let encoded = ident.to_base64();
+    let first = encoded.chars().next().unwrap_or('A');
+    format!("p{first}")
+}
+
+/// Имя файла: `profile-<base64>.txt`.
+#[must_use]
+pub fn file_name_for(ident: &IdentHash) -> String {
+    format!("{PROFILE_PREFIX}{}{PROFILE_SUFFIX}", ident.to_base64())
+}
+
+/// Полный путь профиля в хранилище с корнем `root`
+/// (= `datadir/peerProfiles`).
+#[must_use]
+pub fn path_for(root: &Path, ident: &IdentHash) -> PathBuf {
+    root.join(subdir_for(ident)).join(file_name_for(ident))
+}
+
+/// Поля INI-профиля, которые читает и пишет i2pd
+/// (`RouterProfile::Save`/`Load`, `Profiling.cpp:75-180`).
+///
+/// `stan`-секция не портирована: в [`RouterProfile`] нет её полей.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProfileIni {
+    /// `lastupdatetimestamp` (0 — в файле не было).
+    pub last_update_time: u64,
+    /// `lastunreachabletime`.
+    pub last_unreachable_time: u64,
+    /// `[participation] agreed`.
+    pub agreed: u32,
+    /// `[participation] declined`.
+    pub declined: u32,
+    /// `[participation] nonreplied`.
+    pub non_replied: f32,
+    /// `[usage] taken`.
+    pub taken: u32,
+    /// `[usage] rejected`.
+    pub rejected: u32,
+    /// `[usage] connected`.
+    pub connected: bool,
+    /// `[usage] duplicated`.
+    pub duplicated: bool,
+}
+
+/// Разбирает INI-профиль.
+///
+/// Повторяет `RouterProfile::Load` (`Profiling.cpp:115-170`): ключи
+/// чтятся из секций `participation`/`usage`, неизвестные ключи и
+/// секции (`stan`, будущие) игнорируются. Отличие в ошибках: i2pd
+/// ловит исключение boost и оставляет профиль пустым, мы возвращаем
+/// [`I2PError::Malformed`], чтобы вызывающий залогировал причину, а
+/// фаззер увидел её как отказ парсера.
+///
+/// # Errors
+///
+/// - [`I2PError::Malformed`] — строка не `key=value`/`[section]` или
+///   число/bool не разбирается;
+/// - [`I2PError::Malformed`] — `nonreplied` отрицательный или
+///   не-конечный: i2pd принял бы такое значение, а следующее
+///   `(int)m_NumTunnelsNonReplied` в `IsBad` — UB
+///   (`Profiling.cpp:289`).
+pub fn parse_profile_ini(text: &str) -> Result<ProfileIni, I2PError> {
+    let mut ini = ProfileIni::default();
+    let mut section = "";
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some(name) = rest.strip_suffix(']') else {
+                return Err(I2PError::Malformed("profile ini: section без `]`"));
+            };
+            section = match name.trim() {
+                "participation" => "participation",
+                "usage" => "usage",
+                _ => "other",
+            };
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(I2PError::Malformed("profile ini: строка без `=`"));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match (section, key) {
+            ("", "lastupdatetimestamp") => ini.last_update_time = parse_u64(value)?,
+            ("", "lastunreachabletime") => ini.last_unreachable_time = parse_u64(value)?,
+            ("participation", "agreed") => ini.agreed = parse_u32(value)?,
+            ("participation", "declined") => ini.declined = parse_u32(value)?,
+            ("participation", "nonreplied") => {
+                let parsed = value
+                    .parse::<f32>()
+                    .map_err(|_| I2PError::Malformed("profile ini: nonreplied"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(I2PError::Malformed("profile ini: nonreplied вне диапазона"));
+                }
+                ini.non_replied = parsed;
+            }
+            ("usage", "taken") => ini.taken = parse_u32(value)?,
+            ("usage", "rejected") => ini.rejected = parse_u32(value)?,
+            ("usage", "connected") => ini.connected = parse_bool(value)?,
+            ("usage", "duplicated") => ini.duplicated = parse_bool(value)?,
+            // `stan` и неизвестные ключи: i2pd читает `stan` при
+            // наличии, у нас этих полей нет. Устаревший `lastupdatetime`
+            // (`%Y-%b-%d %H:%M:%S`) i2pd берёт только при отсутствии
+            // `lastupdatetimestamp`; формат не поддержан, профиль с ним
+            // останется с текущим временем.
+            _ => {}
+        }
+    }
+    Ok(ini)
+}
+
+fn parse_u64(value: &str) -> Result<u64, I2PError> {
+    value
+        .parse()
+        .map_err(|_| I2PError::Malformed("profile ini: ожидалось целое"))
+}
+
+fn parse_u32(value: &str) -> Result<u32, I2PError> {
+    value
+        .parse()
+        .map_err(|_| I2PError::Malformed("profile ini: ожидалось целое"))
+}
+
+/// `boost::property_tree` читает bool как `true/false/1/0`.
+fn parse_bool(value: &str) -> Result<bool, I2PError> {
+    match value {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(I2PError::Malformed("profile ini: ожидался bool")),
+    }
+}
+
+/// Сериализует профиль в INI так, как это делает
+/// `RouterProfile::Save` (`Profiling.cpp:75-113`).
+///
+/// `nonreplied` пишется через `Display` (короткая точная запись); i2pd
+/// печатает `float` с точностью 6 значащих цифр. Оба варианта читаются
+/// `boost::property_tree`, а файл — локальный кэш, не проводной формат.
+#[must_use]
+pub fn render_profile_ini(profile: &RouterProfile) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "lastupdatetimestamp={}", profile.last_update_time());
+    if profile.last_unreachable_time() != 0 {
+        let _ = writeln!(
+            out,
+            "lastunreachabletime={}",
+            profile.last_unreachable_time()
+        );
+    }
+    out.push_str("\n[participation]\n");
+    let _ = writeln!(out, "agreed={}", profile.num_tunnels_agreed());
+    let _ = writeln!(out, "declined={}", profile.num_tunnels_declined());
+    let _ = writeln!(out, "nonreplied={}", profile.num_tunnels_non_replied());
+    out.push_str("\n[usage]\n");
+    let _ = writeln!(out, "taken={}", profile.num_times_taken());
+    let _ = writeln!(out, "rejected={}", profile.num_times_rejected());
+    let _ = writeln!(out, "connected={}", profile.has_connected());
+    if profile.is_duplicated() {
+        out.push_str("duplicated=true\n");
+    }
+    out
+}
+
+/// Файловое хранилище профилей: `datadir/peerProfiles/p<C>/profile-<id>.txt`.
+///
+/// Мост между [`RouterProfile`] и диском, как `g_ProfilesStorage` в
+/// i2pd. Решения о том, **что** и **когда** сохранять, принимает
+/// [`crate::NetDb`] (`PersistProfiles`/`SaveProfiles`), сюда вынесены
+/// только `Save`, `Load` и удаление старых файлов.
+#[derive(Debug, Clone)]
+pub struct ProfileStore {
+    root: PathBuf,
+}
+
+impl ProfileStore {
+    /// Хранилище в `<datadir>/peerProfiles`.
+    #[must_use]
+    pub fn new(datadir: &Path) -> Self {
+        Self {
+            root: datadir.join(PROFILES_DIR),
+        }
+    }
+
+    /// Корень хранилища.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Читает профиль (`RouterProfile::Load`, `Profiling.cpp:115-180`).
+    ///
+    /// Нет файла или он битый — пустой профиль: i2pd логирует и
+    /// оставляет defaults. `now_s` нужен для проверки срока годности
+    /// (`PEER_PROFILE_EXPIRATION_TIMEOUT`).
+    #[must_use]
+    pub fn load(&self, ident: &IdentHash, now_s: u64) -> RouterProfile {
+        let path = path_for(&self.root, ident);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                tracing::debug!(path = %path.display(), "profiling: профиля ещё нет");
+                return RouterProfile::new(now_s);
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "profiling: профиль не прочитан");
+                return RouterProfile::new(now_s);
+            }
+        };
+        let ini = match parse_profile_ini(&text) {
+            Ok(ini) => ini,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "profiling: битый профиль");
+                return RouterProfile::new(now_s);
+            }
+        };
+        let mut profile = RouterProfile::new(now_s);
+        // `RouterProfile::Load` (`Profiling.cpp:133-172`): timestamp
+        // применяется, только если профиль не устарел; иначе
+        // `*this = RouterProfile ()`, то есть свежий профиль с
+        // `last_update_time = now_s`.
+        if ini.last_update_time != 0
+            && now_s.wrapping_sub(ini.last_update_time) < PEER_PROFILE_EXPIRATION_TIMEOUT
+        {
+            profile.set_last_update_time(ini.last_update_time);
+            profile.apply_persisted(&ini);
+        }
+        profile.set_updated(false);
+        profile
+    }
+
+    /// Пишет профиль (`RouterProfile::Save`, `Profiling.cpp:75-113`).
+    ///
+    /// # Errors
+    ///
+    /// [`I2PError::Io`] — каталог/файл не создаётся.
+    pub fn save(&self, ident: &IdentHash, profile: &RouterProfile) -> Result<(), I2PError> {
+        let path = path_for(&self.root, ident);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|error| I2PError::Io(format!("{}: {error}", dir.display())))?;
+        }
+        fs::write(&path, render_profile_ini(profile))
+            .map_err(|error| I2PError::Io(format!("{}: {error}", path.display())))
+    }
+
+    /// Удаляет файлы профилей с mtime старше
+    /// [`PEER_PROFILE_EXPIRATION_TIMEOUT`] (`DeleteFilesFromDisk`,
+    /// `Profiling.cpp:387-405`). Возвращает число удалённых.
+    pub fn delete_expired_files(&self, now_s: u64) -> usize {
+        let mut removed = 0;
+        let Ok(dirs) = fs::read_dir(&self.root) else {
+            return 0;
+        };
+        for dir in dirs.flatten() {
+            if !dir.path().is_dir() {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(dir.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with(PROFILE_PREFIX) || !name.ends_with(PROFILE_SUFFIX) {
+                    continue;
+                }
+                let Ok(metadata) = file.metadata() else {
+                    tracing::warn!(path = %path.display(), "profiling: не удалось stat()");
+                    continue;
+                };
+                let Ok(modified) = metadata.modified() else {
+                    continue;
+                };
+                let Ok(mtime) = modified.duration_since(UNIX_EPOCH) else {
+                    continue;
+                };
+                let mtime = mtime.as_secs();
+                // `DeleteFilesFromDisk` (`Profiling.cpp:397`):
+                // `now - st_mtime >= TIMEOUT`, где оба — `time_t`
+                // (знаковый). Файл «из будущего» даёт отрицательную
+                // разницу и не удаляется.
+                let expired = now_s
+                    .checked_sub(mtime)
+                    .is_some_and(|age| age >= PEER_PROFILE_EXPIRATION_TIMEOUT);
+                if expired {
+                    tracing::debug!(path = %path.display(), "profiling: старый профиль удалён");
+                    if fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
     }
 }

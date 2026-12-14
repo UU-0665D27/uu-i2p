@@ -2952,10 +2952,23 @@ netDb не хранил профили, `checkIsReal` и `IsBad` не дейст
 `tests/router.rs` (+2: профиль делают реальным входящее SSU2 и
 NTCP2, исходящее SSU2 — нет; устаревшие профили удаляются на тике).
 
-Не сделано: `PersistProfiles`/`LoadProfiles` (файлы `peerProfiles/`) —
-`// TODO(fs)`; повторное включение выключенного флудфилла в
+Не сделано: повторное включение выключенного флудфилла в
 `SetUnreachable` — `// TODO(floodfill)`; `m_LastEndpoint` SSU2;
 `IsSlow`/фильтрация дальнего конца по транспортам.
+
+`PersistProfiles`/`LoadProfiles` сделаны (`src/profiling.rs`):
+`ProfileStore` пишет `datadir/peerProfiles/p<C>/profile-<base64>.txt`
+(`p<C>` — первый символ base64, как `GetProfilesDir` в i2pd),
+`RouterProfile::Load` отбрасывает файл с `lastupdatetimestamp` старше
+`PEER_PROFILE_EXPIRATION_TIMEOUT`, а `NetDb::persist_profiles` повторяет
+`PersistProfiles` (`:1320` по `lastPersistTime`, затем выброс из памяти
+неактивных дольше `max(lastUpdate,lastAccess)+1320`). Тики — отдельные,
+как `NetDb::Manage`: persist каждые `1500 + rng()%900` с, удаление
+устаревших каждые `5400 + rng()%2400` с (`NetDb.cpp:175-212`);
+`Router::drop` зовёт `save_profiles` (`SaveProfiles`, только `IsUseful`).
+`persist.profiles` (`Config.cpp:385`, дефолт `true`) выключает только
+запись. Тесты: `tests/profiling.rs`, `tests/netdb.rs`, `tests/conf.rs`;
+фаззер `ProfileIni`.
 
 ## Грепы следующей итерации
 

@@ -27,11 +27,20 @@
 //!
 //! ## Ограничения
 //!
-//! - не больше [`MAX_PARTIAL_MESSAGES`] незавершённых сообщений;
-//! - суммарный размер собираемого сообщения не больше
-//!   [`MAX_REASSEMBLED_MESSAGE_SIZE`];
+//! - суммарный размер собираемого сообщения — меньше
+//!   [`MAX_REASSEMBLED_MESSAGE_SIZE`] (как `len + size <
+//!   I2NP_MAX_MESSAGE_SIZE` в `ConcatFollowOnFragment`,
+//!   `TunnelEndpoint.cpp:206-213`);
 //! - незавершённое сообщение живёт [`PARTIAL_MESSAGE_EXPIRATION_MS`]
-//!   миллисекунд, дальше вычищается через [`FragmentReassembler::cleanup`].
+//!   миллисекунд, дальше вычищается через [`FragmentReassembler::cleanup`]
+//!   (`TunnelEndpoint::Cleanup`, `:356-377`).
+//!
+//! Предела по **числу** незавершённых сообщений нет: в i2pd
+//! `m_IncompleteMessages`/`m_OutOfSequenceFragments` тоже растут без
+//! счётчика и чистятся только по времени (см. `notes/i2pd-bugs.md`,
+//! запись 47 — orignal сознательно отказался вводить предел: это поток
+//! одного туннеля). Наш прежний лимит `MAX_PARTIAL_MESSAGES` был
+//! выдуман и снят, чтобы зеркало не расходилось с i2pd.
 //!
 //! ## Отличия от i2pd
 //!
@@ -51,22 +60,19 @@ use crate::tunnel_fragments::{
 };
 use crate::tunnel_messages::TunnelDataBody;
 
-/// Максимум незавершённых сообщений, которые держим одновременно.
+/// Срок жизни незавершённого сообщения (мс).
 ///
-/// Как `MAX_PARTIAL_MESSAGES` в i2pd: ограничение на память, а не на
-/// протокол. При переполнении новые сообщения отбрасываются.
-pub const MAX_PARTIAL_MESSAGES: usize = 64;
-
-/// Время жизни незавершённого сообщения (мс).
-///
-/// Фрагменты одного сообщения идут подряд, минута с большим запасом.
-pub const PARTIAL_MESSAGE_EXPIRATION_MS: u64 = 60_000;
+/// `I2NP_MESSAGE_EXPIRATION_TIMEOUT` (`I2NPProtocol.h:159`): i2pd
+/// `TunnelEndpoint::Cleanup` (`:356-377`) удаляет `m_IncompleteMessages`
+/// и `m_OutOfSequenceFragments` старше `receiveTime + 8000`.
+pub const PARTIAL_MESSAGE_EXPIRATION_MS: u64 = 8_000;
 
 /// Максимальный размер собираемого I2NP-сообщения.
 ///
-/// 63 фрагмента по 1003 байта дают ~63 КБ, поэтому ограничение
-/// фактически неактивно, но защищает от выделения памяти по
-/// злонамеренно составленным фрагментам.
+/// `ConcatFollowOnFragment` (`TunnelEndpoint.cpp:206-213`) продолжает
+/// сборку, только пока `len + size < I2NP_MAX_MESSAGE_SIZE`; при
+/// равенстве сообщение уже отбрасывается. 63 фрагмента по 1003 байта
+/// дают ~63 КБ, так что предел фактически неактивен.
 pub const MAX_REASSEMBLED_MESSAGE_SIZE: usize = I2NP_MAX_MESSAGE_SIZE;
 
 /// Сообщение, у которого уже есть первый фрагмент, но ещё нет последнего.
@@ -162,16 +168,10 @@ impl FragmentReassembler {
                 delivery,
                 msg_id: None,
             } => {
-                // Сообщение не фрагментировано — принимаем сразу,
-                // если влезает в лимит.
-                if fragment.data.len() > MAX_REASSEMBLED_MESSAGE_SIZE {
-                    warn!(
-                        len = fragment.data.len(),
-                        limit = MAX_REASSEMBLED_MESSAGE_SIZE,
-                        "fragment reassembly: unfragmented message too large; dropped"
-                    );
-                    return;
-                }
+                // Нефрагментированное сообщение i2pd отдаёт
+                // `HandleNextMessage` без проверки размера
+                // (`TunnelEndpoint.cpp:321-355`): буфер уже ограничен
+                // размером блока туннельного сообщения.
                 let block = TunnelMessageBlock {
                     delivery: delivery.clone(),
                     message: fragment.data.clone(),
@@ -192,23 +192,6 @@ impl FragmentReassembler {
                     trace!(
                         msg_id,
                         "fragment reassembly: duplicate first fragment; ignored"
-                    );
-                    return;
-                }
-                if self.partial.len() >= MAX_PARTIAL_MESSAGES {
-                    warn!(
-                        msg_id,
-                        limit = MAX_PARTIAL_MESSAGES,
-                        "fragment reassembly: too many partial messages; new one dropped"
-                    );
-                    return;
-                }
-                if fragment.data.len() > MAX_REASSEMBLED_MESSAGE_SIZE {
-                    warn!(
-                        msg_id,
-                        len = fragment.data.len(),
-                        limit = MAX_REASSEMBLED_MESSAGE_SIZE,
-                        "fragment reassembly: first fragment too large; dropped"
                     );
                     return;
                 }
@@ -269,7 +252,7 @@ impl FragmentReassembler {
                 return;
             }
             partial.size += data.len();
-            if partial.size > MAX_REASSEMBLED_MESSAGE_SIZE {
+            if partial.size >= MAX_REASSEMBLED_MESSAGE_SIZE {
                 true
             } else {
                 partial.parts.insert(fragment_num, data.to_vec());
@@ -356,13 +339,16 @@ impl FragmentReassembler {
     /// Вычищает сообщения, простоявшие дольше
     /// [`PARTIAL_MESSAGE_EXPIRATION_MS`].
     ///
+    /// Как `TunnelEndpoint::Cleanup`: удаляет, если
+    /// `now > started + timeout`.
+    ///
     /// # Returns
     ///
     /// Сколько сообщений выброшено.
     pub fn cleanup(&mut self, now_ms: u64) -> usize {
         let before = self.partial.len();
         self.partial
-            .retain(|_, p| now_ms.saturating_sub(p.started_ms) <= PARTIAL_MESSAGE_EXPIRATION_MS);
+            .retain(|_, p| now_ms <= p.started_ms.saturating_add(PARTIAL_MESSAGE_EXPIRATION_MS));
         let removed = before - self.partial.len();
         if removed > 0 {
             debug!(

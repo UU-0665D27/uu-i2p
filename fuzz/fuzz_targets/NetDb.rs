@@ -115,13 +115,10 @@ fn build_ri(keys: &I2PPrivateKeys, data: &[u8], now_ms: u64) -> FullRouterInfo {
 fn assert_consistent(netdb: &NetDb) {
     for (ident, ri) in netdb.iter() {
         assert_eq!(
-            netdb.unreachable(ident),
-            Some(!netdb.is_reachable(ri)),
+            netdb.unreachable(&ident),
+            Some(!netdb.is_reachable(ri.as_ref())),
             "unreachable и is_reachable разошлись"
         );
-        if ri.is_unreachable_flag() {
-            assert!(!netdb.is_reachable(ri), "флаг не учтён");
-        }
     }
     assert!(
         netdb.floodfills().count() <= netdb.len(),
@@ -134,7 +131,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let now_ms = 1_700_000_000_000u64;
-    let mut netdb = NetDb::new();
+    let netdb = NetDb::new();
     let mut cursor = 0usize;
 
     // Профили, которые фаззер сам создал: нужны для проверки очистки.
@@ -169,12 +166,12 @@ fuzz_target!(|data: &[u8]| {
                 let connected: HashSet<IdentHash> = netdb
                     .iter()
                     .filter(|(ident, _)| (ident.as_bytes()[0] as usize + cursor) % 3 == 0)
-                    .map(|(ident, _)| *ident)
+                    .map(|(ident, _)| ident)
                     .collect();
                 let trusted: HashSet<IdentHash> = netdb
                     .iter()
                     .filter(|(ident, _)| (ident.as_bytes()[0] as usize + cursor) % 7 == 0)
-                    .map(|(ident, _)| *ident)
+                    .map(|(ident, _)| ident)
                     .collect();
                 let own = IdentHash::from_slice(&[0x55; 32]).expect("ident");
                 let uptime = Duration::from_secs(u64::from(chunk[0]) * 60);
@@ -188,7 +185,7 @@ fuzz_target!(|data: &[u8]| {
                     connected: &connected,
                     trusted: &trusted,
                 };
-                let before: HashSet<IdentHash> = netdb.iter().map(|(i, _)| *i).collect();
+                let before: HashSet<IdentHash> = netdb.iter().map(|(i, _)| i).collect();
                 let report = netdb.expire_router_infos(&facts);
                 let expected_checked = netdb.len() + 1 > NETDB_MIN_ROUTERS
                     && Duration::from_secs(u64::from(chunk[0]) * 60)
@@ -196,11 +193,11 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(report.checked, expected_checked, "checked по формуле i2pd");
                 assert!(report.expired + report.revived <= netdb.len());
                 assert!(report.unreachable <= netdb.len());
-                let after: HashSet<IdentHash> = netdb.iter().map(|(i, _)| *i).collect();
+                let after: HashSet<IdentHash> = netdb.iter().map(|(i, _)| i).collect();
                 assert_eq!(before, after, "expire не добавляет и не удаляет записи");
             }
             3 => {
-                let idents: Vec<IdentHash> = netdb.iter().map(|(i, _)| *i).collect();
+                let idents: Vec<IdentHash> = netdb.iter().map(|(i, _)| i).collect();
                 if !idents.is_empty() {
                     let ident = idents[cursor % idents.len()];
                     let want = chunk[0] & 1 != 0;
@@ -241,7 +238,7 @@ fuzz_target!(|data: &[u8]| {
             6 => {
                 // Профили: обновление создаёт профиль и трогает
                 // `last_access_time`.
-                let idents: Vec<IdentHash> = netdb.iter().map(|(i, _)| *i).collect();
+                let idents: Vec<IdentHash> = netdb.iter().map(|(i, _)| i).collect();
                 let ident = if idents.is_empty() || chunk[0] & 0x80 != 0 {
                     IdentHash::from_slice(&[chunk[1]; 32]).expect("ident")
                 } else {

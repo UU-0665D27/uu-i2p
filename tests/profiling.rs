@@ -483,3 +483,170 @@ fn has_last_endpoint_requires_family_address_and_port() {
     p.set_last_endpoint("[::]:5555".parse().expect("unspecified v6"));
     assert!(!p.has_last_endpoint(false), "unspecified v6 не годится");
 }
+
+// --- персистентность профилей --------------------------------------------
+
+/// Временный каталог под `peerProfiles`.
+///
+/// Тесты не должны зависеть от порядка запуска: каталог уникален по
+/// тегу и PID, старый сносится.
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("uu-i2p-profiling-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).expect("temp dir");
+    path
+}
+
+fn temp_ident() -> uu_i2p::IdentHash {
+    *uu_i2p::private_keys::I2PPrivateKeys::generate_default()
+        .expect("keys")
+        .public()
+        .ident_hash()
+}
+
+#[test]
+fn profile_ini_round_trip() {
+    let mut p = RouterProfile::new(1_000);
+    p.connected(1_100);
+    p.tunnel_build_response(0, 1_200);
+    p.tunnel_build_response(30, 1_300);
+    p.tunnel_non_replied(2, 1_400);
+    p.set_unreachable(true, 1_500);
+    p.set_duplicated();
+
+    let text = uu_i2p::profiling::render_profile_ini(&p);
+    let parsed = uu_i2p::profiling::parse_profile_ini(&text).expect("разбор");
+    assert_eq!(parsed.last_update_time, 1_500);
+    assert_eq!(parsed.last_unreachable_time, 1_500);
+    assert_eq!(parsed.agreed, 1);
+    assert_eq!(parsed.declined, 1);
+    assert!((parsed.non_replied - 0.5).abs() < f32::EPSILON);
+    assert!(parsed.connected);
+    assert!(parsed.duplicated);
+}
+
+#[test]
+fn profile_path_matches_hashed_storage() {
+    let ident = temp_ident();
+    let dir = std::path::PathBuf::from("/datadir");
+    let base64 = ident.to_base64();
+    let first = base64.chars().next().expect("base64");
+    assert_eq!(uu_i2p::profiling::subdir_for(&ident), format!("p{first}"));
+    assert_eq!(
+        uu_i2p::profiling::file_name_for(&ident),
+        format!("profile-{base64}.txt")
+    );
+    assert_eq!(
+        uu_i2p::profiling::path_for(&dir, &ident),
+        dir.join(format!("p{first}"))
+            .join(format!("profile-{base64}.txt"))
+    );
+    assert_eq!(
+        uu_i2p::profiling::ProfileStore::new(&dir).root(),
+        dir.join("peerProfiles")
+    );
+}
+
+#[test]
+fn profile_store_saves_and_loads_counters() {
+    let root = temp_dir("store-roundtrip");
+    let store = uu_i2p::profiling::ProfileStore::new(&root);
+    let ident = temp_ident();
+
+    let mut p = RouterProfile::new(1_000);
+    p.connected(1_100);
+    p.set_unreachable(true, 1_200);
+    p.set_duplicated();
+    store.save(&ident, &p).expect("save");
+
+    let path = uu_i2p::profiling::path_for(store.root(), &ident);
+    assert!(path.is_file(), "файл профиля создан");
+
+    let mut loaded = store.load(&ident, 1_300);
+    assert_eq!(loaded.last_update_time(), 1_200);
+    assert!(loaded.has_connected());
+    assert!(loaded.is_duplicated());
+    assert!(loaded.is_unreachable(1_300));
+    assert!(!loaded.is_updated(), "загруженный профиль не «грязный»");
+}
+
+#[test]
+fn missing_profile_file_gives_empty_profile() {
+    let root = temp_dir("store-missing");
+    let store = uu_i2p::profiling::ProfileStore::new(&root);
+    let ident = temp_ident();
+    let loaded = store.load(&ident, 5_000);
+    assert_eq!(loaded.last_update_time(), 5_000);
+    assert!(!loaded.is_real());
+    assert!(!loaded.is_updated());
+}
+
+#[test]
+fn expired_profile_file_keeps_only_defaults() {
+    let root = temp_dir("store-expired");
+    let store = uu_i2p::profiling::ProfileStore::new(&root);
+    let ident = temp_ident();
+    let path = uu_i2p::profiling::path_for(store.root(), &ident);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("dirs");
+    // `lastupdatetimestamp` старше `PEER_PROFILE_EXPIRATION_TIMEOUT`:
+    // i2pd делает `*this = RouterProfile ()`, то есть счётчики не
+    // применяются (`Profiling.cpp:169-172`).
+    let old = 1_000;
+    let now_s = old + uu_i2p::profiling::PEER_PROFILE_EXPIRATION_TIMEOUT + 1;
+    std::fs::write(
+        &path,
+        format!("lastupdatetimestamp={old}\n[participation]\nagreed=5\n"),
+    )
+    .expect("write");
+
+    let loaded = store.load(&ident, now_s);
+    assert_eq!(loaded.last_update_time(), now_s, "сброс на текущее время");
+    assert_eq!(
+        loaded.num_tunnels_agreed(),
+        0,
+        "старые счётчики не читаются"
+    );
+    assert!(!loaded.is_real());
+}
+
+#[test]
+fn negative_non_replied_is_rejected() {
+    // i2pd `boost::property_tree` прочитал бы отрицательное значение, а
+    // следующее `(int)m_NumTunnelsNonReplied` в `IsBad` — UB; поэтому
+    // наш разбор его отвергает (`Profiling.cpp:289`).
+    let err = uu_i2p::profiling::parse_profile_ini("[participation]\nnonreplied=-1\n")
+        .expect_err("отрицательное значение");
+    assert!(matches!(err, uu_i2p::I2PError::Malformed(_)));
+}
+
+#[test]
+fn delete_expired_files_removes_only_old() {
+    let root = temp_dir("store-cleanup");
+    let store = uu_i2p::profiling::ProfileStore::new(&root);
+    let old_ident = temp_ident();
+    let fresh_ident = temp_ident();
+    let mut p = RouterProfile::new(1_000);
+    p.connected(1_000);
+    store.save(&old_ident, &p).expect("save old");
+    store.save(&fresh_ident, &p).expect("save fresh");
+
+    // `DeleteFilesFromDisk` (`Profiling.cpp:387-405`) смотрит mtime.
+    let old_path = uu_i2p::profiling::path_for(store.root(), &old_ident);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&old_path)
+        .expect("open");
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+    file.set_times(std::fs::FileTimes::new().set_modified(stamp))
+        .expect("mtime");
+    drop(file);
+
+    let now_s = 1_000 + uu_i2p::profiling::PEER_PROFILE_EXPIRATION_TIMEOUT;
+    let removed = store.delete_expired_files(now_s);
+    assert_eq!(removed, 1, "удалён только старый файл");
+    assert!(!old_path.is_file());
+    assert!(
+        uu_i2p::profiling::path_for(store.root(), &fresh_ident).is_file(),
+        "свежий профиль остался"
+    );
+}

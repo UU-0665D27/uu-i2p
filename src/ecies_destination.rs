@@ -34,7 +34,7 @@
 use crate::{
     EciesGarlicClove,
     crypto::I2PX25519Keys,
-    ecies_ratchet::{RatchetSession, SessionState},
+    ecies_ratchet::{LeaseSetAttachment, RatchetSession, SessionState},
     error::{I2PError, Result},
     garlic_block::GarlicBlock,
 };
@@ -76,6 +76,10 @@ pub struct HandleResult {
 pub struct EciesGarlicDestination {
     local_static: I2PX25519Keys,
     sessions: HashMap<[u8; 32], RatchetSession>,
+    /// Прикладывать ли свой `LeaseSet2` в сессиях этого окружения
+    /// (`attachLeaseSet` в конструкторе i2pd-сессии): `true` у
+    /// destination'а, `false` у router garlic.
+    attach_lease_set: bool,
 }
 
 impl EciesGarlicDestination {
@@ -85,6 +89,18 @@ impl EciesGarlicDestination {
         Self {
             local_static,
             sessions: HashMap::new(),
+            attach_lease_set: false,
+        }
+    }
+
+    /// То же, что [`Self::new`], но сессии прикладывают наш
+    /// `LeaseSet2` — для garlic'а своего destination'а.
+    #[must_use]
+    pub fn with_lease_set_attach(local_static: I2PX25519Keys) -> Self {
+        Self {
+            local_static,
+            sessions: HashMap::new(),
+            attach_lease_set: true,
         }
     }
 
@@ -161,9 +177,63 @@ impl EciesGarlicDestination {
         extra: &[GarlicBlock],
     ) -> Result<Vec<u8>> {
         let session = self.sessions.entry(remote_static).or_insert_with(|| {
-            RatchetSession::new_initiator(clone_x25519_keys(&self.local_static), remote_static)
+            RatchetSession::new_initiator_with_lease_set(
+                clone_x25519_keys(&self.local_static),
+                remote_static,
+                self.attach_lease_set,
+            )
         });
         session.wrap_blocks_extra(now_ms, cloves, extra)
+    }
+
+    /// Нужно ли приложить свой `LeaseSet2` в следующее сообщение
+    /// сессии. Сессия создаётся, если её ещё нет (как при отправке NS).
+    pub fn lease_set_needs_attach(&mut self, remote_static: &[u8; 32], now_ms: u64) -> bool {
+        let attach = self.attach_lease_set;
+        let local = clone_x25519_keys(&self.local_static);
+        let session = self.sessions.entry(*remote_static).or_insert_with(|| {
+            RatchetSession::new_initiator_with_lease_set(local, *remote_static, attach)
+        });
+        session.lease_set_needs_attach(now_ms)
+    }
+
+    /// То же, но только для уже существующей сессии: не создаёт
+    /// новую (нужно в ответе NSR, где сессия уже есть).
+    pub fn lease_set_needs_attach_existing(
+        &mut self,
+        remote_static: &[u8; 32],
+        now_ms: u64,
+    ) -> bool {
+        self.sessions
+            .get_mut(remote_static)
+            .is_some_and(|session| session.lease_set_needs_attach(now_ms))
+    }
+
+    /// Отмечает, что `LeaseSet2` уходит в собираемом сообщении: для
+    /// existing-session это ставит `AckRequest` и переводит статус в
+    /// `Submitted` (`CreatePayload`, `:1176-1185`).
+    pub fn mark_lease_set_attached(&mut self, remote_static: &[u8; 32], now_ms: u64) {
+        if let Some(session) = self.sessions.get_mut(remote_static) {
+            session.mark_lease_set_attached(now_ms);
+        }
+    }
+
+    /// Состояние прикладывания `LeaseSet2` в сессии (для тестов и
+    /// диагностики).
+    #[must_use]
+    pub fn lease_set_status(&self, remote_static: &[u8; 32]) -> Option<LeaseSetAttachment> {
+        self.sessions
+            .get(remote_static)
+            .map(RatchetSession::lease_set_status)
+    }
+
+    /// Наш `LeaseSet2` обновился: приложить его в следующем сообщении
+    /// каждой сессии (`GarlicDestination::SetLeaseSetUpdated`,
+    /// `Garlic.cpp:932-941`).
+    pub fn set_lease_set_updated(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.set_lease_set_updated();
+        }
     }
 
     /// `msgID`, подтверждённые пиром (пришли в `Ack`-блоках) —
@@ -238,7 +308,10 @@ impl EciesGarlicDestination {
         }
 
         // 3. NS: новая incoming-сессия.
-        let mut session = RatchetSession::new_responder(clone_x25519_keys(&self.local_static));
+        let mut session = RatchetSession::new_responder_with_lease_set(
+            clone_x25519_keys(&self.local_static),
+            self.attach_lease_set,
+        );
         let blocks = session.handle_blocks(wire)?;
         let remote_static = session.remote_static().copied().ok_or(I2PError::Malformed(
             "ecies_dest: NS did not yield remote static",

@@ -244,6 +244,24 @@ fn attach_fake(router: &mut Router, kind: Transport) -> Arc<FakeTransport> {
     transport
 }
 
+/// Регистрирует «уже установленную» сессию с пиром.
+///
+/// Ответы i2pd шлёт через `Transports::SendMessage`, а тот дозванивается
+/// по RI, если сессии нет. В тестах нет ни RI, ни реального дозвона,
+/// поэтому отмечаем сессию так же, как это сделал бы транспорт.
+async fn establish(router: &mut Router, kind: Transport, ident: IdentHash) {
+    router
+        .handle_event(
+            kind,
+            TransportEvent::Established {
+                ident,
+                incoming: false,
+            },
+        )
+        .await
+        .expect("established");
+}
+
 // --- тестовая политика -----------------------------------------------------
 
 /// Политика теста: интервалы публикации и ответ на `DatabaseLookup`.
@@ -621,6 +639,7 @@ async fn database_store_ack_goes_through_reply_tunnel() {
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (from, ri_bytes) = foreign_ri(false);
     let (gateway, _) = foreign_ri(false);
+    establish(&mut router, Transport::Ssu2, gateway).await;
 
     let store = DatabaseStore::new_router_info(
         from,
@@ -672,6 +691,7 @@ async fn database_lookup_is_answered_when_policy_allows() {
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
+    establish(&mut router, Transport::Ssu2, asker).await;
 
     router
         .handle_message(Transport::Ssu2, &asker, lookup_message(target, asker))
@@ -696,6 +716,7 @@ async fn database_lookup_is_ignored_off_floodfill() {
     let mut router = router;
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
+    establish(&mut router, Transport::Ssu2, asker).await;
 
     router
         .handle_message(Transport::Ssu2, &asker, lookup_message(target, asker))
@@ -714,6 +735,7 @@ async fn database_lookup_is_answered_by_floodfill() {
     let mut router = Router::new(ctx).with_clock(Box::new(clock.clone()));
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
+    establish(&mut router, Transport::Ssu2, asker).await;
 
     router
         .handle_message(Transport::Ssu2, &asker, lookup_message(target, asker))
@@ -739,6 +761,7 @@ async fn database_lookup_answer_goes_through_reply_tunnel() {
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
     let (carrier, _) = foreign_ri(false);
+    establish(&mut router, Transport::Ssu2, asker).await;
 
     let lookup = DatabaseLookup::new_router_info(target, asker, Some(REPLY_TUNNEL_ID), Vec::new());
     router
@@ -780,6 +803,7 @@ async fn encrypted_database_lookup_reply_is_wrapped_in_garlic() {
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
+    establish(&mut router, Transport::Ssu2, asker).await;
 
     let lookup = DatabaseLookup {
         key: target,
@@ -1028,6 +1052,72 @@ async fn own_router_info_republish_is_delayed_by_jitter() {
     clock.advance(1_000);
     router.tick().await.expect("tick");
     assert_eq!(fake.sent().len(), 2, "630 с = 600 с + 30 с разброса");
+}
+
+/// `DeliveryStatus`, отправленный самому себе, идёт в loopback.
+///
+/// i2pd `Transports::PostMessages` (`Transports.cpp:499-507`): если
+/// адресат — собственный `IdentHash`, сообщение не попадает ни в одну
+/// сессию, а уходит в `m_LoopbackHandler`, откуда его обрабатывает
+/// `HandleI2NPMessage` с `from == nullptr`. Проверяем на подтверждении
+/// публикации: ack с `gateway = мы` снимает ожидание.
+#[tokio::test]
+async fn delivery_status_to_self_goes_through_loopback() {
+    let clock = FakeClock::new(NOW_MS);
+    let ctx = context(false);
+    add_foreign_ri(&ctx, true);
+    // Запасной флудфилл: без подтверждения повтор ушёл бы ему.
+    add_foreign_ri(&ctx, true);
+    let own = *ctx.own_ident_hash();
+    let (mut router, _observer) = new_router(
+        ctx,
+        &clock,
+        TestPolicy::publishing(Duration::from_secs(600)),
+    );
+    let fake = attach_fake(&mut router, Transport::Ssu2);
+
+    clock.advance(600_000);
+    router.tick().await.expect("tick");
+    let token = sent_store(&fake.sent()[0].1).reply_token;
+    assert_ne!(token, 0);
+
+    // Чужой RI с `replyInstruction`, указывающей на нас: `ack_database_store`
+    // шлёт `DeliveryStatus` на `gateway`, то есть себе.
+    let (carrier, ri_bytes) = foreign_ri(false);
+    let store = DatabaseStore::new_router_info(
+        carrier,
+        &ri_bytes,
+        token,
+        Some(ReplyInstruction {
+            tunnel_id: 0,
+            gateway: own,
+        }),
+    )
+    .expect("store");
+    router
+        .handle_message(
+            Transport::Ssu2,
+            &carrier,
+            I2npMessage::from_body(I2npBody::DatabaseStore(store)).expect("message"),
+        )
+        .await
+        .expect("store");
+
+    assert_eq!(
+        fake.sent().len(),
+        1,
+        "ack самому себе не должен уходить в транспорт"
+    );
+
+    // Подтверждение дошло через loopback: по таймауту подтверждения
+    // переотправки нет (без него здесь было бы 2).
+    clock.advance(uu_i2p::router::RI_PUBLISH_CONFIRMATION_TIMEOUT_MS + 1_000);
+    router.tick().await.expect("tick");
+    assert_eq!(
+        fake.sent().len(),
+        1,
+        "loopback-подтверждение сняло ожидание публикации"
+    );
 }
 
 #[tokio::test]
@@ -1596,6 +1686,7 @@ async fn router_garlic_answers_inner_database_lookup() {
     let (mut router, _observer) = new_router(ctx, &clock, TestPolicy::answering());
     let fake = attach_fake(&mut router, Transport::Ssu2);
     let (asker, _) = foreign_ri(false);
+    establish(&mut router, Transport::Ssu2, asker).await;
 
     let garlic = wrap_router_garlic(&router_pub, &lookup_message(target, asker));
     router

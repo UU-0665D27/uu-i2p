@@ -68,12 +68,12 @@
 //!
 //! ## Что TODO
 //!
-//! - туннели: `TunnelData`/`TunnelGateway`/`TunnelTest` (шаг 3b); свои
-//!   туннели уже строятся ([`RouterContext::manage_tunnels`] +
-//!   `ShortTunnelBuildReply`), но доставка `Delivery::Tunnel`/`Router`
-//!   пока логируется;
-//! - `LeaseSet` в netDb (`DatabaseStore` не-RI): отдаём на уровень
-//!   destination'ов (шаг 3c);
+//! - старые форматы: `Data` (тип 20, streaming до 0.9.20) и
+//!   классические `TunnelBuild`/`VariableTunnelBuild` (21-24). Свои
+//!   туннели строятся через `ShortTunnelBuild` и уже работают
+//!   ([`RouterContext::manage_tunnels`]), `TunnelData`/
+//!   `TunnelGateway`/`TunnelTest` обрабатываются, включая доставку
+//!   `Delivery::Local`/`Router`/`Tunnel`;
 //! - `ExternalAddress`: обновление своего адреса и `UpdateRouterInfo`
 //!   (i2pd `RouterContext::UpdateAddress`).
 
@@ -120,6 +120,30 @@ use crate::{
     tunnel_participating::{BuildHandling, BuildNext, TunnelGatewayAction, build_request_message},
     tunnel_pool::{TunnelBuildRequest, TunnelReplyOutcome},
 };
+
+/// Источник входящего I2NP-сообщения.
+///
+/// i2pd различает `msg->from` (сессия транспорта) и `nullptr`
+/// (loopback через `I2NPMessagesHandler`): от этого зависят троттлинг
+/// `*TunnelBuild` (своё состояние у каждой сессии) и ответ на garlic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MessageSource {
+    /// Сообщение пришло по транспорту от пира `from`.
+    Transport(TransportKind),
+    /// Сообщение отправлено самому себе: i2pd
+    /// `Transports::PostMessages` → `m_LoopbackHandler`
+    /// (`Transports.cpp:499-507`).
+    Loopback,
+}
+
+impl std::fmt::Display for MessageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(kind) => std::fmt::Display::fmt(kind, f),
+            Self::Loopback => f.write_str("loopback"),
+        }
+    }
+}
 
 // --- константы (значения — из i2pd) --------------------------------------
 
@@ -189,6 +213,30 @@ pub const RI_PUBLISH_MAX_EXCLUDED: usize = 15;
 /// первый запрос ставится на этот интервал от старта
 /// (`NetDbRequests::Start`, `NetDbRequests.cpp:126`).
 pub const EXPLORATORY_REQUEST_INTERVAL_SECS: u64 = 55;
+
+/// Как часто обновлённые профили пиров пишутся на диск.
+///
+/// i2pd: `PEER_PROFILE_AUTOCLEAN_TIMEOUT` (`Profiling.h:43`) — 1500 с.
+/// `NetDb::Manage` (`NetDb.cpp:175-192`) ждёт
+/// `1500 + rng() % 900` секунд.
+pub const PROFILE_PERSIST_INTERVAL_SECS: u64 = 1500;
+
+/// Разброс интервала записи профилей.
+///
+/// i2pd: `PEER_PROFILE_AUTOCLEAN_VARIANCE` (`Profiling.h:44`) — 900 с.
+pub const PROFILE_PERSIST_VARIANCE_SECS: u64 = 900;
+
+/// Как часто удаляются устаревшие профили (`DeleteObsoleteProfiles`).
+///
+/// i2pd: `PEER_PROFILE_OBSOLETE_PROFILES_CLEAN_TIMEOUT`
+/// (`Profiling.h:45`) — 5400 с.
+pub const PROFILE_OBSOLETE_INTERVAL_SECS: u64 = 5400;
+
+/// Разброс интервала удаления профилей.
+///
+/// i2pd: `PEER_PROFILE_OBSOLETE_PROFILES_CLEAN_VARIANCE`
+/// (`Profiling.h:46`) — 2400 с.
+pub const PROFILE_OBSOLETE_VARIANCE_SECS: u64 = 2400;
 
 /// Разброс интервала exploratory-запросов.
 ///
@@ -773,6 +821,37 @@ pub trait RouterPolicy: Send + Sync {
         Duration::from_secs(EXPLORATORY_REQUEST_INTERVAL_VARIANCE_SECS)
     }
 
+    /// Как часто обновлённые профили пиров пишутся на диск.
+    ///
+    /// i2pd: `PEER_PROFILE_AUTOCLEAN_TIMEOUT` (`Profiling.h:43`).
+    fn profile_persist_interval(&self) -> Duration {
+        Duration::from_secs(PROFILE_PERSIST_INTERVAL_SECS)
+    }
+
+    /// Разброс интервала записи профилей.
+    ///
+    /// i2pd: `PEER_PROFILE_AUTOCLEAN_VARIANCE` (`Profiling.h:44`).
+    fn profile_persist_interval_variance(&self) -> Duration {
+        Duration::from_secs(PROFILE_PERSIST_VARIANCE_SECS)
+    }
+
+    /// Как часто удаляются устаревшие профили
+    /// (`DeleteObsoleteProfiles`).
+    ///
+    /// i2pd: `PEER_PROFILE_OBSOLETE_PROFILES_CLEAN_TIMEOUT`
+    /// (`Profiling.h:45`).
+    fn profile_obsolete_interval(&self) -> Duration {
+        Duration::from_secs(PROFILE_OBSOLETE_INTERVAL_SECS)
+    }
+
+    /// Разброс интервала удаления профилей.
+    ///
+    /// i2pd: `PEER_PROFILE_OBSOLETE_PROFILES_CLEAN_VARIANCE`
+    /// (`Profiling.h:46`).
+    fn profile_obsolete_interval_variance(&self) -> Duration {
+        Duration::from_secs(PROFILE_OBSOLETE_VARIANCE_SECS)
+    }
+
     /// `target`'ы для одной пачки exploratory-запросов.
     ///
     /// i2pd берёт `RAND_bytes` (`NetDbRequests::Explore`,
@@ -951,7 +1030,7 @@ pub struct Router {
     /// а обработка I2NP — здесь, поэтому счётчик привязан к паре
     /// «транспорт + ident» собеседника (NTCP2 и SSU2 — разные сессии) и
     /// сбрасывается при новом `Established`.
-    tunnel_build_throttle: HashMap<(TransportKind, IdentHash), TunnelBuildThrottle>,
+    tunnel_build_throttle: HashMap<(MessageSource, IdentHash), TunnelBuildThrottle>,
     /// Когда пора слать следующую пачку exploratory-запросов.
     ///
     /// i2pd держит для этого отдельный `m_ExploratoryTimer`
@@ -966,6 +1045,14 @@ pub struct Router {
     netdb_persist_interval: Duration,
     /// Когда следующий [`NetDbStore::sync`].
     next_netdb_persist_ms: u64,
+    /// Когда писать обновившиеся профили пиров (`PersistProfiles`).
+    ///
+    /// Отдельный таймер: i2pd зовёт `PersistProfiles` раз в
+    /// [`PROFILE_PERSIST_INTERVAL_SECS`] плюс разброс, а не на каждом
+    /// `persist.netdbinterval` (`NetDb.cpp:175-192`).
+    next_profile_persist_ms: u64,
+    /// Когда удалять устаревшие профили (`DeleteObsoleteProfiles`).
+    next_profile_obsolete_ms: u64,
     /// Момент создания роутера для `RouterContext::GetUptime`.
     ///
     /// i2pd считает uptime от `m_StartupTime` до истечения RI
@@ -983,10 +1070,21 @@ impl Router {
         let next_exploratory_ms = last_ri_publish_ms.saturating_add(duration_ms(
             Duration::from_secs(EXPLORATORY_REQUEST_INTERVAL_SECS),
         ));
+        let policy = I2pdRouterPolicy;
+        let next_profile_persist_ms = last_ri_publish_ms.saturating_add(duration_ms(
+            policy
+                .profile_persist_interval()
+                .saturating_add(policy.jitter(policy.profile_persist_interval_variance())),
+        ));
+        let next_profile_obsolete_ms = last_ri_publish_ms.saturating_add(duration_ms(
+            policy
+                .profile_obsolete_interval()
+                .saturating_add(policy.jitter(policy.profile_obsolete_interval_variance())),
+        ));
         Self {
             context,
             clock,
-            policy: Box::new(I2pdRouterPolicy),
+            policy: Box::new(policy),
             observer: Box::new(NoopObserver),
             transports: Vec::new(),
             sessions: HashMap::new(),
@@ -1005,6 +1103,8 @@ impl Router {
             netdb_store: None,
             netdb_persist_interval: NETDB_MIN_PERSIST_INTERVAL,
             next_netdb_persist_ms: 0,
+            next_profile_persist_ms,
+            next_profile_obsolete_ms,
             started_ms: last_ri_publish_ms,
         }
     }
@@ -1038,6 +1138,7 @@ impl Router {
         // `RouterContext::GetUptime` должен считать от тех же часов:
         // от него зависит `checkIsReal` при выборе хопов.
         self.context.set_started_ms(self.started_ms);
+        self.schedule_profile_timers();
         self
     }
 
@@ -1049,7 +1150,28 @@ impl Router {
             .clock
             .now_ms()
             .saturating_add(duration_ms(self.policy.exploratory_interval()));
+        self.schedule_profile_timers();
         self
+    }
+
+    /// Ставит таймеры профилей на `интервал + jitter` от текущих
+    /// часов (`NetDb.cpp:175-212`).
+    ///
+    /// i2pd заводит `lastProfilesCleanup`/`lastObsoleteProfilesCleanup`
+    /// от монотонного времени старта и добавляет
+    /// `rng() % VARIANCE`, чтобы роутеры не чистили профили синхронно.
+    fn schedule_profile_timers(&mut self) {
+        let now_ms = self.clock.now_ms();
+        let persist = self.policy.profile_persist_interval().saturating_add(
+            self.policy
+                .jitter(self.policy.profile_persist_interval_variance()),
+        );
+        self.next_profile_persist_ms = now_ms.saturating_add(duration_ms(persist));
+        let obsolete = self.policy.profile_obsolete_interval().saturating_add(
+            self.policy
+                .jitter(self.policy.profile_obsolete_interval_variance()),
+        );
+        self.next_profile_obsolete_ms = now_ms.saturating_add(duration_ms(obsolete));
     }
 
     /// Заменяет наблюдателя.
@@ -1176,10 +1298,11 @@ impl Router {
         to: &IdentHash,
         message: I2npMessage,
     ) -> Result<()> {
-        // TODO(send-to-peer): ответы (`DeliveryStatus`, `DatabaseLookup`,
-        // garlic NSR) в i2pd тоже идут через `Transports::PostMessages`
-        // и при отсутствии сессии звонят по RI; здесь пока `send_to`
-        // без дозвона — сессия обычно уже есть.
+        // Только для случая «сессия уже есть» — так этот метод и
+        // вызывается. Ответы, которым нужен дозвон по RI
+        // (`DeliveryStatus`, `DatabaseLookup`, garlic NSR), идут через
+        // [`Self::send_to_peer`] — аналог i2pd
+        // `Transports::PostMessages`.
         let transport = Arc::clone(
             self.transport(kind)
                 .ok_or(I2PError::Malformed("router: транспорт не подключён"))?,
@@ -1386,6 +1509,17 @@ impl Router {
         if now_ms >= self.next_netdb_persist_ms {
             self.expire_netdb();
             self.sync_netdb(now_ms);
+        }
+
+        // `NetDb::Manage` (`NetDb.cpp:175-212`): профили сохраняются и
+        // чистятся по собственным таймерам
+        // (`PEER_PROFILE_AUTOCLEAN_TIMEOUT`/`OBSOLETE...`), не по
+        // `persist.netdbinterval`.
+        if now_ms >= self.next_profile_persist_ms {
+            self.persist_profiles(now_ms);
+        }
+        if now_ms >= self.next_profile_obsolete_ms {
+            self.clean_obsolete_profiles(now_ms);
         }
 
         // i2pd `TransitTunnels::ManageTunnels` (`TransitTunnel.cpp:531`).
@@ -1903,16 +2037,6 @@ impl Router {
             trusted: &trusted,
         };
         let report = self.context.netdb().expire_router_infos(&facts);
-        // `DeleteObsoleteProfiles` (`Profiling.cpp:407-422`): профили,
-        // не обновлявшиеся 1.5 суток, больше не нужны. Заодно чистятся
-        // профили роутеров, давно ушедших из сети.
-        let removed_profiles = self.context.netdb().delete_obsolete_profiles(now_ms / 1000);
-        if removed_profiles != 0 {
-            debug!(
-                removed = removed_profiles,
-                "router: устаревшие профили пиров удалены"
-            );
-        }
         if report.expired != 0 || report.revived != 0 {
             debug!(
                 expired = report.expired,
@@ -1922,6 +2046,44 @@ impl Router {
                 "router: netDb: недостижимые RI обновлены"
             );
         }
+    }
+
+    /// Пишет обновившиеся профили пиров (`PersistProfiles`,
+    /// `Profiling.cpp:349-372`) и планирует следующий раз.
+    ///
+    /// Без файлового хранилища профилей или при `persist.profiles =
+    /// false` [`crate::NetDb::persist_profiles`] ничего не делает, но
+    /// таймер всё равно сдвигается — i2pd тоже переставляет
+    /// `lastProfilesCleanup`.
+    fn persist_profiles(&mut self, now_ms: u64) {
+        let report = self.context.netdb().persist_profiles(now_ms / 1000);
+        if !report.is_empty() {
+            debug!(
+                saved = report.saved,
+                failed = report.failed,
+                removed = report.removed,
+                "router: профили пиров сохранены"
+            );
+        }
+        let interval = self.policy.profile_persist_interval().saturating_add(
+            self.policy
+                .jitter(self.policy.profile_persist_interval_variance()),
+        );
+        self.next_profile_persist_ms = now_ms.saturating_add(duration_ms(interval));
+    }
+
+    /// Удаляет устаревшие профили и их файлы (`DeleteObsoleteProfiles`,
+    /// `Profiling.cpp:407-422`) и планирует следующий раз.
+    fn clean_obsolete_profiles(&mut self, now_ms: u64) {
+        let removed = self.context.netdb().delete_obsolete_profiles(now_ms / 1000);
+        if removed != 0 {
+            debug!(removed, "router: устаревшие профили пиров удалены");
+        }
+        let interval = self.policy.profile_obsolete_interval().saturating_add(
+            self.policy
+                .jitter(self.policy.profile_obsolete_interval_variance()),
+        );
+        self.next_profile_obsolete_ms = now_ms.saturating_add(duration_ms(interval));
     }
 
     /// Синхронизирует netDb с диском, если хранилище включено.
@@ -1965,7 +2127,8 @@ impl Router {
                 self.sessions.insert(ident, kind);
                 // Новая сессия — новое окно троттлинга build-сообщений
                 // (i2pd создаёт `I2NPMessagesHandler` вместе с сессией).
-                self.tunnel_build_throttle.remove(&(kind, ident));
+                self.tunnel_build_throttle
+                    .remove(&(MessageSource::Transport(kind), ident));
                 // `transports.IsConnected` снимает `m_IsUnreachable`
                 // (`NetDb.cpp:724`); ждать `SaveUpdated` незачем.
                 // `NetDb::SetUnreachable` заодно обнуляет пометку в
@@ -1988,7 +2151,8 @@ impl Router {
             }
             TransportEvent::Disconnected { ident } => {
                 self.sessions.remove(&ident);
-                self.tunnel_build_throttle.remove(&(kind, ident));
+                self.tunnel_build_throttle
+                    .remove(&(MessageSource::Transport(kind), ident));
                 info!(transport = %kind, peer = %ident.to_base64(), "router: соединение закрыто");
             }
             TransportEvent::RouterInfo { from, ri_bytes } => {
@@ -2029,7 +2193,7 @@ impl Router {
     ) -> Result<()> {
         let store = DatabaseStore::new_router_info(*from, ri_bytes, 0, None)?;
         let handling = self.context.handle_database_store(&store.to_buffer()?)?;
-        self.report_store(kind, &handling);
+        self.report_store(MessageSource::Transport(kind), &handling);
         Ok(())
     }
 
@@ -2037,40 +2201,40 @@ impl Router {
     ///
     /// Общий хвост обоих путей попадания RI в netDb (событие транспорта
     /// и сообщение `DatabaseStore`), чтобы логи не разъезжались.
-    fn report_store(&mut self, kind: TransportKind, handling: &StoreHandling) {
+    fn report_store(&mut self, source: MessageSource, handling: &StoreHandling) {
         match handling {
             StoreHandling::Inserted(ident) => {
-                info!(transport = %kind, peer = %ident.to_base64(), "router: RouterInfo добавлен в netDb");
+                info!(transport = %source, peer = %ident.to_base64(), "router: RouterInfo добавлен в netDb");
             }
             StoreHandling::Updated(ident) => {
-                debug!(transport = %kind, peer = %ident.to_base64(), "router: RouterInfo обновлён");
+                debug!(transport = %source, peer = %ident.to_base64(), "router: RouterInfo обновлён");
             }
             StoreHandling::Stale(ident) => {
-                trace!(transport = %kind, peer = %ident.to_base64(), "router: RouterInfo устарел");
+                trace!(transport = %source, peer = %ident.to_base64(), "router: RouterInfo устарел");
             }
             StoreHandling::Rejected(ident) => {
-                warn!(transport = %kind, peer = %ident.to_base64(), "router: RouterInfo отвергнут (timestamp из будущего/слишком старый)");
+                warn!(transport = %source, peer = %ident.to_base64(), "router: RouterInfo отвергнут (timestamp из будущего/слишком старый)");
             }
             StoreHandling::LeaseSetInserted(ident) => {
-                info!(transport = %kind, key = %ident.to_base32(), "router: LeaseSet сохранён (флудфилл)");
+                info!(transport = %source, key = %ident.to_base32(), "router: LeaseSet сохранён (флудфилл)");
             }
             StoreHandling::LeaseSetUpdated(ident) => {
-                debug!(transport = %kind, key = %ident.to_base32(), "router: LeaseSet обновлён");
+                debug!(transport = %source, key = %ident.to_base32(), "router: LeaseSet обновлён");
             }
             StoreHandling::LeaseSetStale(ident) => {
-                trace!(transport = %kind, key = %ident.to_base32(), "router: LeaseSet устарел");
+                trace!(transport = %source, key = %ident.to_base32(), "router: LeaseSet устарел");
             }
             StoreHandling::LeaseSetRejected(ident) => {
-                warn!(transport = %kind, key = %ident.to_base32(), "router: LeaseSet отвергнут (unpublished/истёк)");
+                warn!(transport = %source, key = %ident.to_base32(), "router: LeaseSet отвергнут (unpublished/истёк)");
             }
             StoreHandling::LeaseSetIgnored(ident) => {
-                debug!(transport = %kind, key = %ident.to_base32(), "router: LeaseSet, но мы не флудфилл");
+                debug!(transport = %source, key = %ident.to_base32(), "router: LeaseSet, но мы не флудфилл");
             }
             StoreHandling::LeaseSetDropped(ident) => {
-                debug!(transport = %kind, key = %ident.to_base32(), "router: LeaseSet destination'а отброшен (свой/чужой ident/тип)");
+                debug!(transport = %source, key = %ident.to_base32(), "router: LeaseSet destination'а отброшен (свой/чужой ident/тип)");
             }
             StoreHandling::NotStorable(store_type) => {
-                debug!(transport = %kind, ?store_type, "router: DatabaseStore такого типа не храним");
+                debug!(transport = %source, ?store_type, "router: DatabaseStore такого типа не храним");
             }
         }
         self.observer.on_store(handling);
@@ -2092,7 +2256,7 @@ impl Router {
     /// | `ShortTunnelBuildReply` | ответ нашему пулу по `msg_id` |
     /// | `TunnelData` | свой входящий — локально, транзит — дальше, `OBEP` — `Local`/`Router`/`Tunnel` |
     /// | `TunnelGateway` | `IBGW`: вложенный I2NP в туннель, `TunnelData` следующему |
-    /// | `Data`/`TunnelBuild*`/`TunnelTest` | TODO: шаг 3b |
+    /// | `Data`/`TunnelBuild*` | не реализовано: старый streaming и классические build-сообщения |
     ///
     /// # Errors
     ///
@@ -2103,8 +2267,22 @@ impl Router {
         from: &IdentHash,
         message: I2npMessage,
     ) -> Result<()> {
+        self.handle_message_from(MessageSource::Transport(kind), from, message)
+            .await
+    }
+
+    /// Общий разбор входящего I2NP с явным источником.
+    ///
+    /// [`MessageSource::Loopback`] — путь i2pd `msg->from == nullptr`:
+    /// сообщение отправлено самому себе и не имеет транспортной сессии.
+    async fn handle_message_from(
+        &mut self,
+        source: MessageSource,
+        from: &IdentHash,
+        message: I2npMessage,
+    ) -> Result<()> {
         let msg_type = message.message_type();
-        debug!(transport = %kind, peer = %from.to_base64(), msg_type = msg_type.name(), len = message.payload().len(), "router: принято I2NP");
+        debug!(transport = %source, peer = %from.to_base64(), msg_type = msg_type.name(), len = message.payload().len(), "router: принято I2NP");
         // i2pd `I2NPMessagesHandler::PutNextMessage` (`I2NPProtocol.cpp:536-567`):
         // три вида build-сообщений проходят через счётчик сессии. Ответы
         // (`*TunnelBuildReply`) не троттлятся — их ждёт наш пул.
@@ -2113,7 +2291,7 @@ impl Router {
             let now_ms = self.clock.now_monotonic_ms();
             let outcome = self
                 .tunnel_build_throttle
-                .entry((kind, *from))
+                .entry((source, *from))
                 .or_default()
                 .put(now_ms);
             if outcome.dropped_since_last_report > 0 {
@@ -2125,7 +2303,7 @@ impl Router {
             }
             if outcome.decision == TunnelBuildDecision::Drop {
                 debug!(
-                    transport = %kind,
+                    transport = %source,
                     peer = %from.to_base64(),
                     msg_type = msg_type.name(),
                     "router: build-сообщение туннеля отброшено троттлингом"
@@ -2135,15 +2313,15 @@ impl Router {
         }
         match msg_type {
             I2npMessageType::DatabaseStore => {
-                self.handle_database_store(kind, from, &message).await?;
+                self.handle_database_store(source, from, &message).await?;
             }
             I2npMessageType::DatabaseLookup => {
-                self.handle_database_lookup(kind, from, &message).await?;
+                self.handle_database_lookup(source, from, &message).await?;
             }
             I2npMessageType::DatabaseSearchReply => {
                 self.handle_database_search_reply(from, &message)?;
             }
-            I2npMessageType::Garlic => self.handle_garlic(kind, from, &message).await?,
+            I2npMessageType::Garlic => self.handle_garlic(source, from, &message).await?,
             I2npMessageType::DeliveryStatus => {
                 self.handle_delivery_status(from, message.payload())?;
             }
@@ -2154,7 +2332,7 @@ impl Router {
                 self.handle_short_tunnel_build_reply(from, &message)?;
             }
             I2npMessageType::TunnelData => {
-                self.handle_tunnel_data(kind, from, &message).await?;
+                self.handle_tunnel_data(source, from, &message).await?;
             }
             I2npMessageType::TunnelGateway => {
                 self.handle_tunnel_gateway(from, &message).await?;
@@ -2162,8 +2340,10 @@ impl Router {
             I2npMessageType::TunnelTest => {
                 self.handle_tunnel_test(from, &message)?;
             }
-            // `// TODO(step-3b): Data/TunnelBuild*/ —`
-            // destination-трафик и старые форматы построения.
+            // Старые форматы: `Data` (тип 20) — streaming до 0.9.20,
+            // `TunnelBuild*` (21-24) — классические build-сообщения.
+            // i2pd их ещё принимает (`HandleI2NPMessage`), у нас пока
+            // нет: строим туннели только через `ShortTunnelBuild`.
             I2npMessageType::Data
             | I2npMessageType::TunnelBuild
             | I2npMessageType::TunnelBuildReply
@@ -2331,7 +2511,8 @@ impl Router {
     ///
     /// Порядок как в i2pd:
     ///
-    /// 1. себе не звоним (i2pd отдаёт в `m_LoopbackHandler`);
+    /// 1. себе не звоним: сообщение уходит в loopback-обработчик
+    ///    (i2pd `m_LoopbackHandler`, `Transports.cpp:502-507`);
     /// 2. если сессии нет — ищем RI в netDb; нет RI — заводим поиск и
     ///    сообщение дропаем (i2pd кладёт его в `delayedMessages`, но
     ///    очередь мы пока не держим);
@@ -2349,10 +2530,14 @@ impl Router {
         message: I2npMessage,
     ) -> Result<()> {
         if ident == self.context.own_ident_hash() {
-            // TODO(loopback): отдавать в локальный обработчик, как i2pd
-            // `m_LoopbackHandler.PutNextMessage` (`Transports.cpp:502-507`).
-            debug!(peer = %ident.to_base64(), "router: сообщение себе — дропаем");
-            return Ok(());
+            // i2pd `Transports::PostMessages` (`Transports.cpp:499-507`):
+            // сообщение самому себе не идёт в транспорт, а попадает в
+            // `m_LoopbackHandler.PutNextMessage` + `Flush`, откуда его
+            // забирает `HandleI2NPMessage` с `msg->from == nullptr`.
+            let own = *ident;
+            debug!(peer = %ident.to_base64(), "router: сообщение себе — loopback");
+            return Box::pin(self.handle_message_from(MessageSource::Loopback, &own, message))
+                .await;
         }
         if !self.sessions.contains_key(ident) {
             let now_ms = self.clock.now_ms();
@@ -2555,7 +2740,7 @@ impl Router {
     ///   `Tunnel` (в `TunnelGateway` gateway'я).
     async fn handle_tunnel_data(
         &mut self,
-        kind: TransportKind,
+        source: MessageSource,
         from: &IdentHash,
         message: &I2npMessage,
     ) -> Result<()> {
@@ -2587,7 +2772,7 @@ impl Router {
                             let inner = I2npMessage::from_buffer(&block.message)?;
                             // Рекурсия ограничена: доставленный I2NP — не
                             // `TunnelData` нашего туннеля (он уже собран).
-                            Box::pin(self.handle_message(kind, from, inner)).await?;
+                            Box::pin(self.handle_message_from(source, from, inner)).await?;
                         }
                         delivery => {
                             warn!(
@@ -2604,7 +2789,7 @@ impl Router {
                     match block.delivery {
                         Delivery::Local => {
                             let inner = I2npMessage::from_buffer(&block.message)?;
-                            Box::pin(self.handle_message(kind, from, inner)).await?;
+                            Box::pin(self.handle_message_from(source, from, inner)).await?;
                         }
                         Delivery::Router { hash } => {
                             let inner = I2npMessage::from_buffer(&block.message)?;
@@ -2711,13 +2896,13 @@ impl Router {
     /// `warn!`.
     async fn handle_database_store(
         &mut self,
-        kind: TransportKind,
+        source: MessageSource,
         from: &IdentHash,
         message: &I2npMessage,
     ) -> Result<()> {
         let store = DatabaseStore::from_buffer(message.payload())?;
 
-        if let Err(error) = self.ack_database_store(kind, from, &store).await {
+        if let Err(error) = self.ack_database_store(from, &store).await {
             warn!(peer = %from.to_base64(), %error, "router: DeliveryStatus на DatabaseStore не отправлен");
         }
 
@@ -2736,7 +2921,7 @@ impl Router {
         {
             warn!(key = %store.key.to_base32(), %error, "router: пересылка DatabaseStore не удалась");
         }
-        self.report_store(kind, &handling);
+        self.report_store(source, &handling);
         Ok(())
     }
 
@@ -2747,12 +2932,7 @@ impl Router {
     /// `tunnel_id != 0` — оборачиваем в `TunnelGateway`, как i2pd
     /// (`CreateTunnelGatewayMsg`). Так публикация LS флудфиллу получает
     /// подтверждение.
-    async fn ack_database_store(
-        &self,
-        kind: TransportKind,
-        from: &IdentHash,
-        store: &DatabaseStore,
-    ) -> Result<()> {
+    async fn ack_database_store(&mut self, from: &IdentHash, store: &DatabaseStore) -> Result<()> {
         // `0xFFFFFFFF` — токен «пойман на границе туннеля»: на него
         // i2pd не отвечает.
         if store.reply_token == 0 || store.reply_token == u32::MAX {
@@ -2773,7 +2953,10 @@ impl Router {
             tunnel_id,
             "router: DeliveryStatus на DatabaseStore"
         );
-        self.send_via(kind, &target, message).await
+        // i2pd `NetDb::HandleDatabaseStoreMsg` →
+        // `transports.SendMessage` → `PostMessages`: при отсутствии
+        // сессии роутер дозванивается по RI.
+        self.send_to_peer(&target, message).await
     }
 
     /// Оборачивает сообщение в `TunnelGateway`, если ответ просят
@@ -2847,7 +3030,7 @@ impl Router {
     /// `DatabaseLookup`: отвечаем из netDb/lsdb, если мы флудфилл.
     async fn handle_database_lookup(
         &mut self,
-        kind: TransportKind,
+        _source: MessageSource,
         from: &IdentHash,
         message: &I2npMessage,
     ) -> Result<()> {
@@ -2871,14 +3054,22 @@ impl Router {
             debug!(peer = %from.to_base64(), "router: DatabaseLookup — отвечать не нужно");
             return Ok(());
         };
-        // i2pd `HandleDatabaseLookupMsg`: адресат — `from` из payload'а
-        // (роутер, который просил), а не тот, кто физически доставил
-        // сообщение; `reply_tunnel_id` — туннель gateway'я для ответа.
-        let target = if lookup.from.is_zero() {
-            *from
-        } else {
-            lookup.from
-        };
+        // i2pd `HandleDatabaseLookupMsg` (`NetDb.cpp:1116-1142`):
+        // адресат — `replyIdent` из payload'а (роутер, который просил),
+        // а не тот, кто физически доставил сообщение. Нулевой `from`
+        // i2pd тоже пытается отправить (`transports.SendMessage`), но
+        // RI для нулевого хеша нет — сообщение теряется; у нас
+        // `send_to_peer` на этом начал бы поиск несуществующего RI,
+        // поэтому дропаем сразу.
+        let target = lookup.from;
+        if target.is_zero() {
+            debug!(
+                peer = %from.to_base64(),
+                key = %lookup.key.to_base32(),
+                "router: DatabaseLookup с нулевым reply ident — отвечать некуда"
+            );
+            return Ok(());
+        }
         let tunnel_id = lookup.reply_tunnel_id.unwrap_or(0);
         // Зашифрованный ответ — если запрашивающий прислал ключ с тегом
         // (i2pd: только для ответов, идущих в туннель).
@@ -2897,7 +3088,7 @@ impl Router {
             tunnel_id,
             "router: ответ на DatabaseLookup"
         );
-        self.send_via(kind, &target, message).await?;
+        self.send_to_peer(&target, message).await?;
         Ok(())
     }
 
@@ -3032,14 +3223,17 @@ impl Router {
     ///    ответ на `DatabaseLookup` (флудфилл) уходит по транспорту.
     async fn handle_garlic(
         &mut self,
-        kind: TransportKind,
+        source: MessageSource,
         from: &IdentHash,
         message: &I2npMessage,
     ) -> Result<()> {
         match self.context.handle_garlic(message.payload()) {
             Ok(Some(GarlicReply { message: reply })) => {
-                debug!(transport = %kind, peer = %from.to_base64(), len = reply.total_len(), "router: ответ garlic");
-                self.send_via(kind, from, reply).await?;
+                debug!(transport = %source, peer = %from.to_base64(), len = reply.total_len(), "router: ответ garlic");
+                // i2pd отправляет NSR через `Transports::SendMessage`
+                // (то есть `PostMessages`): при `from == own` это
+                // loopback, а не транспорт.
+                self.send_to_peer(from, reply).await?;
             }
             Ok(None) => {}
             // Не наша destination-сессия — это не ошибка, а повод
@@ -3068,7 +3262,7 @@ impl Router {
             // Рекурсия обязана быть косвенной (`Box::pin`): вложенный
             // garlic — легальный случай, а `async fn` сам себя по
             // значению не соберёт.
-            Box::pin(self.handle_message(kind, from, nested)).await?;
+            Box::pin(self.handle_message_from(source, from, nested)).await?;
         }
         Ok(())
     }
@@ -3089,6 +3283,15 @@ impl Router {
 
 impl Drop for Router {
     fn drop(&mut self) {
+        // `NetDb::Stop` (`NetDb.cpp:100-110`): перед выходом полезные
+        // профили пишутся на диск.
+        let saved = self
+            .context
+            .netdb()
+            .save_profiles(self.clock.now_ms() / 1000);
+        if saved != 0 {
+            debug!(saved, "router: профили пиров сохранены при остановке");
+        }
         for pump in &self.pumps {
             pump.abort();
         }

@@ -46,18 +46,37 @@
 //!   `checkIsReal` уступает фолбэку без него, если клиентских
 //!   кандидатов не осталось (`tryClient`, `TunnelPool.cpp:577-600`).
 //!
+//! ## `PeerOrdering`: первые и последние хопы
+//!
+//! Как i2pd `GetRandomRouter`/`GetHighBandwidthRandomRouter`
+//! (`NetDb.cpp:1187-1192`), селектор учитывает группы хопов из
+//! [`PeerOrdering`]:
+//!
+//! - endpoint обязан быть «последним хопом» (бит `0x02` группы);
+//! - не-endpoint не может быть последним хопом, если он IPv4
+//!   (у v6 такого ограничения нет — проверка `router->IsV4 ()`).
+//!
+//! Группы живут в [`crate::tunnel_pool::TunnelPool`] (как
+//! `m_InboundPeerOrdering`/`m_OutboundPeerOrdering`), потому что ключ
+//! задаётся на пул и состояние переживает тики. На не-клиентском пути
+//! (`tryClient == false`, то есть exploratory или fallback после
+//! неудачного выбора) i2pd передаёт `peerOrdering = nullptr` — фильтр
+//! по группам отключается.
+//!
 //! ## Чего нет
 //!
-//! - `PeerOrdering` (последние хопы, которые ещё не были endpoint'ом)
-//!   и предпочтения уже подключённых пиров. `// TODO(tunnels)`.
+//! - предпочтения уже подключённых пиров (`Transports::GetRandomPeer`,
+//!   `StandardSelectPeers`): нет шва «подключённые сессии» у селектора.
+//!   `// TODO(tunnels)`.
 
 use crate::{
     IdentHash, NetDb,
+    ident_metrics::PeerOrdering,
     netdb::{NETDB_MIN_ALLOWED_VERSION, NETDB_MIN_HIGH_BANDWIDTH_VERSION},
     router_info::FullRouterInfo,
     tunnel_pool::{HopRequest, RouterPeer, TCSR_START_VALUE, TunnelPeerSelector},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Сколько раз `SelectNextHop` пробует выбрать хопа, прежде чем сдаться
 /// (`TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS`, `TunnelPool.h:37`).
@@ -79,6 +98,13 @@ pub struct NetDbPeerSelector<'a> {
     /// По умолчанию — [`TCSR_START_VALUE`] в процентах: без пула i2pd
     /// тоже стартует с 10% (`Tunnel.h:60`).
     success_rate: f64,
+    /// Группы хопов входящего пула (`m_InboundPeerOrdering`).
+    ///
+    /// `None` — как `peerOrdering = nullptr` в i2pd: фильтр по группам
+    /// отключён.
+    inbound_ordering: Option<Arc<Mutex<PeerOrdering>>>,
+    /// Группы хопов исходящего пула (`m_OutboundPeerOrdering`).
+    outbound_ordering: Option<Arc<Mutex<PeerOrdering>>>,
 }
 
 impl<'a> NetDbPeerSelector<'a> {
@@ -97,6 +123,8 @@ impl<'a> NetDbPeerSelector<'a> {
             exploratory: false,
             check_is_real: false,
             success_rate: TCSR_START_VALUE * 100.0,
+            inbound_ordering: None,
+            outbound_ordering: None,
         }
     }
 
@@ -134,6 +162,23 @@ impl<'a> NetDbPeerSelector<'a> {
     #[must_use]
     pub const fn with_success_rate(mut self, success_rate: f64) -> Self {
         self.success_rate = success_rate;
+        self
+    }
+
+    /// Подключает группы хопов пула (`m_Inbound/OutboundPeerOrdering`).
+    ///
+    /// Селектор получает именно пул-овские [`PeerOrdering`]: i2pd
+    /// создаёт их на пул и задаёт ключ опциями destination'а
+    /// (`Destination.cpp:118-124`), поэтому группа роутера стабильна
+    /// между тиками и не зависит от порядка создания селектора.
+    #[must_use]
+    pub fn with_peer_ordering(
+        mut self,
+        inbound: Arc<Mutex<PeerOrdering>>,
+        outbound: Arc<Mutex<PeerOrdering>>,
+    ) -> Self {
+        self.inbound_ordering = Some(inbound);
+        self.outbound_ordering = Some(outbound);
         self
     }
 
@@ -235,26 +280,59 @@ impl TunnelPeerSelector for NetDbPeerSelector<'_> {
     fn select_hop(&self, request: HopRequest<'_>, rng: &mut dyn rand::Rng) -> Option<RouterPeer> {
         let prev = self.prev(request.prev)?;
         // `TunnelPool::SelectNextHop` (`TunnelPool.cpp:577-600`): до трёх
-        // попыток. Клиентский путь (`tryClient`) включает `checkIsReal`;
-        // если случайного клиентского роутера не нашлось, i2pd следующей
-        // попыткой берёт `GetRandomRouter(..., false)` — без клиентских
-        // фильтров. `IsLimitedConnectivity` здесь не моделируется.
+        // попыток. Клиентский путь (`tryClient`) включает `checkIsReal`
+        // и `PeerOrdering`; если случайного клиентского роутера не
+        // нашлось, i2pd следующей попыткой берёт
+        // `GetRandomRouter(..., false)` — без клиентских фильтров и без
+        // групп хопов. `IsLimitedConnectivity` здесь не моделируется.
         //
         // Как и i2pd, после исчерпания попыток возвращается **последний**
         // выбранный хоп, даже если профиль говорит `IsBad`: лучше плохой
         // хоп, чем пустой путь.
+        let mut try_client = !self.exploratory;
         let mut check_is_real = self.check_is_real;
         let mut hop: Option<Arc<FullRouterInfo>> = None;
         for _ in 0..TUNNEL_POOL_MAX_HOP_SELECTION_ATTEMPTS {
+            // i2pd передаёт `peerOrdering` только на клиентском пути;
+            // fallback и exploratory зовут `GetRandomRouter` без него.
+            let mut ordering = if try_client {
+                if request.inbound {
+                    self.inbound_ordering.as_ref()
+                } else {
+                    self.outbound_ordering.as_ref()
+                }
+                .map(|ordering| {
+                    ordering
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                })
+            } else {
+                None
+            };
             let candidates: Vec<Arc<FullRouterInfo>> = self
                 .netdb
                 .iter()
-                .filter(|(_, ri)| self.eligible(ri.as_ref(), prev.as_ref(), request, check_is_real))
+                .filter(|(_, ri)| {
+                    // `NetDb.cpp:1187-1192`: группа проверяется до
+                    // остальных условий фильтра.
+                    if let Some(ordering) = ordering.as_mut() {
+                        let last_hop = ordering.is_last_hop(ri.ident_hash(), self.now_s);
+                        if request.endpoint && !last_hop {
+                            return false;
+                        }
+                        if last_hop && !request.endpoint && ri.body().is_v4() {
+                            return false;
+                        }
+                    }
+                    self.eligible(ri.as_ref(), prev.as_ref(), request, check_is_real)
+                })
                 .map(|(_, ri)| ri)
                 .collect();
+            drop(ordering);
             if candidates.is_empty() {
-                if check_is_real {
-                    // Фолбэк без `checkIsReal` — тоже попытка, как в i2pd.
+                if try_client {
+                    // Фолбэк без клиентских фильтров — тоже попытка.
+                    try_client = false;
                     check_is_real = false;
                     continue;
                 }

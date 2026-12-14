@@ -61,11 +61,13 @@
 
 use rand::{Rng, rngs::StdRng};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tracing::{debug, trace, warn};
 
 use crate::error::{I2PError, Result};
 use crate::i2np::I2npMessageType;
 use crate::i2np_message::I2npMessage;
+use crate::ident_metrics::PeerOrdering;
 use crate::inbound_tunnel::InboundTunnel;
 use crate::outbound_tunnel::OutboundTunnel;
 use crate::short_tunnel_build::ShortTunnelBuildBody;
@@ -685,6 +687,15 @@ pub struct TunnelPool {
     creation_stats: TunnelCreationStats,
     /// События для профилей хопов, ещё не забранные вызывающим.
     peer_events: Vec<PeerProfileEvent>,
+    /// Группы хопов входящего направления (`TunnelPool::m_InboundPeerOrdering`).
+    ///
+    /// i2pd держит их в пуле, а не в netDb: ключ задаётся опциями
+    /// destination'а (`inbound.randomKey`) и у каждого пула свой.
+    /// `Arc<Mutex<_>>` — потому что [`crate::tunnel_peer_selector::NetDbPeerSelector`]
+    /// получает шов по `&self`, а `PeerOrdering` обновляет `last_seen`.
+    inbound_ordering: Arc<Mutex<PeerOrdering>>,
+    /// Группы хопов исходящего направления (`m_OutboundPeerOrdering`).
+    outbound_ordering: Arc<Mutex<PeerOrdering>>,
 }
 
 impl TunnelPool {
@@ -705,7 +716,26 @@ impl TunnelPool {
             tests: HashMap::new(),
             creation_stats: TunnelCreationStats::default(),
             peer_events: Vec::new(),
+            inbound_ordering: Arc::new(Mutex::new(PeerOrdering::new())),
+            outbound_ordering: Arc::new(Mutex::new(PeerOrdering::new())),
         }
+    }
+
+    /// Группы хопов входящего направления (`m_InboundPeerOrdering`).
+    ///
+    /// Селектор хопов получает их через
+    /// [`NetDbPeerSelector::with_peer_ordering`](crate::NetDbPeerSelector::with_peer_ordering),
+    /// чтобы распределение первых/последних хопов было стабильным между
+    /// тиками и совпадало с i2pd.
+    #[must_use]
+    pub fn inbound_ordering(&self) -> Arc<Mutex<PeerOrdering>> {
+        Arc::clone(&self.inbound_ordering)
+    }
+
+    /// Группы хопов исходящего направления (`m_OutboundPeerOrdering`).
+    #[must_use]
+    pub fn outbound_ordering(&self) -> Arc<Mutex<PeerOrdering>> {
+        Arc::clone(&self.outbound_ordering)
     }
 
     /// Доля успешных сборок этого пула
@@ -1348,6 +1378,16 @@ impl TunnelPool {
             builds.extend(self.create_tunnels(now_secs, selector));
             // i2pd `ManageTunnels`: CreateTunnels, затем TestTunnels.
             (tests, failed) = self.test_tunnels(now_ms);
+            // i2pd `ManageTunnels` (`TunnelPool.cpp:489-490`): записи о
+            // хопах, к которым не обращались 400 с, вычищаются.
+            self.inbound_ordering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cleanup(now_secs);
+            self.outbound_ordering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cleanup(now_secs);
             self.next_manage_at = now_secs
                 .saturating_add(TUNNEL_POOL_MANAGE_INTERVAL)
                 .saturating_add(u64::from(self.rng.next_u32()) % (TUNNEL_POOL_MANAGE_INTERVAL / 2));

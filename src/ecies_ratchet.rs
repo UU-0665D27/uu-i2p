@@ -89,6 +89,29 @@ pub enum SessionState {
     /// Сессия установлена, можно обмениваться existing session messages.
     Established,
 }
+
+/// Состояние передачи нашего `LeaseSet2` в этой ECIES-сессии.
+///
+/// Соответствует `GarlicRoutingSession::LeaseSetUpdateStatus`
+/// (`Garlic.h:105-111`). Для router-сессий (`attachLeaseSet = false`)
+/// значение всегда [`Self::DoNotSend`] — `RouterContext` свой `LeaseSet`
+/// хранит не в router identity, а в destination'е.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseSetAttachment {
+    /// `LeaseSet` не прикладывается (router garlic).
+    DoNotSend,
+    /// У пира есть наш актуальный `LeaseSet2`.
+    UpToDate,
+    /// `LeaseSet2` обновился — приложить в следующем сообщении.
+    Updated,
+    /// Приложили и ждём `Ack` с указанным `msgID`.
+    Submitted,
+}
+
+/// Сколько ждать `Ack` за приложенный `LeaseSet2`
+/// (`LEASESET_CONFIRMATION_TIMEOUT`, `Garlic.h:56`).
+pub const LEASESET_CONFIRMATION_TIMEOUT_MS: u64 = 4000;
+
 /// Сколько receive-tag'ов держать "заряженными".
 pub const MIN_RECEIVE_TAGS: usize = 24;
 /// Верхняя граница генерации.
@@ -150,6 +173,14 @@ impl DHRatchet {
     }
 }
 /// ECIES-X25519-AEAD-Ratchet сессия (NS/NSR).
+///
+/// Флаги `send_forward_key`/`send_reverse_key`/`is_terminated`/
+/// `force_ack_request` — независимые поля i2pd (`m_SendForwardKey`,
+/// `m_SendReverseKey`, `m_IsTerminated`, `m_ForceAckRequest`), причём
+/// forward и reverse могут стоять одновременно. Схлопывать их в enum
+/// значило бы сузить состояние, поэтому структура остаётся зеркалом
+/// флагов.
+#[allow(clippy::struct_excessive_bools)]
 pub struct RatchetSession {
     local_static: I2PX25519Keys,
     remote_static: Option<[u8; 32]>,
@@ -215,6 +246,20 @@ pub struct RatchetSession {
     /// `MessageConfirmed`. Отдаются наружу через
     /// [`Self::take_confirmed_msg_ids`].
     confirmed_msg_ids: Vec<u32>,
+    /// Состояние прикладывания своего `LeaseSet2`
+    /// (`GarlicRoutingSession::m_LeaseSetUpdateStatus`).
+    lease_set_status: LeaseSetAttachment,
+    /// `msgID` сообщения с приложенным `LeaseSet2`
+    /// (`m_LeaseSetUpdateMsgID`).
+    lease_set_update_msg_id: u32,
+    /// Когда приложили `LeaseSet2` (`m_LeaseSetSubmissionTime`), мс.
+    lease_set_submission_ms: u64,
+    /// В ближайшем сообщении принудительно поставить `AckRequest`.
+    ///
+    /// Нужен для `LeaseSet2`: i2pd включает `sendAckRequest` в ветке
+    /// прикладывания LS (`CreatePayload`, `:1176-1185`) независимо от
+    /// обычного расписания [`Self::plan_ack_request`].
+    force_ack_request: bool,
 }
 
 impl RatchetSession {
@@ -247,6 +292,20 @@ impl RatchetSession {
     /// Alice: знает свою static и static Bob'а. Инициирует NS.
     #[must_use]
     pub fn new_initiator(local_static: I2PX25519Keys, remote_static: [u8; 32]) -> Self {
+        Self::new_initiator_with_lease_set(local_static, remote_static, false)
+    }
+
+    /// То же, что [`Self::new_initiator`], но с явным флагом
+    /// `attachLeaseSet`: destination-сессии прикладывают свой
+    /// `LeaseSet2`, router-сессии — нет
+    /// (`ECIESX25519AEADRatchetSession::ECIESX25519AEADRatchetSession`,
+    /// `:180-184`).
+    #[must_use]
+    pub fn new_initiator_with_lease_set(
+        local_static: I2PX25519Keys,
+        remote_static: [u8; 32],
+        attach_lease_set: bool,
+    ) -> Self {
         Self {
             local_static,
             remote_static: Some(remote_static),
@@ -270,12 +329,29 @@ impl RatchetSession {
             ack_request_interval_ms: DEFAULT_ACK_REQUEST_INTERVAL_MS,
             last_received: None,
             confirmed_msg_ids: Vec::new(),
+            lease_set_status: if attach_lease_set {
+                LeaseSetAttachment::Updated
+            } else {
+                LeaseSetAttachment::DoNotSend
+            },
+            lease_set_update_msg_id: 0,
+            lease_set_submission_ms: 0,
+            force_ack_request: false,
         }
     }
 
     /// Bob: знает только свою static. Ждёт NS.
     #[must_use]
     pub fn new_responder(local_static: I2PX25519Keys) -> Self {
+        Self::new_responder_with_lease_set(local_static, false)
+    }
+
+    /// То же, что [`Self::new_responder`], с флагом `attachLeaseSet`.
+    #[must_use]
+    pub fn new_responder_with_lease_set(
+        local_static: I2PX25519Keys,
+        attach_lease_set: bool,
+    ) -> Self {
         Self {
             local_static,
             remote_static: None,
@@ -299,6 +375,14 @@ impl RatchetSession {
             ack_request_interval_ms: DEFAULT_ACK_REQUEST_INTERVAL_MS,
             last_received: None,
             confirmed_msg_ids: Vec::new(),
+            lease_set_status: if attach_lease_set {
+                LeaseSetAttachment::Updated
+            } else {
+                LeaseSetAttachment::DoNotSend
+            },
+            lease_set_update_msg_id: 0,
+            lease_set_submission_ms: 0,
+            force_ack_request: false,
         }
     }
 
@@ -671,6 +755,12 @@ impl RatchetSession {
         self.receive_tagsets.push(receive_tagset);
         self.state = SessionState::Established;
         self.refill_receive_tags()?;
+        // Получили NSR на NS, в котором уже унесли свой `LeaseSet2` —
+        // i2pd считает его доставленным (`:915-917`).
+        if self.lease_set_status != LeaseSetAttachment::DoNotSend {
+            self.lease_set_status = LeaseSetAttachment::UpToDate;
+            self.lease_set_update_msg_id = 0;
+        }
         Ok(payload)
     }
 
@@ -1215,8 +1305,11 @@ impl RatchetSession {
         let mut blocks: Vec<GarlicBlock> = Vec::with_capacity(cloves.len() + extra.len() + 3);
 
         // `AckRequest` — i2pd пишет его **перед** clove'ом
-        // (`CreatePayload`, `:1240`).
-        if self.plan_ack_request(now_ms) {
+        // (`CreatePayload`, `:1240`). Для приложенного `LeaseSet2`
+        // запрос ставится принудительно, вне обычного расписания.
+        let request_ack =
+            self.plan_ack_request(now_ms) || std::mem::take(&mut self.force_ack_request);
+        if request_ack {
             blocks.push(GarlicBlock::AckRequest);
         }
 
@@ -1464,6 +1557,67 @@ impl RatchetSession {
         self.ack_request_msg_id
     }
 
+    /// Состояние прикладывания своего `LeaseSet2`.
+    #[must_use]
+    pub const fn lease_set_status(&self) -> LeaseSetAttachment {
+        self.lease_set_status
+    }
+
+    /// `msgID`, которым приложили `LeaseSet2` и ждём подтверждения.
+    #[must_use]
+    pub const fn lease_set_update_msg_id(&self) -> u32 {
+        self.lease_set_update_msg_id
+    }
+
+    /// Нужно ли приложить свой `LeaseSet2` в это сообщение.
+    ///
+    /// Перед проверкой повторяет ветку `CreatePayload`
+    /// (`ECIESX25519AEADRatchetSession.cpp:1166-1171`): если `Ack` не
+    /// пришёл за [`LEASESET_CONFIRMATION_TIMEOUT_MS`], `Submitted`
+    /// откатывается в `Updated` — LS прикладывается снова.
+    pub fn lease_set_needs_attach(&mut self, now_ms: u64) -> bool {
+        if self.lease_set_status == LeaseSetAttachment::Submitted
+            && now_ms > self.lease_set_submission_ms + LEASESET_CONFIRMATION_TIMEOUT_MS
+        {
+            self.lease_set_status = LeaseSetAttachment::Updated;
+            self.lease_set_update_msg_id = 0;
+        }
+        self.lease_set_status == LeaseSetAttachment::Updated
+    }
+
+    /// Отмечает, что `LeaseSet2` уйдёт в собираемом сообщении.
+    ///
+    /// Для NS/NSR (`first` у i2pd) статус остаётся `Updated`: запрос
+    /// `Ack` шлётся только в existing-session сообщении
+    /// (`CreatePayload`, `:1176-1185`).
+    pub fn mark_lease_set_attached(&mut self, now_ms: u64) {
+        if self.lease_set_status != LeaseSetAttachment::Updated {
+            return;
+        }
+        if matches!(self.state, SessionState::New | SessionState::NewReceived) {
+            return;
+        }
+        let msg_id = self.send_tagset.as_ref().map_or(0, RatchetTagSet::msg_id);
+        self.ack_request_msg_id = msg_id;
+        self.last_ack_request_sent_ms = now_ms;
+        self.force_ack_request = true;
+        self.lease_set_status = LeaseSetAttachment::Submitted;
+        self.lease_set_update_msg_id = msg_id;
+        self.lease_set_submission_ms = now_ms;
+        debug!(
+            msg_id,
+            "ecies_ratchet: attaching LeaseSet and requesting Ack"
+        );
+    }
+
+    /// `SetLeaseSetUpdated`: наш `LeaseSet2` обновился, приложить его в
+    /// следующем сообщении каждой сессии (`Garlic.cpp:932-941`).
+    pub const fn set_lease_set_updated(&mut self) {
+        if !matches!(self.lease_set_status, LeaseSetAttachment::DoNotSend) {
+            self.lease_set_status = LeaseSetAttachment::Updated;
+        }
+    }
+
     /// Сколько раз просили подтверждение для текущего `msgID` — i2pd
     /// `m_AckRequestNumAttempts`.
     #[must_use]
@@ -1516,11 +1670,20 @@ impl RatchetSession {
     }
 
     /// `MessageConfirmed(msgID)` — i2pd `:242`: принятый `Ack` снимает
-    /// наш `AckRequest` и попадает в список подтверждённых.
+    /// наш `AckRequest` и попадает в список подтверждённых. Если этот
+    /// `msgID` нёс наш `LeaseSet2` — статус становится `UpToDate`
+    /// (`GarlicRoutingSession::MessageConfirmed`, `Garlic.cpp:64-74`).
     fn confirm_msg_id(&mut self, msg_id: u32) {
         if self.ack_request_msg_id != 0 && self.ack_request_msg_id == msg_id {
             self.ack_request_msg_id = 0;
             self.ack_request_attempts = 0;
+        }
+        if self.lease_set_status == LeaseSetAttachment::Submitted
+            && self.lease_set_update_msg_id == msg_id
+        {
+            self.lease_set_status = LeaseSetAttachment::UpToDate;
+            self.lease_set_update_msg_id = 0;
+            debug!(msg_id, "ecies_ratchet: LeaseSet update confirmed");
         }
         if self.confirmed_msg_ids.len() >= CONFIRMED_MSG_IDS_CAP {
             self.confirmed_msg_ids.remove(0);

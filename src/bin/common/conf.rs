@@ -13,7 +13,8 @@
 //!   `ipv4`, `ipv6`, `host`, `address4`, `address6`, `port`, `log`,
 //!   `logfile`, `loglevel`;
 //! - `[persist]`: `netdbinterval` (секунды, clamp 15..1800 —
-//!   `NetDb::Start`, `NetDb.cpp:87-91`);
+//!   `NetDb::Start`, `NetDb.cpp:87-91`) и `profiles` (писать ли
+//!   профили пиров, `Config.cpp:385`, по умолчанию `true`);
 //! - `[limits]`: `zombies` — минимальный процент успешных сборок
 //!   туннелей (`Config.cpp:104`);
 //! - `[exploratory.inbound]`/`[exploratory.outbound]`: `length`,
@@ -371,6 +372,7 @@ impl Settings {
             logfile,
             log_level,
             netdb_interval: Duration::from_secs(netdb_secs),
+            persist_profiles: self.persist.profiles,
             zombies: self.limits.zombies,
             reseed,
             exploratory,
@@ -447,12 +449,16 @@ pub struct Persist {
     /// Интервал сохранения netDb, с; i2pd берёт `int`
     /// (`Config.cpp:387`), диапазон чинит `NetDb::Start`.
     pub netdbinterval: i32,
+    /// `persist.profiles` — писать ли профили пиров на диск
+    /// (`Config.cpp:385`, по умолчанию `true`).
+    pub profiles: bool,
 }
 
 impl Default for Persist {
     fn default() -> Self {
         Self {
             netdbinterval: i32::try_from(DEFAULT_NETDB_INTERVAL_SECS).unwrap_or(60),
+            profiles: true,
         }
     }
 }
@@ -669,6 +675,8 @@ pub struct Config {
     /// Как часто сохранять netDb на диск (clamp 15..1800 с,
     /// `persist.netdbinterval`).
     pub netdb_interval: Duration,
+    /// `persist.profiles` — писать ли профили пиров на диск.
+    pub persist_profiles: bool,
     /// `limits.zombies` — минимальный процент успешных сборок туннелей.
     pub zombies: f64,
     /// Reseed (`reseed.*`).

@@ -8,10 +8,14 @@ mod tests {
         ident_metrics::create_routing_key,
         netdb::{
             ExpirationFacts, InsertOutcome, NETDB_CHECK_FOR_EXPIRATION_UPTIME,
-            NETDB_EXPIRATION_UPTIME, NETDB_MIN_ROUTERS, xor_distance,
+            NETDB_EXPIRATION_UPTIME, NETDB_MIN_ROUTERS, NETDB_NUM_FLOODFILLS_THRESHOLD,
+            xor_distance,
         },
         private_keys::I2PPrivateKeys,
-        profiling::PEER_PROFILE_EXPIRATION_TIMEOUT,
+        profiling::{
+            PEER_PROFILE_EXPIRATION_TIMEOUT, PEER_PROFILE_PERSIST_INTERVAL, ProfileStore,
+            RouterProfile, path_for,
+        },
         router_info::{FullRouterInfo, RouterInfo, RouterInfoCaps},
         timestamp::date_string,
     };
@@ -609,7 +613,12 @@ mod tests {
         db.insert(make_unreachable_ri(100, false));
 
         assert_eq!(db.closest_routers(&ident(0), 5).len(), 2);
-        assert_eq!(db.closest_floodfills(&ident(0), 5).len(), 1);
+        assert_eq!(
+            db.closest_floodfills(&ident(0), 5).len(),
+            0,
+            "флудфилл без валидных адресов не проходит IsEligibleFloodfill: \
+             AcceptAllReachability отменяет только проверку достижимости"
+        );
         for (h, _) in db.iter() {
             assert_eq!(db.unreachable(&h), Some(false));
         }
@@ -1111,6 +1120,253 @@ mod tests {
             db.unreachable(&ident_ri),
             Some(false),
             "новый RI приходит с unreachable = false"
+        );
+    }
+
+    // ---- floodfill gating (`NetDb::AddRouterInfo`) -------------------
+
+    /// RI с заданной identity: нужен, чтобы обновлять одну и ту же
+    /// запись, как это делает сеть.
+    fn make_ri_from(
+        keys: &I2PPrivateKeys,
+        timestamp: u64,
+        version: u32,
+        floodfill: bool,
+    ) -> FullRouterInfo {
+        let caps = if floodfill {
+            RouterInfoCaps::parse(b"fR")
+        } else {
+            RouterInfoCaps::parse(b"R")
+        };
+        let body = RouterInfo::builder()
+            .timestamp(timestamp)
+            .caps(caps)
+            .version(version)
+            .net_id(2)
+            .add_address(I2PAddress::ntcp2_published(
+                "127.0.0.1".parse().unwrap(),
+                9000,
+                I2PTag::from_array([0x11; 32]),
+                [0x22; 16],
+            ))
+            .build();
+        FullRouterInfo::from_keys(keys, body).unwrap()
+    }
+
+    #[test]
+    fn floodfill_below_min_version_is_not_in_the_set() {
+        let db = NetDb::new();
+        let ri = make_ri_version(100, 961, true);
+        let ff = *ri.ident_hash();
+        assert_eq!(db.add_router_info(ri), InsertOutcome::Inserted);
+        assert_eq!(db.floodfills().count(), 0);
+        assert_eq!(db.closest_floodfills(&ident(0), 5), Vec::new());
+        assert!(
+            db.is_floodfill(&ff),
+            "объявленный `f` остаётся: ResetFloodfill зовётся только при \
+             переполненном наборе"
+        );
+    }
+
+    #[test]
+    fn floodfill_status_change_follows_i2pd() {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let db = NetDb::new();
+        let plain = make_ri_from(&keys, 100, 970, false);
+        let ff = *plain.ident_hash();
+        assert_eq!(db.add_router_info(plain), InsertOutcome::Inserted);
+        assert!(!db.is_floodfill(&ff));
+        assert!(!db.floodfills().any(|(h, _)| h == ff));
+
+        // Появился caps `f`: `wasFloodfill != IsFloodfill`, набор
+        // пополняется.
+        assert_eq!(
+            db.add_router_info(make_ri_from(&keys, 101, 970, true)),
+            InsertOutcome::Updated
+        );
+        assert!(db.is_floodfill(&ff));
+        assert!(db.floodfills().any(|(h, _)| h == ff));
+
+        // Обновление с объявленным, но не подходящим `f` не меняет
+        // флаг (true == true), поэтому запись остаётся в наборе: i2pd
+        // в этой ветке не перепроверяет `IsEligibleFloodfill`
+        // (`NetDb.cpp:288-300`).
+        assert_eq!(
+            db.add_router_info(make_ri_from(&keys, 102, 961, true)),
+            InsertOutcome::Updated
+        );
+        assert!(db.floodfills().any(|(h, _)| h == ff));
+
+        // `f` убран — из набора удаляется.
+        assert_eq!(
+            db.add_router_info(make_ri_from(&keys, 103, 970, false)),
+            InsertOutcome::Updated
+        );
+        assert!(!db.is_floodfill(&ff));
+        assert!(!db.floodfills().any(|(h, _)| h == ff));
+    }
+
+    #[test]
+    fn floodfill_over_threshold_requires_real_profile() {
+        let now = 1_700_000_000_000u64;
+        let now_s = now / 1000;
+        let db = NetDb::new();
+        for _ in 0..NETDB_NUM_FLOODFILLS_THRESHOLD {
+            db.insert(make_ri(0, now, true));
+        }
+        assert_eq!(db.floodfills().count(), NETDB_NUM_FLOODFILLS_THRESHOLD);
+
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        let extra = make_ri_from(&keys, now, 970, true);
+        let extra_ident = *extra.ident_hash();
+        assert_eq!(db.add_router_info(extra), InsertOutcome::Inserted);
+        assert!(
+            !db.is_floodfill(&extra_ident),
+            "над порогом без real-профиля — ResetFloodfill"
+        );
+        assert!(!db.floodfills().any(|(h, _)| h == extra_ident));
+        assert_eq!(db.floodfills().count(), NETDB_NUM_FLOODFILLS_THRESHOLD);
+
+        // `SetUnreachable (false)` без real-профиля не включает.
+        db.set_unreachable(&extra_ident, true, now_s);
+        db.set_unreachable(&extra_ident, false, now_s);
+        assert!(!db.floodfills().any(|(h, _)| h == extra_ident));
+
+        // Успешное соединение делает профиль real — включается.
+        db.update_profile(&extra_ident, now_s, |profile| profile.connected(now_s));
+        db.set_unreachable(&extra_ident, true, now_s);
+        db.set_unreachable(&extra_ident, false, now_s);
+        assert!(db.is_floodfill(&extra_ident));
+        assert!(db.floodfills().any(|(h, _)| h == extra_ident));
+        assert_eq!(db.floodfills().count(), NETDB_NUM_FLOODFILLS_THRESHOLD + 1);
+    }
+
+    // --- персистентность профилей ---------------------------------------
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("uu-i2p-netdb-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("temp dir");
+        path
+    }
+
+    fn profile_ident(seed: u8) -> IdentHash {
+        IdentHash::from_array([seed; 32])
+    }
+
+    /// `GetRouterProfile` (`Profiling.cpp:281-301`): первый доступ
+    /// читает профиль с диска, а не начинает с нуля.
+    #[test]
+    fn update_profile_loads_persisted_counters() {
+        let dir = temp_dir("profile-load");
+        let store = ProfileStore::new(&dir);
+        let ident = profile_ident(0x41);
+        let mut profile = RouterProfile::new(1_000);
+        profile.connected(1_000);
+        store.save(&ident, &profile).expect("save");
+
+        let db = NetDb::new();
+        db.set_profile_store(store);
+        // `update_profile` — аналог `GetRouterProfile` + обновления.
+        db.update_profile(&ident, 1_100, |_| {});
+        assert!(
+            db.profile_is_real(&ident, 1_100),
+            "загруженный профиль помнит подключение"
+        );
+    }
+
+    /// `PersistProfiles` (`Profiling.cpp:349-372`): пишет только
+    /// обновившиеся профили, сбрасывает `is_updated`, а неактивные
+    /// выбрасывает из памяти.
+    #[test]
+    fn persist_profiles_saves_updated_then_drops_idle() {
+        let dir = temp_dir("persist");
+        let ident = profile_ident(0x42);
+        let db = NetDb::new();
+        db.set_profile_store(ProfileStore::new(&dir));
+        db.update_profile(&ident, 1_000, |profile| profile.connected(1_000));
+
+        // `last_persist_time = 0`: пока `now <= 0 + INTERVAL`, i2pd
+        // ничего не пишет.
+        let report = db.persist_profiles(PEER_PROFILE_PERSIST_INTERVAL);
+        assert_eq!(report.saved, 0, "рано писать");
+        let store = db.profile_store().expect("store");
+        assert!(!path_for(store.root(), &ident).is_file());
+
+        let report = db.persist_profiles(PEER_PROFILE_PERSIST_INTERVAL + 1);
+        assert_eq!(report.saved, 1);
+        assert!(path_for(store.root(), &ident).is_file());
+        let report = db.persist_profiles(PEER_PROFILE_PERSIST_INTERVAL + 2);
+        assert_eq!(report.saved, 0, "флаг обновления сброшен");
+
+        // `ts > max(lastUpdate, lastAccess) + INTERVAL` — профиль
+        // уходит из памяти. У только что сохранённого update_time =
+        // 1000, поэтому порог = 1000 + INTERVAL.
+        let idle_at = 1_000 + PEER_PROFILE_PERSIST_INTERVAL + 1;
+        let report = db.persist_profiles(idle_at);
+        assert_eq!(report.removed, 1);
+        assert!(!db.has_profile(&ident));
+        assert!(
+            path_for(store.root(), &ident).is_file(),
+            "файл не трогается, пока не истёк срок профиля"
+        );
+    }
+
+    /// `persist.profiles = false`: i2pd не зовёт `PersistProfiles`
+    /// вовсе — ни записи, ни удаления из памяти.
+    #[test]
+    fn persist_profiles_respects_flag() {
+        let dir = temp_dir("persist-off");
+        let ident = profile_ident(0x43);
+        let db = NetDb::new();
+        db.set_profile_store(ProfileStore::new(&dir));
+        db.set_persist_profiles(false);
+        db.update_profile(&ident, 1_000, |profile| profile.connected(1_000));
+
+        let report = db.persist_profiles(10 * PEER_PROFILE_PERSIST_INTERVAL);
+        assert_eq!(report.saved, 0);
+        assert_eq!(report.removed, 0);
+        assert!(db.has_profile(&ident), "профиль остался в памяти");
+        let store = db.profile_store().expect("store");
+        assert!(!path_for(store.root(), &ident).is_file());
+    }
+
+    /// `DeleteObsoleteProfiles` (`Profiling.cpp:407-422`): профиль без
+    /// обновлений дольше `PEER_PROFILE_EXPIRATION_TIMEOUT` уходит.
+    #[test]
+    fn delete_obsolete_profiles_removes_memory_entry() {
+        let dir = temp_dir("obsolete");
+        let ident = profile_ident(0x44);
+        let db = NetDb::new();
+        db.set_profile_store(ProfileStore::new(&dir));
+        db.update_profile(&ident, 1_000, |profile| profile.connected(1_000));
+
+        let fresh_at = 1_000 + PEER_PROFILE_EXPIRATION_TIMEOUT;
+        assert_eq!(db.delete_obsolete_profiles(fresh_at - 1), 0);
+        assert!(db.has_profile(&ident));
+
+        assert_eq!(db.delete_obsolete_profiles(fresh_at), 1);
+        assert!(!db.has_profile(&ident));
+    }
+
+    /// `SaveProfiles` (`Profiling.cpp:374-385`): при остановке пишутся
+    /// полезные профили независимо от интервала `PersistProfiles`.
+    #[test]
+    fn save_profiles_writes_useful_only() {
+        let dir = temp_dir("save-all");
+        let useful = profile_ident(0x45);
+        let empty = profile_ident(0x46);
+        let db = NetDb::new();
+        db.set_profile_store(ProfileStore::new(&dir));
+        db.update_profile(&useful, 1_000, |profile| profile.connected(1_000));
+        db.update_profile(&empty, 1_000, |_| {});
+
+        assert_eq!(db.save_profiles(1_100), 1);
+        let store = db.profile_store().expect("store");
+        assert!(path_for(store.root(), &useful).is_file());
+        assert!(
+            !path_for(store.root(), &empty).is_file(),
+            "пустой профиль не полезен"
         );
     }
 }

@@ -328,6 +328,15 @@ async fn start_router(config: &conf::Config, datadir: &Path) -> Result<RouterApp
     let router_config = builder.build()?;
 
     let mut context = RouterContext::new(router_config)?;
+    // `NetDb::Start` (`NetDb.cpp:62-64`): хранилище профилей пиров —
+    // `datadir/peerProfiles`. `persist.profiles` выключает только
+    // запись, загрузка и удаление старых файлов работают всегда.
+    context
+        .netdb()
+        .set_profile_store(uu_i2p::profiling::ProfileStore::new(datadir));
+    context
+        .netdb()
+        .set_persist_profiles(config.persist_profiles);
     let own = *context.own_ident_hash();
     let own_ri = context.own_ri().to_buffer()?;
     info!(ident = %own.to_base64(), "common: собран RouterInfo");

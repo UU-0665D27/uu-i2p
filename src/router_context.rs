@@ -598,9 +598,10 @@ impl RouterContext {
         }
 
         // 3a. Подтверждения (`Ack`-блоки) наших сообщений этой сессии.
-        //     В i2pd на них завязана доставка `LeaseSet`
-        //     (`GarlicRoutingSession::MessageConfirmed`); у нас пока
-        //     только видимость — сам `LeaseSet` в garlic не уходит.
+        //     На них завязана доставка `LeaseSet`
+        //     (`GarlicRoutingSession::MessageConfirmed`,
+        //     `Garlic.cpp:64-74`): `Ack` за сообщением с нашим
+        //     `DatabaseStore` переводит сессию в `UpToDate`.
         let confirmed = match engine {
             GarlicEngine::Router => self.ecies.take_confirmed_msg_ids(&result.remote_static),
             GarlicEngine::Destination => self
@@ -626,11 +627,17 @@ impl RouterContext {
             // не сможет ответить, не зная наших лиз. i2pd кладёт его в
             // `CreatePayload` при `eLeaseSetUpdated`
             // (`ECIESX25519AEADRatchetSession.cpp:1172-1186`).
+            let now = now_ms();
+            let mut lease_set_attached = false;
             let mut cloves = Vec::new();
-            if engine == GarlicEngine::Destination
-                && let Some(clove) = self.own_lease_set_clove()?
-            {
-                cloves.push(clove);
+            if engine == GarlicEngine::Destination {
+                let attach = self.destination_ecies.as_mut().is_some_and(|ecies| {
+                    ecies.lease_set_needs_attach_existing(&result.remote_static, now)
+                });
+                if attach && let Some(clove) = self.own_lease_set_clove()? {
+                    cloves.push(clove);
+                    lease_set_attached = true;
+                }
             }
             let ecies = match engine {
                 GarlicEngine::Router => &mut self.ecies,
@@ -638,7 +645,12 @@ impl RouterContext {
                     I2PError::Malformed("handle_garlic: destination исчез во время ответа"),
                 )?,
             };
-            let ecies_wire = ecies.send_blocks(result.remote_static, now_ms(), &cloves)?;
+            if lease_set_attached {
+                // До сборки: `send_blocks` переводит NSR-состояние в
+                // `NewReplySent`, и `mark` перестал бы видеть `first`.
+                ecies.mark_lease_set_attached(&result.remote_static, now);
+            }
+            let ecies_wire = ecies.send_blocks(result.remote_static, now, &cloves)?;
             let i2np_payload = GarlicBody::new(ecies_wire).to_buffer()?;
             let message = I2npMessage::new(I2npMessageType::Garlic, i2np_payload);
             info!(
@@ -1393,7 +1405,9 @@ impl RouterContext {
             .with_high_bandwidth(high_bandwidth)
             .with_exploratory(exploratory)
             .with_check_real(check_is_real && !exploratory)
-            .with_success_rate(success_rate);
+            .with_success_rate(success_rate)
+            // Группы хопов живут в пуле, как `m_Inbound/OutboundPeerOrdering`.
+            .with_peer_ordering(pool.inbound_ordering(), pool.outbound_ordering());
         let mut result = pool.manage(now_secs, now_ms, &selector);
 
         let tests = std::mem::take(&mut result.tests);
@@ -1505,7 +1519,7 @@ impl RouterContext {
     /// должны быть ECIES-X25519.
     pub fn enable_local_destination(&mut self, keys: I2PPrivateKeys) -> Result<()> {
         let static_keys = Self::x25519_static_from(&keys)?;
-        self.destination_ecies = Some(EciesGarlicDestination::new(static_keys));
+        self.destination_ecies = Some(EciesGarlicDestination::with_lease_set_attach(static_keys));
         self.local_destination = Some(LocalDestination::new(keys));
         Ok(())
     }
@@ -1712,6 +1726,14 @@ impl RouterContext {
             leases.truncate(count);
             if let Err(error) = dest.update_lease_set(now_ms / 1000, &leases) {
                 warn!(%error, "router: LeaseSet2 не собран");
+            } else if dest.lease_set().is_some() {
+                // `LeaseSetDestination::SetLeaseSet` →
+                // `GarlicDestination::SetLeaseSetUpdated`
+                // (`Destination.cpp:268-278`): новый LS прикладываем в
+                // каждую ECIES-сессию.
+                if let Some(ecies) = self.destination_ecies.as_mut() {
+                    ecies.set_lease_set_updated();
+                }
             }
         }
 
@@ -1758,8 +1780,10 @@ impl RouterContext {
     /// отдать собеседнику напрямую через
     /// [`Self::handle_garlic`].
     ///
-    /// Пакеты для получателей без `LeaseSet2` в LSDB теряются —
-    /// поиск неизвестного LS ещё не реализован (см. `notes/todo`).
+    /// Пакеты для получателей без `LeaseSet2` в LSDB запускают поиск
+    /// через [`Self::request_lease_set`] (i2pd
+    /// `Stream::UpdateCurrentRemoteLease` → `RequestDestination`) и
+    /// теряются до ответа.
     ///
     /// # Errors
     ///
@@ -1805,10 +1829,12 @@ impl RouterContext {
     ///    ([`streaming::wrap_data_message_protocol`]);
     /// 4. clove с delivery `Destination(получатель)`
     ///    ([`EciesGarlicClove::wrap_destination`]);
-    /// 5. если ECIES-сессии ещё нет, первым clove'ом прикладывается
-    ///    свой `DatabaseStore` с `LeaseSet2` — иначе получатель не
-    ///    сможет ответить (`CreateLeaseSetClove`,
-    ///    `ECIESX25519AEADRatchetSession.cpp:1346-1370`).
+    /// 5. пока ECIES-сессия не подтвердила `Ack`'ом, первым clove'ом
+    ///    прикладывается свой `DatabaseStore` с `LeaseSet2` — иначе
+    ///    получатель не сможет ответить (состояние
+    ///    `Updated`/`Submitted`, `CreatePayload`,
+    ///    `ECIESX25519AEADRatchetSession.cpp:1172-1186`; NS/NSR
+    ///    подтверждаются получением NSR).
     ///
     /// `Ok(None)` — отправить некуда: нет destination'а/`LeaseSet2`
     /// получателя, нет живой лизы или нет исходящего garlic-окружения.
@@ -1885,21 +1911,25 @@ impl RouterContext {
             debug!("build_destination_garlic: destination не включён");
             return Ok(None);
         }
-        let new_session = self
+        // Свой `LeaseSet2` прикладываем, пока сессия его не
+        // подтвердила: `eLeaseSetUpdated` у i2pd
+        // (`ECIESX25519AEADRatchetSession.cpp:1172-1186`).
+        let attach_lease_set = self
             .destination_ecies
-            .as_ref()
-            .is_some_and(|ecies| !ecies.has_session(&remote_static));
+            .as_mut()
+            .is_some_and(|ecies| ecies.lease_set_needs_attach(&remote_static, now_ms));
 
         let data = streaming::wrap_data_message_protocol(payload, from_port, to_port, protocol)?;
         let data_msg = I2npMessage::new(I2npMessageType::Data, data);
         let mut cloves = Vec::with_capacity(2);
 
-        // Новую сессию сразу снабжаем своим LeaseSet2. i2pd делает это
-        // по флагу `eLeaseSetUpdated` и ждёт подтверждения; у нас пока
-        // без `DeliveryStatus` — TODO(destination-lease-attach).
-        if new_session && let Some(clove) = self.own_lease_set_clove()? {
-            cloves.push(clove);
-        }
+        let lease_set_attached =
+            if attach_lease_set && let Some(clove) = self.own_lease_set_clove()? {
+                cloves.push(clove);
+                true
+            } else {
+                false
+            };
 
         cloves.push(EciesGarlicClove::wrap_destination(&data_msg, *dest)?);
 
@@ -1907,6 +1937,13 @@ impl RouterContext {
             debug!("build_destination_garlic: destination не включён");
             return Ok(None);
         };
+        if lease_set_attached {
+            // Existing-session сообщение запросит `Ack`, NS/NSR — нет:
+            // статус останется `Updated` до следующего сообщения.
+            // Отмечаем **до** сборки: `mark` смотрит на текущее
+            // состояние сессии, а `send_blocks` его меняет.
+            ecies.mark_lease_set_attached(&remote_static, now_ms);
+        }
         let wire = ecies.send_blocks(remote_static, now_ms, &cloves)?;
         let message = I2npMessage::new(I2npMessageType::Garlic, GarlicBody::new(wire).to_buffer()?);
         debug!(
@@ -2507,10 +2544,12 @@ impl RouterContext {
         if !self.config.is_floodfill() {
             // i2pd `NetDb::HandleDatabaseStoreMsg` (`NetDb.cpp:869-875`):
             // «Not Floodfill, LeaseSet store request ignored». Чужие LS
-            // у клиента живут не в netDb, а в
+            // у клиента живут не в netDb, а в клиентском слое
+            // destination'а — у нас
+            // [`Self::handle_destination_database_store`] и
+            // [`Self::remote_lease_sets`], как
             // `LeaseSetDestination::m_RemoteLeaseSets`
-            // (`Destination.cpp:400-540`) — этот слой у нас ещё не
-            // реализован, см. `notes/todo`.
+            // (`Destination.cpp:400-540`).
             debug!(
                 key = %key.to_base32(),
                 store_type = ?ds.store_type,
@@ -2979,9 +3018,9 @@ impl RouterContext {
             .tick(&our_hash, now_ms, |target, excluded, our| {
                 // Как i2pd `NetDbRequests::SendNextRequest`: выбираем
                 // только floodfill'ы (`netdb.GetClosestFloodfill`).
-                // Не-флудфиллов не спрашиваем; если их ещё нет — это
-                // задача reseed/bootstrap, а не смена семантики поиска
-                // (см. `notes/todo`, расхождение 29.1).
+                // Не-флудфиллов не спрашиваем: если флудфиллов ещё нет,
+                // это задача reseed/bootstrap, а не смена семантики
+                // поиска (`notes/todo`, 29.1).
                 let candidates = netdb.closest_floodfills(target, 8);
                 for ri in candidates {
                     let h = ri.ident_hash();

@@ -39,8 +39,9 @@
 //!
 //! Backpressure окна — как в i2pd: `Stream::Send` кладёт данные в
 //! `m_SendBuffer` без ограничения, окно ограничивает только число
-//! пакетов «в полёте» (`Streaming.cpp:1030-1060`). Поэтому
-//! [`Writer::write`] возвращает длину сразу после постановки в очередь,
+//! пакетов «в полёте» (`Streaming.cpp:1030-1060`; у нас
+//! [`crate::stream::Stream`] — `send_queue` и `sent`/`config.window`).
+//! Поэтому [`Writer::write`] возвращает длину сразу после постановки в очередь,
 //! а не ждёт ACK.
 //!
 //! ## i2pd
@@ -50,8 +51,9 @@
 //! исходящих `Data`; входящий SYN с чужим `sendStreamID == 0` создаёт
 //! поток и ждёт `Accept`. Отличия сознательные и API-уровневые: у нас
 //! один destination на [`RouterApp`] (в i2pd — `ClientDestination` на
-//! каждую клиентскую сессию), ключи destination'а эфемерные
-//! (см. `notes/todo`, итерация 30), а backpressure окна пока нет.
+//! каждую клиентскую сессию), ключи destination'а приходят снаружи в
+//! [`AppConfig`]: бинарник читает их из `destination.keys`
+//! (`datadir/destination.keys`), библиотека их не создаёт.
 //!
 
 use std::{fmt, sync::Arc, time::Duration};

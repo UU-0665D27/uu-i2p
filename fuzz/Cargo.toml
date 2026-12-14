@@ -71,6 +71,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ProfileIni"
+path = "fuzz_targets/ProfileIni.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "TunnelReassembly"
+path = "fuzz_targets/TunnelReassembly.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "TunnelPool"
 path = "fuzz_targets/TunnelPool.rs"
 test = false

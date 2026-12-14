@@ -34,12 +34,11 @@
 //!   очистка `ExpireRouterInfos`. У нас — без лимита, но есть
 //!   [`NetDb::retain`] и [`NetDb::expire_router_infos`] (истечение по
 //!   `NetDb::SaveUpdated`).
-//! - **Файловая персистентность профилей**: [`crate::profiling::RouterProfile`]
-//!   живут в памяти (`peerProfiles/`, `Save`/`Load` в i2pd) и
-//!   теряются при перезапуске.
-//! - **Floodfill-подмножество**: отдельного индекса нет, `floodfills()`
-//!   фильтрует по `is_floodfill()`. Когда floodfill'ов станет много,
-//!   можно добавить отдельный `HashSet` — сейчас преждевременно.
+//! - **Floodfill-подмножество** ведётся как `NetDb::m_Floodfills`:
+//!   [`NetDb::floodfills`] отдаёт только RI, прошедшие правила
+//!   `AddRouterInfo`/`LoadRouterInfo`, а сброшенный флаг
+//!   `RouterInfo::IsFloodfill` хранится отдельно
+//!   ([`NetDb::reset_floodfills`]).
 //! - **Запросы** (`DatabaseLookup` / `DatabaseSearchReply`): netDb — это
 //!   только хранилище; логика поиска — в `RouterContext` (шаг 3a-3).
 //!
@@ -62,23 +61,51 @@
 //! - exploratory-ответ — `checkIsReal`
 //!   ([`NetDb::exploratory_non_floodfills_at_with_rate`]).
 //!
-//! Ре-включение ранее выключенного флудфилла (`NetDb::SetUnreachable`
-//! там же) — `// TODO(floodfill)`: у нас нет отдельного признака
-//! «объявлен флудфиллом, но выключен».
+//! ## Персистентность профилей
+//!
+//! [`NetDb::set_profile_store`] подключает `datadir/peerProfiles`
+//! ([`ProfileStore`]) — раскладку `fs::HashedStorage("peerProfiles")`
+//! из i2pd. Профиль читается лениво в [`NetDb::update_profile`], как
+//! `GetRouterProfile` → `RouterProfile::Load` (`Profiling.cpp:281-301`),
+//! и пишется по таймеру:
+//!
+//! - [`NetDb::persist_profiles`] — `PersistProfiles`
+//!   (`Profiling.cpp:349-372`): обновившиеся профили с истёкшим
+//!   [`PEER_PROFILE_PERSIST_INTERVAL`](crate::profiling::PEER_PROFILE_PERSIST_INTERVAL)
+//!   сохраняются, неактивные выбрасываются из памяти;
+//! - [`NetDb::delete_obsolete_profiles`] — `DeleteObsoleteProfiles`
+//!   (`Profiling.cpp:407-422`): память и файлы старше
+//!   [`PEER_PROFILE_EXPIRATION_TIMEOUT`](crate::profiling::PEER_PROFILE_EXPIRATION_TIMEOUT);
+//! - [`NetDb::save_profiles`] — `SaveProfiles` при остановке
+//!   (`Profiling.cpp:374-385`).
+//!
+//! `persist.profiles = false` выключает только запись: загрузка и
+//! удаление файлов работают, как в i2pd (`NetDb.cpp:107,455`).
+//!
+//! Выключение и повторное включение флудфилла повторяют i2pd: объявленный
+//! `f`, но не прошедший `IsEligibleFloodfill` (или не «реальный» при
+//! переполненном наборе), не выбирается, а `SetUnreachable(false)`
+//! возвращает его в набор (`NetDb.cpp:464-478,290-345`).
 
 use crate::IdentHash;
 use crate::config::DEFAULT_NET_ID;
 use crate::ident_metrics::create_routing_key;
 use crate::netdb_storage::{MemoryStorage, NetDbStorage};
-use crate::profiling::{PEER_PROFILE_EXPIRATION_TIMEOUT, RouterProfile};
+use crate::profiling::{
+    PEER_PROFILE_EXPIRATION_TIMEOUT, PEER_PROFILE_PERSIST_INTERVAL, ProfileStore, RouterProfile,
+};
 use crate::router_info::FullRouterInfo;
+use crate::router_info_address::CompatibleTransports;
+use crate::signature::SigningKeyType;
 use crate::timestamp::{date_string, now_ms};
 use rand::Rng;
 use rand::seq::SliceRandom;
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
+use tracing::debug;
 
 /// Политика «этот RI недостижим» для выбора из netDb.
 ///
@@ -189,6 +216,10 @@ pub const NETDB_NUM_ROUTERS_THRESHOLD: usize = 4 * NETDB_NUM_FLOODFILLS_THRESHOL
 
 /// Порог числа флудфиллов (`NETDB_NUM_FLOODFILLS_THRESHOLD`).
 pub const NETDB_NUM_FLOODFILLS_THRESHOLD: usize = 2000;
+
+/// Минимальная версия роутера, чтобы быть флудфиллом
+/// (`NETDB_MIN_FLOODFILL_VERSION`, 0.9.62, `NetDb.hpp:55`).
+pub const NETDB_MIN_FLOODFILL_VERSION: u32 = 962;
 
 /// Сколько секунд после старта не проверять истечение
 /// (`NETDB_CHECK_FOR_EXPIRATION_UPTIME`).
@@ -376,11 +407,60 @@ pub struct NetDb {
     /// входит и в хранилище пиров (WANTS п.2) ему не место: внешний
     /// store не обязан уметь runtime-флаги. Поэтому держим отдельно.
     unreachable: Mutex<HashSet<IdentHash>>,
+    /// Набор флудфиллов (`NetDb::m_Floodfills`).
+    ///
+    /// В i2pd это отдельная коллекция: RI попадает сюда только по
+    /// правилам `NetDb::AddRouterInfo`/`LoadRouterInfo` — объявлен `f`,
+    /// прошёл `IsEligibleFloodfill`, а при переполненном наборе ещё и
+    /// «реальный» профиль. Именно этот набор участвует в DHT
+    /// (`GetClosestFloodfill`).
+    floodfills: Mutex<HashSet<IdentHash>>,
+    /// Флудфиллы, у которых `RouterInfo::m_IsFloodfill` сброшен
+    /// `ResetFloodfill` при переполненном наборе, хотя caps `f`
+    /// остался (`NetDb::AddRouterInfo`, `NetDb.cpp:330-345`).
+    ///
+    /// Флаг нужен отдельно от набора: i2pd использует `IsFloodfill ()`
+    /// (а не членство в `m_Floodfills`) в истечении RI и в ветке
+    /// смены статуса при обновлении.
+    reset_floodfills: Mutex<HashSet<IdentHash>>,
+    /// Файловое хранилище профилей (`datadir/peerProfiles`,
+    /// `g_ProfilesStorage` в i2pd).
+    ///
+    /// `None` — профили живут только в памяти (тесты, библиотечное
+    /// использование без диска). `RwLock`, потому что netDb доступен
+    /// через `&self` уже после сборки в `RouterContext`.
+    profile_store: RwLock<Option<ProfileStore>>,
+    /// `persist.profiles`: писать ли профили на диск
+    /// (`NetDb::m_PersistProfiles`).
+    ///
+    /// Загрузка и удаление старых файлов от флага не зависят — i2pd
+    /// проверяет `m_PersistProfiles` только в `PersistProfiles` и
+    /// `SaveProfiles` (`NetDb.cpp:107,182,455`).
+    persist_profiles: AtomicBool,
 }
 
 impl Default for NetDb {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Итог [`NetDb::persist_profiles`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProfilePersistReport {
+    /// Сколько профилей записано на диск.
+    pub saved: usize,
+    /// Сколько записей не удалось (ошибка ввода-вывода).
+    pub failed: usize,
+    /// Сколько профилей выброшено из памяти как неактивные.
+    pub removed: usize,
+}
+
+impl ProfilePersistReport {
+    /// Были ли изменения (для логов).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.saved == 0 && self.failed == 0 && self.removed == 0
     }
 }
 
@@ -410,6 +490,12 @@ impl NetDb {
             reachability: Box::new(reachability),
             exploratory: Mutex::new(ExploratorySelection::default()),
             unreachable: Mutex::new(HashSet::new()),
+            floodfills: Mutex::new(HashSet::new()),
+            reset_floodfills: Mutex::new(HashSet::new()),
+            profile_store: RwLock::new(None),
+            // i2pd `persist.profiles` по умолчанию `true`
+            // (`Config.cpp:385`).
+            persist_profiles: AtomicBool::new(true),
         }
     }
 
@@ -425,6 +511,39 @@ impl NetDb {
         Arc::clone(&self.storage)
     }
 
+    /// Подключает файловое хранилище профилей
+    /// (`datadir/peerProfiles`, `InitProfilesStorage`,
+    /// `Profiling.cpp:317-321`).
+    ///
+    /// Профили читаются лениво при первом [`Self::update_profile`]
+    /// пира, как `GetRouterProfile` → `RouterProfile::Load`.
+    pub fn set_profile_store(&self, store: ProfileStore) {
+        *self
+            .profile_store
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(store);
+    }
+
+    /// Файловое хранилище профилей, если подключено.
+    #[must_use]
+    pub fn profile_store(&self) -> Option<ProfileStore> {
+        self.profile_store
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `persist.profiles`: писать ли профили на диск.
+    pub fn set_persist_profiles(&self, persist: bool) {
+        self.persist_profiles.store(persist, Ordering::Relaxed);
+    }
+
+    /// Включена ли запись профилей на диск.
+    #[must_use]
+    pub fn persist_profiles_enabled(&self) -> bool {
+        self.persist_profiles.load(Ordering::Relaxed)
+    }
+
     /// Динамический флаг недостижимости RI.
     fn is_unreachable_flag(&self, ident: &IdentHash) -> bool {
         self.lock_unreachable().contains(ident)
@@ -434,6 +553,68 @@ impl NetDb {
         self.unreachable
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_floodfills(&self) -> MutexGuard<'_, HashSet<IdentHash>> {
+        self.floodfills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_reset_floodfills(&self) -> MutexGuard<'_, HashSet<IdentHash>> {
+        self.reset_floodfills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `RouterInfo::IsFloodfill ()` для пира: объявлен `f` и флаг не
+    /// сброшен `ResetFloodfill`.
+    ///
+    /// Отличается от членства в [`Self::floodfills`]: объявленный, но
+    /// не прошедший `IsEligibleFloodfill` RI сохраняет
+    /// `m_IsFloodfill = true` и в набор не попадает
+    /// (`NetDb.cpp:348-355`).
+    #[must_use]
+    fn peer_is_floodfill(&self, ident: &IdentHash, ri: &FullRouterInfo) -> bool {
+        ri.body().caps.is_floodfill() && !self.lock_reset_floodfills().contains(ident)
+    }
+
+    /// `RouterInfo::IsEligibleFloodfill` (`RouterInfo.cpp:1079-1086`):
+    /// версия не ниже 0.9.62, опубликован IPv4 либо достижим по IPv4 и
+    /// опубликован IPv6, и это не DSA.
+    #[must_use]
+    pub fn is_eligible_floodfill(&self, ri: &FullRouterInfo) -> bool {
+        let body = ri.body();
+        body.version.unwrap_or(0) >= NETDB_MIN_FLOODFILL_VERSION
+            && (body.is_published(true)
+                || (body
+                    .reachable_transports()
+                    .intersects(CompatibleTransports::NTCP2_V4 | CompatibleTransports::SSU2_V4)
+                    && body.is_published(false)))
+            && !ri
+                .identity()
+                .signing_key_type()
+                .is_ok_and(|key_type| key_type == SigningKeyType::DsaSha1)
+    }
+
+    /// Добавляет объявленный RI в `m_Floodfills` или сбрасывает флаг
+    /// флудфилла — общая часть веток вставки и смены статуса
+    /// (`NetDb.cpp:310-345`).
+    ///
+    /// Пока в наборе меньше [`NETDB_NUM_FLOODFILLS_THRESHOLD`], подходит
+    /// любой `IsEligibleFloodfill`; после — только с «реальным»
+    /// профилем (`RouterProfile::IsReal`), иначе `ResetFloodfill`.
+    fn enable_floodfill_or_reset(&self, ident: &IdentHash, ri: &FullRouterInfo, now_s: u64) {
+        if !self.is_eligible_floodfill(ri) {
+            return;
+        }
+        if self.floodfills().count() < NETDB_NUM_FLOODFILLS_THRESHOLD
+            || self.profile_is_real(ident, now_s)
+        {
+            self.lock_floodfills().insert(*ident);
+        } else {
+            self.lock_reset_floodfills().insert(*ident);
+        }
     }
 
     /// Достижим ли RI: нет динамического флага и
@@ -458,17 +639,28 @@ impl NetDb {
     /// Профиль обновляется только для известного RI — как в i2pd, где
     /// `FindRouter` возвращает `nullptr` для неизвестного ident'а.
     ///
-    /// Ре-включение ранее выключенного флудфилла
-    /// (`r->SetFloodfill ()`) не реализовано: `// TODO(floodfill)`,
-    /// у нас нет отдельного признака «объявлен, но выключен».
+    /// Снятие флага возвращает в набор ранее выключенный флудфилл
+    /// (`NetDb::SetUnreachable`, `NetDb.cpp:464-478`): объявленный `f`,
+    /// прошедший `IsEligibleFloodfill` и с «реальным» профилем.
     pub fn set_unreachable(&self, ident: &IdentHash, unreachable: bool, now_s: u64) -> bool {
-        if !self.storage.contains(ident) {
+        let Some(ri) = self.storage.get(ident) else {
             return false;
-        }
+        };
         let changed = self.set_unreachable_flag(ident, unreachable);
         self.update_profile(ident, now_s, |profile| {
             profile.set_unreachable(unreachable, now_s);
         });
+        if !unreachable
+            && ri.body().caps.is_floodfill()
+            && self.lock_reset_floodfills().contains(ident)
+            && self.is_eligible_floodfill(ri.as_ref())
+            && self.profile_is_real(ident, now_s)
+        {
+            // `SetFloodfill ()` + `m_Floodfills.Insert (r)`.
+            self.lock_reset_floodfills().remove(ident);
+            self.lock_floodfills().insert(*ident);
+            debug!(peer = %ident.to_base64(), "netdb: флудфилл снова включён");
+        }
         changed
     }
 
@@ -545,6 +737,11 @@ impl NetDb {
         now_s: u64,
         update: impl FnOnce(&mut RouterProfile) -> R,
     ) -> R {
+        // `GetRouterProfile` (`Profiling.cpp:281-301`): первый доступ —
+        // единственное место, где профиль читается с диска. Если файла
+        // нет, останется пустой профиль, как `RouterProfile::Load` в
+        // i2pd.
+        self.ensure_profile_loaded(ident, now_s);
         // Трейт хранилища объект-безопасен, поэтому замыкание приходит
         // как `&mut dyn FnMut`, а результат забираем из захваченной
         // переменной. Контракт трейта: вызов ровно один.
@@ -556,6 +753,29 @@ impl NetDb {
             }
         });
         result.expect("netdb storage must call update_profile closure")
+    }
+
+    /// Читает профиль с диска, если его ещё нет в памяти
+    /// (`GetRouterProfile` → `RouterProfile::Load`,
+    /// `Profiling.cpp:296-299`).
+    ///
+    /// Профиль кладётся через `put_profile_if_absent`: как
+    /// `g_Profiles.emplace`, он не затирает запись, обновлённую
+    /// параллельно.
+    fn ensure_profile_loaded(&self, ident: &IdentHash, now_s: u64) {
+        if self.storage.has_profile(ident) {
+            return;
+        }
+        let Some(store) = self
+            .profile_store
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let profile = store.load(ident, now_s);
+        self.storage.put_profile_if_absent(ident, profile);
     }
 
     /// «Реальная» ли история пира (`RouterProfile::IsReal`).
@@ -612,7 +832,112 @@ impl NetDb {
         self.storage.retain_profiles(&mut |_, profile| {
             now_s.saturating_sub(profile.last_update_time()) < PEER_PROFILE_EXPIRATION_TIMEOUT
         });
+        // `DeleteObsoleteProfiles` (`Profiling.cpp:407-422`) заодно
+        // запускает `DeleteFilesFromDisk`: файлы, не тронутые
+        // `PEER_PROFILE_EXPIRATION_TIMEOUT`, больше не нужны.
+        if let Some(store) = self.profile_store() {
+            let files = store.delete_expired_files(now_s);
+            if files != 0 {
+                debug!(removed = files, "netDb: старые файлы профилей удалены");
+            }
+        }
         before - self.storage.profile_count()
+    }
+
+    /// Сохраняет обновившиеся профили и выбрасывает неактивные из
+    /// памяти (`PersistProfiles`, `Profiling.cpp:349-372`).
+    ///
+    /// Вызывается по таймеру (`PEER_PROFILE_AUTOCLEAN_TIMEOUT +
+    /// variance`), а не на каждом тике netDb. Без файлового
+    /// хранилища или при `persist.profiles = false` не делает ничего:
+    /// i2pd проверяет флаг в самой `PersistProfiles`-ветке.
+    pub fn persist_profiles(&self, now_s: u64) -> ProfilePersistReport {
+        let mut report = ProfilePersistReport::default();
+        let Some(store) = self.profile_store() else {
+            return report;
+        };
+        if !self.persist_profiles_enabled() {
+            return report;
+        }
+        let mut to_save = Vec::new();
+        self.storage.update_all_profiles(&mut |ident, profile| {
+            // `ts > lastPersistTime + PEER_PROFILE_PERSIST_INTERVAL`.
+            if profile.is_updated()
+                && now_s
+                    > profile
+                        .last_persist_time()
+                        .saturating_add(PEER_PROFILE_PERSIST_INTERVAL)
+            {
+                profile.set_last_persist_time(now_s);
+                profile.set_updated(false);
+                to_save.push((*ident, profile.clone()));
+            }
+        });
+        for (ident, profile) in to_save {
+            match store.save(&ident, &profile) {
+                Ok(()) => report.saved += 1,
+                Err(error) => {
+                    report.failed += 1;
+                    tracing::warn!(
+                        ident = %ident.to_base64(),
+                        %error,
+                        "netDb: профиль не сохранён"
+                    );
+                }
+            }
+        }
+        // `PersistProfiles`: профиль, не обновлявшийся и не
+        // запрошенный дольше интервала, уходит из памяти. Только что
+        // сохранённые остаются — у них свежий `last_update_time`.
+        let before = self.storage.profile_count();
+        self.storage.retain_profiles(&mut |_, profile| {
+            profile.is_updated()
+                || now_s
+                    <= profile
+                        .last_update_time()
+                        .max(profile.last_access_time())
+                        .saturating_add(PEER_PROFILE_PERSIST_INTERVAL)
+        });
+        report.removed = before - self.storage.profile_count();
+        report
+    }
+
+    /// `SaveProfiles` (`Profiling.cpp:374-385`): при остановке пишет
+    /// полезные профили независимо от `PEER_PROFILE_PERSIST_INTERVAL`.
+    ///
+    /// Профиль полезен (`RouterProfile::IsUseful`), если с ним уже
+    /// работали, и не устарел. Возвращает число сохранённых.
+    pub fn save_profiles(&self, now_s: u64) -> usize {
+        let Some(store) = self.profile_store() else {
+            return 0;
+        };
+        if !self.persist_profiles_enabled() {
+            return 0;
+        }
+        let mut to_save = Vec::new();
+        self.storage.update_all_profiles(&mut |ident, profile| {
+            if profile.is_useful()
+                && (profile.is_updated()
+                    || now_s.wrapping_sub(profile.last_update_time())
+                        < PEER_PROFILE_EXPIRATION_TIMEOUT)
+            {
+                to_save.push((*ident, profile.clone()));
+            }
+        });
+        let mut saved = 0;
+        for (ident, profile) in to_save {
+            match store.save(&ident, &profile) {
+                Ok(()) => saved += 1,
+                Err(error) => {
+                    tracing::warn!(
+                        ident = %ident.to_base64(),
+                        %error,
+                        "netDb: профиль не сохранён при остановке"
+                    );
+                }
+            }
+        }
+        saved
     }
 
     /// Количество роутеров в хранилище.
@@ -664,10 +989,22 @@ impl NetDb {
     /// [`crate::router_context::RouterContext::handle_database_store`].
     pub fn insert(&self, ri: FullRouterInfo) -> bool {
         let ident = *ri.ident_hash();
+        // Решения по флудфиллу принимаются до передачи RI в хранилище:
+        // `Arc` забирает владение, а `ri.clone()` был бы лишним.
+        let eligible_floodfill = ri.body().is_floodfill() && self.is_eligible_floodfill(&ri);
         let changed = self.storage.insert(Arc::new(ri));
         if changed {
-            // Новый RI приходит с `m_IsUnreachable = false`.
+            // Новый RI приходит с `m_IsUnreachable = false`, а
+            // `m_IsFloodfill` равен объявленному caps `f`.
             self.lock_unreachable().remove(&ident);
+            self.lock_reset_floodfills().remove(&ident);
+            // `NetDb::LoadRouterInfo` (`NetDb.cpp:550-555`) проверяет
+            // только `IsEligibleFloodfill`, без порога и профиля.
+            if eligible_floodfill {
+                self.lock_floodfills().insert(ident);
+            } else {
+                self.lock_floodfills().remove(&ident);
+            }
         }
         changed
     }
@@ -682,6 +1019,9 @@ impl NetDb {
     ///
     /// - новый RI без валидных адресов/с чужим `netId` не кладём вовсе
     ///   (`NetDb.cpp:315`: `!r->IsUnreachable () && r->HasValidAddresses ()`);
+    /// - объявленный флудфилл с неистёкшей пометкой unreachable в
+    ///   профиле тоже не кладём (`!r->IsFloodfill () ||
+    ///   !r->GetProfile ()->IsUnreachable ()`, там же);
     /// - обновление, которое принесло недостижимый RI, **удаляет**
     ///   запись целиком (`NetDb.cpp:272-284`) — как и обновление RI из
     ///   будущего;
@@ -689,7 +1029,10 @@ impl NetDb {
     ///   трогает: i2pd сначала проверяет `IsNewer`, потом достижимость.
     ///
     /// Правило «флудфилл без профиля не считается настоящим»
-    /// (`NetDb.cpp:297`) не переносим: профилей пиров у нас нет.
+    /// (`NetDb.cpp:297`) живёт в [`Self::enable_floodfill_or_reset`]:
+    /// пока в наборе меньше порога, профиль не требуется. Смена
+    /// статуса флудфилла при обновлении повторяет
+    /// `wasFloodfill != r->IsFloodfill ()` (`NetDb.cpp:288-300`).
     ///
     /// Подпись `ri` не проверяется — это делает вызывающий при приёме
     /// из сети (`handle_database_store`, `add_reseeded_router_info`,
@@ -697,15 +1040,33 @@ impl NetDb {
     pub fn add_router_info(&self, ri: FullRouterInfo) -> InsertOutcome {
         let ident = *ri.ident_hash();
         let reachable = self.is_reachable(&ri);
+        let now_s = now_ms() / 1000;
 
         if let Some(existing) = self.storage.get(&ident) {
             if ri.body().timestamp <= existing.body().timestamp {
                 return InsertOutcome::Stale;
             }
+            // `bool wasFloodfill = r->IsFloodfill ()` до `Update`.
+            let was_floodfill = self.peer_is_floodfill(&ident, existing.as_ref());
             if !reachable {
+                // `m_RouterInfos.erase` + `m_Floodfills.Remove` для
+                // бывшего флудфилла (`NetDb.cpp:272-284`).
                 self.storage.remove(&ident);
                 self.lock_unreachable().remove(&ident);
+                self.lock_floodfills().remove(&ident);
+                self.lock_reset_floodfills().remove(&ident);
                 return InsertOutcome::Rejected;
+            }
+            // `RouterInfo::Update` перечитывает caps и ставит
+            // `m_IsFloodfill = IsDeclaredFloodfill ()`
+            // (`RouterInfo.cpp:450`).
+            self.lock_reset_floodfills().remove(&ident);
+            if was_floodfill != ri.body().is_floodfill() {
+                if was_floodfill {
+                    self.lock_floodfills().remove(&ident);
+                } else {
+                    self.enable_floodfill_or_reset(&ident, &ri, now_s);
+                }
             }
             self.storage.put(Arc::new(ri));
             self.lock_unreachable().remove(&ident);
@@ -715,7 +1076,15 @@ impl NetDb {
         if !reachable {
             return InsertOutcome::Rejected;
         }
-        self.storage.put(Arc::new(ri));
+        // `!r->IsFloodfill () || !r->GetProfile ()->IsUnreachable ()`
+        // (`NetDb.cpp:315`).
+        if ri.body().is_floodfill() && self.profile_is_unreachable(&ident, now_s) {
+            return InsertOutcome::Rejected;
+        }
+        self.storage.put(Arc::new(ri.clone()));
+        if ri.body().is_floodfill() && self.is_eligible_floodfill(&ri) {
+            self.enable_floodfill_or_reset(&ident, &ri, now_s);
+        }
         InsertOutcome::Inserted
     }
 
@@ -728,6 +1097,8 @@ impl NetDb {
     /// Удаляет RI, возвращает его, если был.
     pub fn remove(&self, ident: &IdentHash) -> Option<Arc<FullRouterInfo>> {
         self.lock_unreachable().remove(ident);
+        self.lock_floodfills().remove(ident);
+        self.lock_reset_floodfills().remove(ident);
         self.storage.remove(ident)
     }
 
@@ -735,6 +1106,8 @@ impl NetDb {
     pub fn clear(&self) {
         self.storage.clear();
         self.lock_unreachable().clear();
+        self.lock_floodfills().clear();
+        self.lock_reset_floodfills().clear();
     }
 
     /// Снимок всех записей. Порядок не гарантирован.
@@ -742,15 +1115,30 @@ impl NetDb {
         self.storage.snapshot().into_iter()
     }
 
-    /// Итератор по floodfill-роутерам.
+    /// Итератор по набору флудфиллов (`NetDb::m_Floodfills`).
     ///
-    /// Floodfill — роутер с флагом `f` в caps. Эти роутеры участвуют
-    /// в DHT: к ним идут `DatabaseLookup`, они хранят чужие RI и LS.
+    /// Не всякий RI с caps `f` здесь: объявленный, но не прошедший
+    /// `IsEligibleFloodfill` или сброшенный при переполненном наборе
+    /// (`ResetFloodfill`) в DHT не участвует.
     pub fn floodfills(&self) -> impl Iterator<Item = (IdentHash, Arc<FullRouterInfo>)> {
+        let members = self.lock_floodfills().clone();
         self.storage
             .snapshot()
             .into_iter()
-            .filter(|(_, ri)| ri.body().caps.is_floodfill())
+            .filter(move |(ident, _)| members.contains(ident))
+    }
+
+    /// `RouterInfo::IsFloodfill ()` записи: объявлен `f` в caps и флаг
+    /// не сброшен `ResetFloodfill`.
+    ///
+    /// Не то же, что членство в [`Self::floodfills`]: объявленный, но
+    /// не прошедший `IsEligibleFloodfill` RI в набор не попадает, а
+    /// флаг остаётся.
+    #[must_use]
+    pub fn is_floodfill(&self, ident: &IdentHash) -> bool {
+        self.storage
+            .get(ident)
+            .is_some_and(|ri| self.peer_is_floodfill(ident, ri.as_ref()))
     }
 
     /// Проставляет динамический флаг недостижимости по правилам
@@ -810,7 +1198,9 @@ impl NetDb {
 
         for (ident, ri) in self.storage.snapshot() {
             let body = ri.body();
-            let is_floodfill = body.is_floodfill();
+            // i2pd здесь смотрит `r->IsFloodfill ()`, а не caps
+            // (`NetDb.cpp:707`).
+            let is_floodfill = self.peer_is_floodfill(&ident, ri.as_ref());
             let was_unreachable = self.is_unreachable_flag(&ident);
             // `NetDb.cpp:703-704`: неистёкшая пометка профиля помечает RI.
             let mut unreachable = was_unreachable || self.profile_is_unreachable(&ident, now_s);
@@ -961,8 +1351,9 @@ impl NetDb {
         n: usize,
         excluded: &HashSet<IdentHash>,
     ) -> Vec<Arc<FullRouterInfo>> {
+        let members = self.lock_floodfills().clone();
         self.closest_to(target, n, |ri| {
-            ri.body().caps.is_floodfill()
+            members.contains(ri.ident_hash())
                 && !excluded.contains(ri.ident_hash())
                 && self.is_reachable(ri)
         })

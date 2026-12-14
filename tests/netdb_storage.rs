@@ -121,6 +121,14 @@ mod tests {
             self.inner.retain_profiles(keep);
         }
 
+        fn put_profile_if_absent(&self, ident: &IdentHash, profile: RouterProfile) -> bool {
+            self.inner.put_profile_if_absent(ident, profile)
+        }
+
+        fn update_all_profiles(&self, update: &mut dyn FnMut(&IdentHash, &mut RouterProfile)) {
+            self.inner.update_all_profiles(update);
+        }
+
         fn remove_profile(&self, ident: &IdentHash) -> bool {
             self.inner.remove_profile(ident)
         }
