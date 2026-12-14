@@ -34,8 +34,11 @@ pub enum I2PError {
     /// `uint8_t count`, отрицательный `size_t`). Фаззинг-цели считают этот
     /// вариант находкой, а не ожидаемым отказом парсера.
     NumericRange {
-        /// Что конвертировали (имя поля/величины из C++ или наше).
-        what: &'static str,
+        /// Место конверсии: стабильный числовой `id` и описание
+        /// (реестр [`crate::numeric::tags`]). По `id` фаззинг-цель
+        /// отличает известную находку от новой, даже если вызывающий
+        /// код ошибку игнорирует.
+        tag: crate::numeric::NumericRangeTag,
         /// Исходное значение.
         value: i128,
         /// Нижняя граница целевого типа.
@@ -84,13 +87,13 @@ impl fmt::Display for I2PError {
                 write!(f, "unknown crypto key type: {v}")
             }
             Self::NumericRange {
-                what,
+                tag,
                 value,
                 min,
                 max,
             } => write!(
                 f,
-                "numeric range: {what} = {value} does not fit {min}..={max} \
+                "numeric range {tag}: {value} does not fit {min}..={max} \
                  (C++ would truncate/change sign)"
             ),
             Self::Malformed(msg) => write!(f, "malformed data: {msg}"),

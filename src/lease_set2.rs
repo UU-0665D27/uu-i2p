@@ -52,7 +52,7 @@ use crate::endian::{read_u16_be, read_u32_be};
 use crate::error::{I2PError, Result};
 use crate::identity::IdentityEx;
 use crate::lease::{LEASE2_SIZE, Lease, MAX_NUM_LEASES};
-use crate::numeric::narrow;
+use crate::numeric::{narrow, tags};
 use crate::offline_signature::{TransientVerifier, parse_offline_signature};
 use crate::private_keys::I2PPrivateKeys;
 use crate::router_info::param;
@@ -168,7 +168,7 @@ impl LeaseSet2 {
         // (`AGENTS.md`, «Числовые конверсии»), потому что это ровно тот
         // вход, на котором i2pd усекает срок.
         narrow::<u32, _>(
-            "leaseset2: published + expires",
+            tags::LEASESET2_PUBLISHED_PLUS_EXPIRES,
             u64::from(published_timestamp) + u64::from(expires),
         )?;
 

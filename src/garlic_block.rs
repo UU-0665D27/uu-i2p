@@ -334,7 +334,7 @@ impl EciesGarlicClove {
             message_type: msg.message_type(),
             message_id: msg.msg_id(),
             expiration_secs: crate::numeric::narrow::<u32, _>(
-                "garlic clove: expiration seconds",
+                crate::numeric::tags::GARLIC_CLOVE_EXPIRATION_SECONDS,
                 msg.expiration_ms() / 1000,
             )?,
             payload: msg.payload().to_vec(),
@@ -358,7 +358,7 @@ impl EciesGarlicClove {
             msg_id: self.message_id,
             expiration_ms: u64::from(self.expiration_secs) * 1000,
             size: crate::numeric::narrow_usize::<u16>(
-                "garlic clove: i2np payload size",
+                crate::numeric::tags::GARLIC_CLOVE_I2NP_PAYLOAD_SIZE,
                 self.payload.len(),
             )?,
             checksum: None,

@@ -658,7 +658,9 @@ impl Stream {
         // i2pd пишет `mtu` в `uint16_t` опции пакета и молча усекает;
         // мы вместо этого сбрасываем поток (см. `AGENTS.md`,
         // «Числовые конверсии»).
-        let Ok(mtu) = crate::numeric::narrow_usize::<u16>("stream: mtu", self.config.mtu) else {
+        let Ok(mtu) =
+            crate::numeric::narrow_usize::<u16>(crate::numeric::tags::STREAM_MTU, self.config.mtu)
+        else {
             self.status = StreamStatus::Reset;
             return;
         };
@@ -694,9 +696,10 @@ impl Stream {
         // `packet[size] = m_RTO/1000` (`Streaming.cpp:1109`): i2pd
         // усекает до `uint8_t`; значение вне диапазона — ошибка
         // конверсии, а не насыщение.
-        let Ok(resend_delay) =
-            narrow::<u8, _>("stream: resend delay seconds", self.config.rto_ms / 1000)
-        else {
+        let Ok(resend_delay) = narrow::<u8, _>(
+            crate::numeric::tags::STREAM_RESEND_DELAY_SECONDS,
+            self.config.rto_ms / 1000,
+        ) else {
             self.status = StreamStatus::Reset;
             return;
         };
@@ -755,9 +758,10 @@ impl Stream {
             } else {
                 (0, Vec::new())
             };
-            let Ok(resend_delay) =
-                narrow::<u8, _>("stream: resend delay seconds", self.config.rto_ms / 1000)
-            else {
+            let Ok(resend_delay) = narrow::<u8, _>(
+                crate::numeric::tags::STREAM_RESEND_DELAY_SECONDS,
+                self.config.rto_ms / 1000,
+            ) else {
                 self.status = StreamStatus::Reset;
                 return;
             };

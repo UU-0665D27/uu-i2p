@@ -195,7 +195,7 @@ impl I2npMessage {
         out.push(self.header.message_type.as_u8());
         out.extend_from_slice(&self.header.msg_id.to_be_bytes());
         let exp_secs = crate::numeric::narrow::<u32, _>(
-            "i2np: expiration seconds",
+            crate::numeric::tags::I2NP_EXPIRATION_SECONDS,
             self.header.expiration_ms / 1000,
         )?;
         out.extend_from_slice(&exp_secs.to_be_bytes());

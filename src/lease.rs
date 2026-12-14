@@ -162,7 +162,8 @@ impl Lease {
     /// (год > ~2106).
     pub fn to_buffer_ls2(&self) -> Result<[u8; LEASE2_SIZE]> {
         let secs = self.end_date_ms / 1000;
-        let secs_u32 = crate::numeric::narrow::<u32, _>("lease: end date seconds", secs)?;
+        let secs_u32 =
+            crate::numeric::narrow::<u32, _>(crate::numeric::tags::LEASE_END_DATE_SECONDS, secs)?;
         let mut out = [0u8; LEASE2_SIZE];
         out[0..32].copy_from_slice(self.tunnel_gateway.as_bytes());
         write_u32_be(&mut out[32..], self.tunnel_id);

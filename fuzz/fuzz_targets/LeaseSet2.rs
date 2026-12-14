@@ -22,7 +22,7 @@
 //!   что мы нашли вход, на котором i2pd попадает в усечение.
 
 use libfuzzer_sys::fuzz_target;
-use uu_i2p::{I2PError, LEASESET2_FLAG_OFFLINE_KEYS, LeaseSet2};
+use uu_i2p::{I2PError, LEASESET2_FLAG_OFFLINE_KEYS, LeaseSet2, numeric::tags};
 
 fuzz_target!(|data: &[u8]| {
     // Время тоже из входа: offline-подпись проверяет `expires`
@@ -35,13 +35,23 @@ fuzz_target!(|data: &[u8]| {
     // Разбор `LeaseSet2` (type 3) из произвольных байт. Паники,
     // выходы за границы и бесконечные циклы здесь — баги парсера.
     //
-    // `NumericRange` на разборе — это записанная находка (запись 48 в
+    // `NumericRange` на разборе — записанная находка (запись 48 в
     // `notes/i2pd-bugs.md`): i2pd на `LeaseSet.cpp:338` заворачивает
     // `published + expires` по модулю 2^32, а наш парсер такой вход
-    // отвергает по правилу AGENTS.md. Инвариант «принятый LS2 не
-    // заворачивается» проверяется ниже на успешном разборе.
-    let Ok(lease_set) = LeaseSet2::from_buffer(data, now_s) else {
-        return;
+    // отвергает по правилу AGENTS.md. Метка ошибки обязана быть именно
+    // этой: любая другая — новая конверсия внутри разбора, которую
+    // нельзя молча пропустить (иначе новая находка утонет в известной).
+    let lease_set = match LeaseSet2::from_buffer(data, now_s) {
+        Ok(lease_set) => lease_set,
+        Err(I2PError::NumericRange { tag, .. }) => {
+            assert_eq!(
+                tag,
+                tags::LEASESET2_PUBLISHED_PLUS_EXPIRES,
+                "LeaseSet2: новая числовая конверсия в разборе: {tag}"
+            );
+            return;
+        }
+        Err(_) => return,
     };
 
     // Сумма из `LeaseSet.cpp:338` влезает в 32-битный беззнаковый тип:

@@ -3135,7 +3135,7 @@ impl Router {
             message_type: reply.message_type(),
             message_id: reply.msg_id(),
             expiration_secs: crate::numeric::narrow::<u32, _>(
-                "build reply clove: expiration seconds",
+                crate::numeric::tags::BUILD_REPLY_CLOVE_EXPIRATION_SECONDS,
                 reply.expiration_ms() / 1000,
             )?,
             payload: reply.payload().to_vec(),

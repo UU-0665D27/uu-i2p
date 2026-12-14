@@ -433,14 +433,14 @@ impl RouterContext {
             message_type: message.message_type(),
             message_id: message.msg_id(),
             expiration_secs: crate::numeric::narrow::<u32, _>(
-                "router garlic: expiration seconds",
+                crate::numeric::tags::ROUTER_GARLIC_EXPIRATION_SECONDS,
                 message.expiration_ms() / 1000,
             )?,
             payload: message.payload().to_vec(),
         };
         let mut blocks = vec![
             GarlicBlock::DateTime(crate::numeric::narrow::<u32, _>(
-                "router garlic: datetime",
+                crate::numeric::tags::ROUTER_GARLIC_DATETIME,
                 now_s,
             )?),
             GarlicBlock::EciesGarlicClove(clove),
@@ -1449,7 +1449,10 @@ impl RouterContext {
         let header = I2npHeader::new(
             I2npMessageType::TunnelTest,
             test.body.msg_id,
-            crate::numeric::narrow_usize::<u16>("tunnel test: payload size", payload.len())?,
+            crate::numeric::narrow_usize::<u16>(
+                crate::numeric::tags::TUNNEL_TEST_PAYLOAD_SIZE,
+                payload.len(),
+            )?,
         );
         let message = I2npMessage::with_header(header, payload);
         let clove = EciesGarlicClove {
@@ -1457,7 +1460,7 @@ impl RouterContext {
             message_type: message.message_type(),
             message_id: message.msg_id(),
             expiration_secs: crate::numeric::narrow::<u32, _>(
-                "tunnel test clove: expiration seconds",
+                crate::numeric::tags::TUNNEL_TEST_CLOVE_EXPIRATION_SECONDS,
                 message.expiration_ms() / 1000,
             )?,
             payload: message.payload().to_vec(),
@@ -1544,8 +1547,11 @@ impl RouterContext {
                 "router_context: streaming требует enable_local_destination",
             ));
         };
-        crate::numeric::narrow_usize::<u16>("stream: mtu", config.mtu)?;
-        crate::numeric::narrow::<u8, _>("stream: resend delay seconds", config.rto_ms / 1000)?;
+        crate::numeric::narrow_usize::<u16>(crate::numeric::tags::STREAM_MTU, config.mtu)?;
+        crate::numeric::narrow::<u8, _>(
+            crate::numeric::tags::STREAM_RESEND_DELAY_SECONDS,
+            config.rto_ms / 1000,
+        )?;
         self.stream_manager = Some(StreamManager::new(destination.keys(), config));
         Ok(())
     }

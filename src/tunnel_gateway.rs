@@ -181,7 +181,7 @@ impl TunnelGatewayBuffer {
         di.extend_from_slice(&msg_id.to_be_bytes());
         di.extend_from_slice(
             &crate::numeric::narrow_usize::<u16>(
-                "tunnel gateway: first fragment size",
+                crate::numeric::tags::TUNNEL_GATEWAY_FIRST_FRAGMENT_SIZE,
                 first_size,
             )?
             .to_be_bytes(),
@@ -207,7 +207,7 @@ impl TunnelGatewayBuffer {
             cur.extend_from_slice(&msg_id.to_be_bytes());
             cur.extend_from_slice(
                 &crate::numeric::narrow_usize::<u16>(
-                    "tunnel gateway: follow-on fragment size",
+                    crate::numeric::tags::TUNNEL_GATEWAY_FOLLOW_ON_FRAGMENT_SIZE,
                     size,
                 )?
                 .to_be_bytes(),

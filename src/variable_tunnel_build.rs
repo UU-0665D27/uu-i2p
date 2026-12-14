@@ -146,7 +146,7 @@ impl VariableTunnelBuildBody {
         }
         let mut out = Vec::with_capacity(self.wire_size());
         out.push(crate::numeric::narrow_usize::<u8>(
-            "variable tunnel build: records count",
+            crate::numeric::tags::VARIABLE_TUNNEL_BUILD_RECORDS_COUNT,
             self.records.len(),
         )?);
         for rec in &self.records {

@@ -102,7 +102,7 @@ impl ShortTunnelBuildBody {
         // len <= 8 проверен выше, но конверсию всё равно делаем явной:
         // i2pd пишет `uint8_t` и усекает (см. `AGENTS.md`).
         out.push(crate::numeric::narrow_usize::<u8>(
-            "short tunnel build: records count",
+            crate::numeric::tags::SHORT_TUNNEL_BUILD_RECORDS_COUNT,
             self.records.len(),
         )?);
         for rec in &self.records {
