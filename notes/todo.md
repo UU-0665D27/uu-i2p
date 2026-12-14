@@ -4113,14 +4113,16 @@ grep -rn "BlindedPublicKey\|blinded" -B3 -A8 src/*.rs | head -60
 
 Сделано: `examples/uu-i2p-poc-i2pd-netdb-key-mismatch.rs`, прогон на живом
 флудфилле i2pd `3.0.0-295-gc483ec40`; запись 49 в `notes/i2pd-bugs.md`
-обновлена (репро + исправлена формулировка про блокировку).
+обновлена (репро + исправлена формулировка про блокировку). Полная
+цепочка с вариантами A–D и контраргументами — отдельный файл
+`notes/i2pd-ls2-eviction-chain.md`.
 
 ## Зачем
 
 На вопрос из #dev «как можно вытеснить чужой LS2, если его подпись не
 пройдёт»: подпись ставится **своим** identity (i2pd проверяет её по
 identity из тела, `LeaseSet.cpp:368-369`), а ключ netDb — отдельное поле
-`DatabaseStore` (`NetDb.cpp:421`), которое `AddLeaseSet2` не сверяет с
+`DatabaseStore` (`NetDb.cpp:816`), которое `AddLeaseSet2` не сверяет с
 `leaseSet->GetIdentHash ()`.
 
 ## Что показал POC (7 опытов, все на живом стенде)

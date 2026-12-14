@@ -2099,6 +2099,9 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
   @747/debug - NetDb: Requested LeaseSet <C.ident base64> found  <-- lookup отдал LS1
   ```
 
+- Полная цепочка (варианты A–D, доставка, что видит клиент, контраргументы
+  и фикс) выписана отдельно: `notes/i2pd-ls2-eviction-chain.md`.
+
 ## 50. EncryptedLeaseSet2: не проверяет длину ciphertext'а и игнорирует флаги внешнего слоя (категория: логика / netDb poisoning — наблюдение)
 
 - Файл: `libi2pd/LeaseSet.cpp`, `LeaseSet2::ReadFromBufferEncrypted`
