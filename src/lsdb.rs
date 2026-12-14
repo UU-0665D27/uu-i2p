@@ -206,7 +206,7 @@ impl Lsdb {
             });
         }
 
-        let parsed = ParsedLs::parse(&bytes, store_type)?;
+        let parsed = ParsedLs::parse(&bytes, store_type, now_ms)?;
         debug!(
             key = %key.to_base32(),
             ?store_type,
@@ -323,7 +323,7 @@ struct ParsedLs {
 }
 
 impl ParsedLs {
-    fn parse(bytes: &[u8], store_type: StoreType) -> Result<Self> {
+    fn parse(bytes: &[u8], store_type: StoreType, now_ms: u64) -> Result<Self> {
         match store_type {
             StoreType::LeaseSet => {
                 let ls = LeaseSet::from_buffer(bytes)?;
@@ -349,7 +349,7 @@ impl ParsedLs {
                 })
             }
             StoreType::LeaseSet2 => {
-                let ls = LeaseSet2::from_buffer(bytes)?;
+                let ls = LeaseSet2::from_buffer(bytes, now_ms / 1000)?;
                 ls.verify(bytes)?;
                 Ok(Self {
                     published_ms: u64::from(ls.published_timestamp()) * 1000,

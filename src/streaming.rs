@@ -45,7 +45,9 @@
 use crate::endian::{read_u16_be, read_u32_be, write_u16_be};
 use crate::error::{I2PError, Result};
 use crate::gzip;
-use crate::identity::{IdentityEx, verify_signing_key};
+use crate::identity::IdentityEx;
+pub use crate::offline_signature::TransientVerifier;
+use crate::offline_signature::parse_offline_signature;
 use crate::signature::SigningKeyType;
 
 /// Пакет открывает/подтверждает поток.
@@ -254,63 +256,6 @@ impl StreamingPacket {
     }
 }
 
-/// Верификатор transient-ключа из offline-подписи.
-///
-/// В i2pd это `std::shared_ptr<i2p::crypto::Verifier>`, который создаёт
-/// `ProcessOfflineSignature` (`LeaseSet.h:204-220`) и который проверяет
-/// подпись самого streaming-пакета вместо identity destination'а.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransientVerifier {
-    key_type: SigningKeyType,
-    public_key: Vec<u8>,
-}
-
-impl TransientVerifier {
-    const fn new(key_type: SigningKeyType, public_key: Vec<u8>) -> Self {
-        Self {
-            key_type,
-            public_key,
-        }
-    }
-    /// Тип ключа offline-подписи.
-    #[must_use]
-    pub const fn key_type(&self) -> SigningKeyType {
-        self.key_type
-    }
-
-    /// Публичный ключ transient-подписи.
-    #[must_use]
-    pub fn public_key(&self) -> &[u8] {
-        &self.public_key
-    }
-
-    /// Длина публичного ключа.
-    #[must_use]
-    pub const fn public_key_len(&self) -> usize {
-        self.public_key.len()
-    }
-
-    /// Длина подписи этого типа.
-    ///
-    /// # Errors
-    ///
-    /// [`I2PError::Unsupported`], если тип подписи не описан.
-    pub fn signature_len(&self) -> Result<usize> {
-        self.key_type.signature_len().ok_or(I2PError::Unsupported(
-            "streaming: unsupported transient signing key type",
-        ))
-    }
-
-    /// Проверяет подпись пакета transient-ключом.
-    ///
-    /// # Errors
-    ///
-    /// См. [`verify_signing_key`].
-    pub fn verify(&self, msg: &[u8], signature: &[u8]) -> Result<()> {
-        verify_signing_key(self.key_type, &self.public_key, msg, signature)
-    }
-}
-
 /// Результат [`process_options`] — то, что `Stream::ProcessOptions`
 /// сохраняет в состоянии потока.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -489,7 +434,7 @@ fn apply_offline_signature(
         result.transient = Some(known.clone());
     } else {
         let Some((parsed, new_offset)) =
-            parse_offline_signature(identity, options, *offset, now_s)?
+            parse_offline_signature(identity, options, *offset, Some(now_s))?
         else {
             return Err(I2PError::Malformed("streaming: offline signature failed"));
         };
@@ -586,65 +531,6 @@ fn offline_key_type(options: &[u8], offset: usize) -> Result<SigningKeyType> {
     }
     SigningKeyType::from_u16(read_u16_be(&options[offset + 4..offset + 6]))
         .map_err(|_| I2PError::Malformed("streaming: unknown offline signature key type"))
-}
-
-/// Разбирает и проверяет offline-подпись, повторяя
-/// `ProcessOfflineSignature` (`LeaseSet.h:204-220`).
-///
-/// Возвращает transient-верификатор и новый offset или `None`, если
-/// i2pd вернул бы `nullptr` (срок истёк, не хватает байт, подпись не
-/// сходится, неизвестный/RSA тип ключа).
-fn parse_offline_signature(
-    identity: &IdentityEx,
-    options: &[u8],
-    offset: usize,
-    now_s: u64,
-) -> Result<Option<(TransientVerifier, usize)>> {
-    // i2pd: `if (offset + 6 >= len) return nullptr;`
-    if options.len().saturating_sub(offset) < 7 {
-        return Ok(None);
-    }
-    let signed_start = offset;
-    let expires = u64::from(read_u32_be(&options[offset..offset + 4]));
-    if expires < now_s {
-        return Ok(None);
-    }
-    let Ok(key_type) = SigningKeyType::from_u16(read_u16_be(&options[offset + 4..offset + 6]))
-    else {
-        return Ok(None);
-    };
-    let Some(key_len) = key_type.public_key_len() else {
-        return Ok(None);
-    };
-    if !matches!(
-        key_type,
-        SigningKeyType::EdDsaSha512Ed25519 | SigningKeyType::RedDsaSha512Ed25519
-    ) {
-        return Err(I2PError::Unsupported(
-            "streaming: unsupported offline signature key type",
-        ));
-    }
-    let mut cursor = offset + 6;
-    // i2pd: `if (offset + keyLen >= len) return nullptr;`
-    if options.len().saturating_sub(cursor) < key_len + 1 {
-        return Ok(None);
-    }
-    let public_key = options[cursor..cursor + key_len].to_vec();
-    cursor += key_len;
-    let signature_len = identity.signature_len()?;
-    // i2pd: `if (offset + verifier->GetSignatureLen() >= len) ...`
-    if options.len().saturating_sub(cursor) < signature_len + 1 {
-        return Ok(None);
-    }
-    let signed = &options[signed_start..signed_start + 6 + key_len];
-    if identity
-        .verify(signed, &options[cursor..cursor + signature_len])
-        .is_err()
-    {
-        return Ok(None);
-    }
-    cursor += signature_len;
-    Ok(Some((TransientVerifier::new(key_type, public_key), cursor)))
 }
 
 /// Собирает тело I2NP `Data` из готового streaming-пакета.

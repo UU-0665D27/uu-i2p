@@ -29,8 +29,9 @@ use uu_i2p::{
     AeadChaCha20Poly1305, Clock, DatabaseLookup, DatabaseSearchReply, DatabaseStore,
     DeliveryStatus, EciesDelivery, EciesGarlicClove, EncryptedReply, GarlicBlock, GarlicBody,
     I2PError, I2PTag, I2PX25519Keys, I2npBody, I2npMessage, I2npMessageType, IdentHash, LookupType,
-    OutboundTunnel, RI_PUBLISH_MAX_EXCLUDED, ReplyInstruction, Result, Router, RouterConfig,
-    RouterContext, RouterObserver, RouterPolicy, StoreHandling, TransportEvent, TransportPool,
+    OutboundTunnel, PROFILE_OBSOLETE_INTERVAL_SECS, PROFILE_OBSOLETE_VARIANCE_SECS,
+    RI_PUBLISH_MAX_EXCLUDED, ReplyInstruction, Result, Router, RouterConfig, RouterContext,
+    RouterObserver, RouterPolicy, StoreHandling, TransportEvent, TransportPool,
     config::Transport,
     netdb::NETDB_MIN_ROUTERS,
     parse_blocks,
@@ -1426,7 +1427,8 @@ async fn establishment_marks_profile_connected_by_direction() {
 async fn obsolete_peer_profiles_are_deleted_on_tick() {
     let clock = FakeClock::new(NOW_MS);
     let (mut router, _observer) = new_router(context(false), &clock, TestPolicy::answering());
-    let now_s = real_now_ms() / 1000;
+    // Профили живут на часах роутера (`FakeClock`), а не на системных.
+    let now_s = NOW_MS / 1000;
     let stale = IdentHash::from_array([0x5A; 32]);
     let fresh = IdentHash::from_array([0x5B; 32]);
     router.context().netdb().update_profile(
@@ -1439,7 +1441,10 @@ async fn obsolete_peer_profiles_are_deleted_on_tick() {
         .netdb()
         .update_profile(&fresh, now_s, |_| ());
 
-    clock.advance(2 * 60 * 60 * 1000);
+    // `NetDb::Manage` ставит следующий срок как
+    // `5400 + rng() % 2400` с; тестовый `jitter` берёт верхнюю границу,
+    // поэтому ждём полный диапазон и ещё секунду.
+    clock.advance((PROFILE_OBSOLETE_INTERVAL_SECS + PROFILE_OBSOLETE_VARIANCE_SECS + 1) * 1000);
     router.tick().await.expect("tick");
 
     let netdb = router.context().netdb();

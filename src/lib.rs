@@ -44,6 +44,7 @@ pub mod netdb_store;
 pub mod ntcp2;
 pub mod ntcp2_pool;
 pub mod numeric;
+pub mod offline_signature;
 pub mod outbound_tunnel;
 pub mod private_keys;
 pub mod profiling;
@@ -150,14 +151,17 @@ pub use netdb::{
 pub use netdb_store::{LoadResult, NETDB_DIR, RejectReason, Store as NetDbStore, SyncReport};
 pub use ntcp2::Ntcp2Local;
 pub use ntcp2_pool::{Ntcp2Pool, Ntcp2Timers, PoolEvent};
+pub use offline_signature::{OfflineSignatureVerifier, TransientVerifier, parse_offline_signature};
 pub use outbound_tunnel::OutboundTunnel;
 pub use private_keys::I2PPrivateKeys;
 pub use ratchet_tagset::{MAX_TAG_INDEX, RatchetTagSet};
 pub use router::{
     BoxFuture, Clock, I2pdRouterPolicy, INITIAL_RI_PUBLISH_INTERVAL_SECS, NoopObserver,
-    Ntcp2Transport, RI_PUBLISH_CONFIRMATION_TIMEOUT_MS, RI_PUBLISH_INTERVAL_SECS,
-    RI_PUBLISH_MAX_EXCLUDED, RI_PUBLISH_TARGETS, Router, RouterObserver, RouterPolicy, SystemClock,
-    TICK_INTERVAL_MS, TransportEvent, TransportPool,
+    Ntcp2Transport, PROFILE_OBSOLETE_INTERVAL_SECS, PROFILE_OBSOLETE_VARIANCE_SECS,
+    PROFILE_PERSIST_INTERVAL_SECS, PROFILE_PERSIST_VARIANCE_SECS,
+    RI_PUBLISH_CONFIRMATION_TIMEOUT_MS, RI_PUBLISH_INTERVAL_SECS, RI_PUBLISH_MAX_EXCLUDED,
+    RI_PUBLISH_TARGETS, Router, RouterObserver, RouterPolicy, SystemClock, TICK_INTERVAL_MS,
+    TransportEvent, TransportPool,
 };
 pub use router_context::{RouterContext, StoreHandling, TunnelDataHandling};
 pub use router_info::{

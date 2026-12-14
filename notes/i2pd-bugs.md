@@ -1859,6 +1859,36 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   равен `I2NP_MESSAGE_EXPIRATION_TIMEOUT` = 8000 мс, размерная проверка
   повторяет `len + size < I2NP_MAX_MESSAGE_SIZE`.
 
+## 48. `LeaseSet2`: `(published + expires) * 1000LL` переполняет `int` (категория: UB / числовая конверсия)
+
+- Файл: `libi2pd/LeaseSet.cpp`, `LeaseSet2::ReadFromBuffer`
+  (`:337`), плюс такой же расчёт в `LeaseSet2::Update` (`:306-312`).
+- Что не так: `SetExpirationTime ((m_PublishedTimestamp + expires)*1000LL)`.
+  `m_PublishedTimestamp` — `uint32_t`, `expires` — `uint16_t`, оба
+  повышаются до `int` (32-битный знаковый), и сумма выполняется **до**
+  умножения на `1000LL`. При `published + expires >= 2^31` это знаковое
+  переполнение: формально UB, на практике сумма уходит в отрицательное
+  `int`, и после умножения на `long long` `m_ExpirationTime` становится
+  отрицательным (то есть «истёк»).
+- Триггер: `LeaseSet2` в `DatabaseStore` с `published timestamp >=
+  0x8000_0000` (например, специально сформированный LS2 от пира или
+  фаззер). Проверка `offset + 8 > len` такие значения не отсекает.
+- Последствие: в ASan/UBSan-сборке (`i2pd_asan_ubsan_*`) — отчёт
+  `signed integer overflow`; в обычной — `m_ExpirationTime` отрицателен,
+  такой LS2 считается просроченным и не сохраняется, хотя сама запись
+  формально валидна. Для честных LS2 (`published` ≈ текущее время)
+  недостижимо.
+- Наш код: `LeaseSet2::expiration_time_ms` считает
+  `(u64::from(published) + u64::from(expires)) * 1000`, то есть без
+  переполнения. Повторять UB не нужно (`AGENTS.md`, правило о числовых
+  конверсиях: у нас значение остаётся в диапазоне, ошибку не поднимаем,
+  потому что усечения/знаковости в i2pd здесь формально нет — только UB).
+  Записано как наблюдение.
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+- Разбор/репро: наш фаззер `fuzz/fuzz_targets/LeaseSet2.rs` подаёт
+  произвольный `published`; поведение `expiration_time_ms` покрыто
+  `tests/lease_set2.rs`.
+
 ## Шаблон новой записи
 
 ```markdown

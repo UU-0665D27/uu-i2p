@@ -1872,8 +1872,10 @@ impl RouterContext {
             );
             return Ok(None);
         }
-        // Подпись уже проверена при вставке в клиентский кэш.
-        let lease_set = LeaseSet2::from_buffer(entry.bytes())?;
+        // Подпись уже проверена при вставке в клиентский кэш: i2pd
+        // держит разобранный объект и повторно offline-подпись не
+        // сверяет (`LeaseSet.cpp:343-348`).
+        let lease_set = LeaseSet2::from_cached_buffer(entry.bytes())?;
 
         let Some(section) = lease_set.encryption_key() else {
             debug!(
@@ -2632,7 +2634,7 @@ impl RouterContext {
         // Сначала отдельный объект с проверкой подписи, как i2pd
         // (`std::make_shared<LeaseSet2>`, затем `IsValid`).
         let bytes = ds.payload_raw().to_vec();
-        let parsed = LeaseSet2::from_buffer(&bytes)?;
+        let parsed = LeaseSet2::from_buffer(&bytes, now_ms / 1000)?;
         parsed.verify(&bytes)?;
         let ident = *parsed.ident_hash();
         let handling = if ident != key {

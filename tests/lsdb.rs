@@ -38,6 +38,61 @@ fn signed_lease_set2(published: u32, expires: u16, lease_end_ms: u64) -> (IdentH
     (key, ls.to_buffer().expect("serialize ls2"))
 }
 
+/// Подписанный `LeaseSet2` с offline-подписью (флаг `OFFLINE_KEYS`).
+///
+/// Возвращает ключ (= ident hash destination'а), байты и срок
+/// offline-подписи: сам LS2 подписан transient-ключом, а блок
+/// авторизации — долговременным ключом identity.
+fn signed_offline_lease_set2(
+    published: u32,
+    expires: u16,
+    offline_expires: u32,
+    lease_end_ms: u64,
+) -> (IdentHash, Vec<u8>) {
+    let identity = I2PPrivateKeys::generate_default().expect("identity");
+    let transient = I2PPrivateKeys::generate_default().expect("transient");
+    let ident = identity.public();
+    let transient_pub = transient.public();
+
+    let mut offline = Vec::new();
+    offline.extend_from_slice(&offline_expires.to_be_bytes());
+    offline.extend_from_slice(
+        &transient_pub
+            .signing_key_type()
+            .expect("тип transient")
+            .as_u16()
+            .to_be_bytes(),
+    );
+    offline.extend_from_slice(&transient_pub.signing_public_key().expect("ключ"));
+    let auth = identity.sign(&offline).expect("offline authorization");
+    offline.extend_from_slice(&auth);
+
+    let mut out = vec![0u8; ident.full_len()];
+    ident.to_buffer(&mut out).expect("identity to buffer");
+    out.extend_from_slice(&published.to_be_bytes());
+    out.extend_from_slice(&expires.to_be_bytes());
+    out.extend_from_slice(&uu_i2p::LEASESET2_FLAG_OFFLINE_KEYS.to_be_bytes());
+    out.extend_from_slice(&offline);
+    out.extend_from_slice(&0u16.to_be_bytes()); // properties
+    out.push(1); // key sections
+    out.extend_from_slice(
+        &uu_i2p::CryptoKeyType::EciesX25519Aead
+            .as_u16()
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(&32u16.to_be_bytes());
+    out.extend_from_slice(&[0xEE; 32]);
+    out.push(1); // leases
+    out.extend_from_slice(&lease(1, lease_end_ms).to_buffer_ls2().expect("lease"));
+
+    let mut signed = vec![uu_i2p::NETDB_STORE_TYPE_STANDARD_LEASESET2];
+    signed.extend_from_slice(&out);
+    let signature = transient.sign(&signed).expect("transient signature");
+    out.extend_from_slice(&signature);
+
+    (*ident.ident_hash(), out)
+}
+
 /// Подписанный `LeaseSet` (тип 1).
 ///
 /// Формат: identity | `encryption_key`[256] | `signing_key` | num | leases
@@ -356,5 +411,41 @@ fn invalid_lease_set1_is_rejected() {
 
     let r = db.insert(key, StoreType::LeaseSet, bytes, now_ms());
     assert!(matches!(r, Err(I2PError::Malformed(_))), "{r:?}");
+    assert!(db.is_empty());
+}
+
+#[test]
+fn stores_offline_signed_lease_set2() {
+    // i2pd `LeaseSet2` с `OFFLINE_KEYS`: хвостовая подпись проверяется
+    // transient-ключом, identity в ключе записи остаётся destination'ом.
+    let mut db = Lsdb::new();
+    let now = now_ms();
+    let (key, bytes) =
+        signed_offline_lease_set2(now_secs(), 600, now_secs() + 86_400, now + 600_000);
+
+    assert_eq!(
+        db.insert(key, StoreType::LeaseSet2, bytes.clone(), now)
+            .expect("insert"),
+        LsdbOutcome::Inserted
+    );
+    let entry = db.get(&key, now).expect("entry");
+    assert_eq!(entry.bytes(), bytes.as_slice());
+}
+
+#[test]
+fn expired_offline_signature_is_rejected() {
+    // Просроченный блок offline-подписи: i2pd
+    // `ProcessOfflineSignature` возвращает `nullptr`, LS2 невалиден —
+    // в хранилище он попасть не должен.
+    let mut db = Lsdb::new();
+    let now = now_ms();
+    let published = now_secs() - 10_000;
+    let (key, bytes) =
+        signed_offline_lease_set2(published, 20_000, now_secs() - 1, now + 20_000_000);
+
+    let err = db
+        .insert(key, StoreType::LeaseSet2, bytes, now)
+        .expect_err("просроченная offline-подпись");
+    assert!(matches!(err, I2PError::Malformed(_)));
     assert!(db.is_empty());
 }

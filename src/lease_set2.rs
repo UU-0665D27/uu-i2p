@@ -33,9 +33,18 @@
 //! `store_type || body` (Java I2P: «unlike LS1, sig covers type»; i2pd
 //! `LeaseSet.cpp:969`: `// LS + leading store type`).
 //!
+//! ## Offline-подпись
+//!
+//! При флаге [`LEASESET2_FLAG_OFFLINE_KEYS`] между заголовком и
+//! type-specific частью лежит блок
+//! [`crate::offline_signature::parse_offline_signature`]
+//! (`expires | key_type | transient_pubkey | signature`), а хвостовая
+//! подпись проверяется transient-ключом. Срок `expires` сверяется с
+//! `now_s`: просроченная offline-подпись — как `nullptr` в i2pd
+//! (`LeaseSet.cpp:343-348`).
+//!
 //! ## Что не реализовано
 //!
-//! - `OFFLINE_KEYS` (transient signing key) — будет отдельно;
 //! - `PUBLISHED_ENCRYPTED` (type 5) — отдельный модуль.
 
 use crate::IdentHash;
@@ -43,6 +52,7 @@ use crate::endian::{read_u16_be, read_u32_be};
 use crate::error::{I2PError, Result};
 use crate::identity::IdentityEx;
 use crate::lease::{LEASE2_SIZE, Lease, MAX_NUM_LEASES};
+use crate::offline_signature::{TransientVerifier, parse_offline_signature};
 use crate::private_keys::I2PPrivateKeys;
 use crate::router_info::param;
 use crate::signature::CryptoKeyType;
@@ -91,6 +101,11 @@ pub struct LeaseSet2 {
     properties: Properties,
     key_sections: Vec<KeySection>,
     leases: Vec<Lease>,
+    /// Сырой блок offline-подписи (без флага): `expires | key_type |
+    /// transient_pubkey | signature`, как в wire-формате.
+    offline: Option<Vec<u8>>,
+    /// Transient-ключ из offline-подписи.
+    transient: Option<TransientVerifier>,
     signature: Vec<u8>,
 }
 
@@ -105,17 +120,52 @@ impl LeaseSet2 {
     /// - [`Error::InvalidLength`] — буфер короче ожидаемого;
     /// - [`Error::Malformed`] — `num_leases` вне `1..=16`, или
     ///   `properties` не парсятся;
-    /// - [`Error::Unsupported`] — флаг `OFFLINE_KEYS` выставлен;
+    /// - [`Error::Malformed`] — offline-подпись просрочена, не
+    ///   сходится или битая;
+    /// - [`Error::Unsupported`] — тип transient-подписи не реализован;
     /// - ошибки [`IdentityEx::from_buffer`].
-    pub fn from_buffer(buf: &[u8]) -> Result<Self> {
+    pub fn from_buffer(buf: &[u8], now_s: u64) -> Result<Self> {
+        Self::parse(buf, Some(now_s))
+    }
+
+    /// Разбирает `LeaseSet2`, который уже был принят и проверен раньше.
+    ///
+    /// Единственное отличие от [`Self::from_buffer`] — срок блока
+    /// offline-подписи не сверяется с текущим временем. В i2pd
+    /// `LeaseSet2` разбирается один раз (`ReadFromBuffer` вызывает
+    /// `ProcessOfflineSignature`), а дальше живёт объектом, поэтому
+    /// истечение offline-подписи не превращает ранее валидный LS2 в
+    /// невалидный (`LeaseSet.cpp:343-348`).
+    ///
+    /// # Errors
+    ///
+    /// Как у [`Self::from_buffer`], кроме просроченной offline-подписи.
+    pub fn from_cached_buffer(buf: &[u8]) -> Result<Self> {
+        Self::parse(buf, None)
+    }
+
+    /// Общая часть [`Self::from_buffer`] / [`Self::from_cached_buffer`].
+    ///
+    /// `now_s = None` — не сверять срок offline-подписи.
+    fn parse(buf: &[u8], now_s: Option<u64>) -> Result<Self> {
         let identity = IdentityEx::from_buffer(buf)?;
         let mut offset = identity.full_len();
 
         let (published_timestamp, expires, flags, consumed) = parse_ls2_header(&buf[offset..])?;
         offset += consumed;
 
+        // i2pd `ProcessOfflineSignature` (`LeaseSet.cpp:343-348`):
+        // просроченная/битая offline-подпись делает LS2 невалидным.
+        let mut offline = None;
+        let mut transient = None;
         if flags & LEASESET2_FLAG_OFFLINE_KEYS != 0 {
-            return Err(I2PError::Unsupported("leaseset2: offline keys"));
+            let Some((verifier, next)) = parse_offline_signature(&identity, buf, offset, now_s)?
+            else {
+                return Err(I2PError::Malformed("leaseset2: offline signature failed"));
+            };
+            offline = Some(buf[offset..next].to_vec());
+            transient = Some(verifier);
+            offset = next;
         }
 
         let (properties, consumed) = parse_properties_field(&buf[offset..])?;
@@ -127,7 +177,10 @@ impl LeaseSet2 {
         let (leases, consumed) = parse_leases_field(&buf[offset..])?;
         offset += consumed;
 
-        let sig_len = identity.signature_len()?;
+        let sig_len = match &transient {
+            Some(verifier) => verifier.signature_len()?,
+            None => identity.signature_len()?,
+        };
         if buf.len() < offset + sig_len {
             return Err(I2PError::InvalidLength {
                 expected: offset + sig_len,
@@ -144,6 +197,8 @@ impl LeaseSet2 {
             properties,
             key_sections,
             leases,
+            offline,
+            transient,
             signature,
         })
     }
@@ -166,6 +221,7 @@ impl LeaseSet2 {
             self.published_timestamp,
             self.expires,
             self.flags,
+            self.offline.as_deref(),
             &self.properties,
             &self.key_sections,
             &self.leases,
@@ -181,6 +237,7 @@ impl LeaseSet2 {
         published_timestamp: u32,
         expires: u16,
         flags: u16,
+        offline: Option<&[u8]>,
         properties: &[Property],
         key_sections: &[KeySection],
         leases: &[Lease],
@@ -205,6 +262,12 @@ impl LeaseSet2 {
         out.extend_from_slice(&published_timestamp.to_be_bytes());
         out.extend_from_slice(&expires.to_be_bytes());
         out.extend_from_slice(&flags.to_be_bytes());
+
+        // Блок offline-подписи уже включает срок/тип/ключ/подпись и
+        // лежит между заголовком и properties (`LeaseSet.cpp:340-349`).
+        if let Some(offline) = offline {
+            out.extend_from_slice(offline);
+        }
 
         out.extend_from_slice(&props_size.to_be_bytes());
         out.extend_from_slice(&props_buf);
@@ -379,6 +442,26 @@ impl LeaseSet2 {
     pub fn signature(&self) -> &[u8] {
         &self.signature
     }
+
+    /// `true`, если `LeaseSet2` подписан transient-ключом
+    /// (флаг [`LEASESET2_FLAG_OFFLINE_KEYS`]).
+    #[must_use]
+    pub const fn is_offline_signed(&self) -> bool {
+        self.transient.is_some()
+    }
+
+    /// Transient-ключ offline-подписи, если он есть.
+    #[must_use]
+    pub const fn transient(&self) -> Option<&TransientVerifier> {
+        self.transient.as_ref()
+    }
+
+    /// Сырой блок offline-подписи, если он есть.
+    #[must_use]
+    pub fn offline(&self) -> Option<&[u8]> {
+        self.offline.as_deref()
+    }
+
     /// Проверяет подпись над исходными байтами `buf`.
     ///
     /// `buf` — это **исходные байты** `LeaseSet2`, ровно те, что
@@ -395,7 +478,10 @@ impl LeaseSet2 {
     /// - [`Error::Unsupported`] — тип подписи не реализован;
     /// - [`Error::Malformed`] — подпись не сходится.
     pub fn verify(&self, buf: &[u8]) -> Result<()> {
-        let sig_len = self.identity.signature_len()?;
+        let sig_len = match &self.transient {
+            Some(verifier) => verifier.signature_len()?,
+            None => self.identity.signature_len()?,
+        };
         if buf.len() < sig_len {
             return Err(I2PError::InvalidLength {
                 expected: sig_len,
@@ -404,7 +490,10 @@ impl LeaseSet2 {
         }
         let (signed, sig) = buf.split_at(buf.len() - sig_len);
         let signed = Self::signing_bytes(NETDB_STORE_TYPE_STANDARD_LEASESET2, signed);
-        self.identity.verify(&signed, sig)
+        self.transient.as_ref().map_or_else(
+            || self.identity.verify(&signed, sig),
+            |verifier| verifier.verify(&signed, sig),
+        )
     }
 
     /// Байты, которые покрывает подпись: `store_type || body`.
@@ -561,6 +650,7 @@ impl LeaseSet2Builder {
             self.published_timestamp,
             self.expires,
             self.flags,
+            None,
             &self.properties,
             &self.key_sections,
             &self.leases,
@@ -581,6 +671,8 @@ impl LeaseSet2Builder {
             properties: self.properties,
             key_sections: self.key_sections,
             leases: self.leases,
+            offline: None,
+            transient: None,
             signature,
         })
     }

@@ -5,7 +5,7 @@ mod tests {
         LEASESET2_FLAG_PUBLISHED_ENCRYPTED, LEASESET2_FLAG_UNPUBLISHED_LEASESET, Lease, LeaseSet2,
         MAX_NUM_LEASES, NETDB_STORE_TYPE_ENCRYPTED_LEASESET2, NETDB_STORE_TYPE_META_LEASESET2,
         NETDB_STORE_TYPE_STANDARD_LEASESET2, Property, ed25519::I2PSigner, error::I2PError,
-        router_info::param,
+        private_keys::I2PPrivateKeys, router_info::param,
     };
 
     // ---- helpers --------------------------------------------------------
@@ -98,6 +98,59 @@ mod tests {
         out
     }
 
+    /// Собирает LS2 с offline-подписью.
+    ///
+    /// `identity` — identity destination'а, `signer` — transient-ключ,
+    /// которым подписан сам LS2; `authorizer` — долговременный ключ,
+    /// которым подписан блок offline-подписи.
+    #[allow(clippy::too_many_arguments)]
+    fn build_ls2_offline(
+        identity: &I2PPrivateKeys,
+        authorizer: &I2PPrivateKeys,
+        signer: &I2PPrivateKeys,
+        published: u32,
+        expires: u16,
+        offline_expires: u32,
+        leases: &[Lease],
+    ) -> Vec<u8> {
+        let id = identity.public();
+        let mut offline = Vec::new();
+        offline.extend_from_slice(&offline_expires.to_be_bytes());
+        let signer_pub = signer.public();
+        offline.extend_from_slice(
+            &signer_pub
+                .signing_key_type()
+                .expect("тип подписи")
+                .as_u16()
+                .to_be_bytes(),
+        );
+        offline.extend_from_slice(&signer_pub.signing_public_key().expect("ключ"));
+        let authorizer_sig = authorizer.sign(&offline).expect("offline-подпись");
+        offline.extend_from_slice(&authorizer_sig);
+
+        let mut out = vec![0u8; id.full_len()];
+        id.to_buffer(&mut out).expect("identity");
+
+        out.extend_from_slice(&published.to_be_bytes());
+        out.extend_from_slice(&expires.to_be_bytes());
+        out.extend_from_slice(&LEASESET2_FLAG_OFFLINE_KEYS.to_be_bytes());
+        out.extend_from_slice(&offline);
+        out.extend_from_slice(&0u16.to_be_bytes()); // properties
+        out.push(1); // key sections
+        out.extend_from_slice(&CryptoKeyType::EciesX25519Aead.as_u16().to_be_bytes());
+        out.extend_from_slice(&32u16.to_be_bytes());
+        out.extend_from_slice(&[0xEE; 32]);
+        out.push(u8::try_from(leases.len()).expect("leases"));
+        for l in leases {
+            out.extend_from_slice(&l.to_buffer_ls2().expect("lease"));
+        }
+        let sig = signer
+            .sign(&signing_bytes(&out))
+            .expect("transient signature");
+        out.extend_from_slice(&sig);
+        out
+    }
+
     /// Пустой базовый LS2 для тестов.
     fn basic_ls2(leases: &[Lease]) -> Vec<u8> {
         build_ls2(
@@ -117,7 +170,7 @@ mod tests {
     #[test]
     fn parse_minimal() {
         let buf = basic_ls2(&[lease(0x11)]);
-        let ls = LeaseSet2::from_buffer(&buf).unwrap();
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
         assert_eq!(ls.published_timestamp(), 1_700_000_000);
         assert_eq!(ls.expires(), 3600);
         assert_eq!(ls.expiration_time_ms(), 1_700_003_600_000);
@@ -152,7 +205,7 @@ mod tests {
             &[lease(1)],
             64,
         );
-        let ls = LeaseSet2::from_buffer(&buf).unwrap();
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
         assert_eq!(ls.key_sections().len(), 2);
         assert_eq!(
             ls.key_sections()[0].key_type,
@@ -184,7 +237,7 @@ mod tests {
             &[lease(1)],
             64,
         );
-        let ls = LeaseSet2::from_buffer(&buf).unwrap();
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
         assert_eq!(ls.properties().len(), 2);
         assert_eq!(
             ls.get_property(b"i2p.streaming.maxWindowSize"),
@@ -206,7 +259,7 @@ mod tests {
             &[lease(1)],
             64,
         );
-        let ls = LeaseSet2::from_buffer(&buf).unwrap();
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
         assert!(ls.is_unpublished());
         assert!(!ls.is_published_encrypted());
     }
@@ -223,7 +276,7 @@ mod tests {
             &[lease(1)],
             64,
         );
-        let ls = LeaseSet2::from_buffer(&buf).unwrap();
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
         assert!(ls.is_published_encrypted());
         assert!(!ls.is_unpublished());
     }
@@ -232,7 +285,7 @@ mod tests {
     fn parse_max_leases() {
         let leases: Vec<Lease> = (1..=MAX_NUM_LEASES).map(lease).collect();
         let buf = basic_ls2(&leases);
-        let ls = LeaseSet2::from_buffer(&buf).unwrap();
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
         assert_eq!(ls.leases().len(), usize::from(MAX_NUM_LEASES));
     }
 
@@ -240,14 +293,14 @@ mod tests {
 
     fn roundtrip(orig: &LeaseSet2) {
         let bytes = orig.to_buffer().expect("serialize");
-        let back = LeaseSet2::from_buffer(&bytes).expect("parse");
+        let back = LeaseSet2::from_buffer(&bytes, 1_700_000_000).expect("parse");
         assert_eq!(&back, orig, "leaseset2 round-trip mismatch");
     }
 
     #[test]
     fn roundtrip_minimal() {
         let buf = basic_ls2(&[lease(0xAA)]);
-        roundtrip(&LeaseSet2::from_buffer(&buf).unwrap());
+        roundtrip(&LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap());
     }
 
     #[test]
@@ -272,7 +325,7 @@ mod tests {
             &[lease(1)],
             64,
         );
-        roundtrip(&LeaseSet2::from_buffer(&buf).unwrap());
+        roundtrip(&LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap());
     }
 
     #[test]
@@ -291,14 +344,14 @@ mod tests {
             &[lease(1), lease(2)],
             64,
         );
-        roundtrip(&LeaseSet2::from_buffer(&buf).unwrap());
+        roundtrip(&LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap());
     }
 
     #[test]
     fn roundtrip_max_leases() {
         let leases: Vec<Lease> = (1..=MAX_NUM_LEASES).map(lease).collect();
         let buf = basic_ls2(&leases);
-        roundtrip(&LeaseSet2::from_buffer(&buf).unwrap());
+        roundtrip(&LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap());
     }
 
     #[test]
@@ -313,13 +366,13 @@ mod tests {
             &[lease(1)],
             64,
         );
-        roundtrip(&LeaseSet2::from_buffer(&buf).unwrap());
+        roundtrip(&LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap());
     }
 
     #[test]
     fn to_buffer_byte_perfect_for_synthetic() {
         let buf = basic_ls2(&[lease(1), lease(2)]);
-        let ls = LeaseSet2::from_buffer(&buf).unwrap();
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
         let out = ls.to_buffer().unwrap();
         assert_eq!(out, buf, "byte-perfect failed");
     }
@@ -328,7 +381,7 @@ mod tests {
 
     #[test]
     fn empty_buffer_is_invalid() {
-        let r = LeaseSet2::from_buffer(&[]);
+        let r = LeaseSet2::from_buffer(&[], 1_700_000_000);
         assert!(matches!(r, Err(I2PError::InvalidLength { .. })));
     }
 
@@ -337,7 +390,7 @@ mod tests {
         let identity = eddsa_identity_bytes();
         let mut buf = identity;
         buf.extend_from_slice(&[0u8; 3]); // published должен быть 4
-        let r = LeaseSet2::from_buffer(&buf);
+        let r = LeaseSet2::from_buffer(&buf, 1_700_000_000);
         assert!(matches!(r, Err(I2PError::InvalidLength { .. })));
     }
 
@@ -350,7 +403,7 @@ mod tests {
         buf.extend_from_slice(&[0u8; 2]); // props len
         buf.push(0); // num_keys
         buf.push(0); // num_leases = 0
-        let r = LeaseSet2::from_buffer(&buf);
+        let r = LeaseSet2::from_buffer(&buf, 1_700_000_000);
         assert!(matches!(r, Err(I2PError::Malformed(_))));
     }
 
@@ -363,12 +416,101 @@ mod tests {
         buf.extend_from_slice(&[0u8; 2]);
         buf.push(0);
         buf.push(MAX_NUM_LEASES + 1);
-        let r = LeaseSet2::from_buffer(&buf);
+        let r = LeaseSet2::from_buffer(&buf, 1_700_000_000);
         assert!(matches!(r, Err(I2PError::Malformed(_))));
     }
 
     #[test]
-    fn offline_keys_flag_is_unsupported() {
+    fn offline_signed_leaseset2_parses_and_verifies() {
+        let identity = I2PPrivateKeys::generate_default().expect("identity");
+        let signer = I2PPrivateKeys::generate_default().expect("transient");
+        let published = 1_700_000_000;
+        let offline_expires = published + 86_400;
+        let buf = build_ls2_offline(
+            &identity,
+            &identity,
+            &signer,
+            published,
+            3600,
+            offline_expires,
+            &[lease(1)],
+        );
+
+        let ls = LeaseSet2::from_buffer(&buf, u64::from(published)).expect("parse");
+        assert!(ls.is_offline_signed());
+        assert_eq!(
+            ls.transient().expect("transient").key_type(),
+            uu_i2p::signature::SigningKeyType::EdDsaSha512Ed25519
+        );
+        assert!(ls.offline().is_some());
+        ls.verify(&buf).expect("подпись transient-ключа");
+        assert_eq!(ls.to_buffer().expect("serialize"), buf, "round-trip");
+
+        // Через секунду после `expires` offline-подпись просрочена —
+        // i2pd `ProcessOfflineSignature` вернул бы `nullptr`
+        // (`LeaseSet.h:204-220`).
+        let err = LeaseSet2::from_buffer(&buf, u64::from(offline_expires) + 1)
+            .expect_err("просроченная offline-подпись");
+        assert!(matches!(err, I2PError::Malformed(_)));
+
+        // Но уже принятый объект от текущего времени не зависит: i2pd
+        // держит разобранный `LeaseSet2` и `ProcessOfflineSignature`
+        // повторно не вызывает (`LeaseSet.cpp:343-348`).
+        let cached = LeaseSet2::from_cached_buffer(&buf).expect("кэш");
+        cached.verify(&buf).expect("подпись кэша");
+    }
+
+    #[test]
+    fn offline_signature_must_be_signed_by_identity() {
+        let identity = I2PPrivateKeys::generate_default().expect("identity");
+        let authorizer = I2PPrivateKeys::generate_default().expect("authorizer");
+        let signer = I2PPrivateKeys::generate_default().expect("transient");
+        let mut buf = build_ls2_offline(
+            &identity,
+            &authorizer,
+            &signer,
+            1_700_000_000,
+            3600,
+            1_700_086_400,
+            &[lease(1)],
+        );
+        // Портим подпись авторизации внутри offline-блока (она идёт
+        // сразу после transient-ключа).
+        let id_len = identity.public().full_len();
+        let sig_byte = id_len + 4 + 2 + 4 + 2 + 32;
+        buf[sig_byte] ^= 0xFF;
+        let err =
+            LeaseSet2::from_buffer(&buf, 1_700_000_000).expect_err("offline-подпись чужим ключом");
+        assert!(matches!(err, I2PError::Malformed(_)));
+    }
+
+    #[test]
+    fn body_signature_uses_transient_not_identity() {
+        let identity = I2PPrivateKeys::generate_default().expect("identity");
+        let signer = I2PPrivateKeys::generate_default().expect("transient");
+        let mut buf = build_ls2_offline(
+            &identity,
+            &identity,
+            &signer,
+            1_700_000_000,
+            3600,
+            1_700_086_400,
+            &[lease(1)],
+        );
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).expect("parse");
+        // Подменяем хвостовую подпись на подпись identity: i2pd
+        // проверяет её transient-ключом, поэтому проверка обязана
+        // провалиться.
+        let sig_len = ls.signature().len();
+        let split = buf.len() - sig_len;
+        let forged = identity.sign(&buf[..split]).expect("identity signature");
+        buf.truncate(split);
+        buf.extend_from_slice(&forged);
+        assert!(ls.verify(&buf).is_err());
+    }
+
+    #[test]
+    fn offline_keys_flag_without_block_is_malformed() {
         let buf = build_ls2(
             eddsa_identity_bytes(),
             100,
@@ -379,8 +521,8 @@ mod tests {
             &[lease(1)],
             64,
         );
-        let r = LeaseSet2::from_buffer(&buf);
-        assert!(matches!(r, Err(I2PError::Unsupported(_))));
+        let r = LeaseSet2::from_buffer(&buf, 1_700_000_000);
+        assert!(matches!(r, Err(I2PError::Malformed(_))));
     }
 
     #[test]
@@ -394,7 +536,7 @@ mod tests {
         buf.extend_from_slice(&[0xFF, 0xFF]); // unknown key type
         buf.extend_from_slice(&[0, 32]); // 32-byte key
         buf.extend(std::iter::repeat_n(0u8, 32));
-        let r = LeaseSet2::from_buffer(&buf);
+        let r = LeaseSet2::from_buffer(&buf, 1_700_000_000);
         assert_eq!(r, Err(I2PError::UnknownCryptoKeyType(0xFFFF)));
     }
 
@@ -409,7 +551,7 @@ mod tests {
         buf.extend_from_slice(&0x0004u16.to_be_bytes()); // ECIES-X25519
         buf.extend_from_slice(&32u16.to_be_bytes()); // объявлено 32
         buf.extend(std::iter::repeat_n(0u8, 16)); // но дано 16
-        let r = LeaseSet2::from_buffer(&buf);
+        let r = LeaseSet2::from_buffer(&buf, 1_700_000_000);
         assert!(matches!(r, Err(I2PError::InvalidLength { .. })));
     }
 
@@ -422,7 +564,7 @@ mod tests {
         buf.extend_from_slice(&[0u8; 2]); // flags
         buf.extend_from_slice(&3u16.to_be_bytes()); // props size
         buf.extend_from_slice(&[1, b'a', b'X']); // кривой param
-        let r = LeaseSet2::from_buffer(&buf);
+        let r = LeaseSet2::from_buffer(&buf, 1_700_000_000);
         assert!(matches!(r, Err(I2PError::Malformed(_))));
     }
 
@@ -430,7 +572,7 @@ mod tests {
     fn trailing_bytes_are_ignored() {
         let mut buf = basic_ls2(&[lease(1)]);
         buf.extend_from_slice(&[0xDE, 0xAD]);
-        let ls = LeaseSet2::from_buffer(&buf).unwrap();
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
         assert_eq!(ls.leases().len(), 1);
     }
 
@@ -453,7 +595,7 @@ mod tests {
     #[test]
     fn ident_hash_matches_identity() {
         let buf = basic_ls2(&[lease(1)]);
-        let ls = LeaseSet2::from_buffer(&buf).unwrap();
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
         assert_eq!(ls.ident_hash(), ls.identity().ident_hash());
     }
 
@@ -521,7 +663,7 @@ mod tests {
         let mut full_bytes = signing_data;
         full_bytes.extend_from_slice(&signature);
 
-        let ls = LeaseSet2::from_buffer(&full_bytes).unwrap();
+        let ls = LeaseSet2::from_buffer(&full_bytes, 1_700_000_000).unwrap();
         ls.verify(&full_bytes).expect("signature must verify");
     }
 
@@ -553,13 +695,11 @@ mod tests {
         let mut full_bytes = tampered;
         full_bytes.extend_from_slice(&signature);
 
-        let ls = LeaseSet2::from_buffer(&full_bytes).unwrap();
+        let ls = LeaseSet2::from_buffer(&full_bytes, 1_700_000_000).unwrap();
         ls.verify(&full_bytes)
             .expect_err("tampered signature must fail");
     }
     // ---- from_keys ------------------------------------------------------
-
-    use uu_i2p::private_keys::I2PPrivateKeys;
 
     /// Подпись LS2 покрывает ведущий store type (`0x03`), а не только
     /// тело: иначе i2pd/Java I2P отвергнут LS2
@@ -606,7 +746,7 @@ mod tests {
         assert_eq!(ls.key_sections()[0].key.len(), 32);
 
         let wire = ls.to_buffer().unwrap();
-        let back = LeaseSet2::from_buffer(&wire).unwrap();
+        let back = LeaseSet2::from_buffer(&wire, 1_700_000_000).unwrap();
         assert_eq!(back, ls);
         back.verify(&wire).expect("signature must verify");
     }
@@ -640,7 +780,7 @@ mod tests {
         let pub_offset = ls.identity().full_len();
         wire[pub_offset] ^= 0xFF;
 
-        let back = LeaseSet2::from_buffer(&wire).unwrap();
+        let back = LeaseSet2::from_buffer(&wire, 1_700_000_000).unwrap();
         assert!(back.verify(&wire).is_err());
     }
 
@@ -658,7 +798,7 @@ mod tests {
             .collect();
         let ls = LeaseSet2::from_keys(&keys, 100, 60, leases).unwrap();
         let wire = ls.to_buffer().unwrap();
-        let back = LeaseSet2::from_buffer(&wire).unwrap();
+        let back = LeaseSet2::from_buffer(&wire, 1_700_000_000).unwrap();
         back.verify(&wire).unwrap();
         assert_eq!(back.leases().len(), usize::from(MAX_NUM_LEASES));
     }
@@ -818,7 +958,7 @@ mod tests {
             .unwrap();
         assert_eq!(ls.leases().len(), usize::from(MAX_NUM_LEASES));
         let wire = ls.to_buffer().unwrap();
-        let back = LeaseSet2::from_buffer(&wire).unwrap();
+        let back = LeaseSet2::from_buffer(&wire, 1_700_000_000).unwrap();
         back.verify(&wire).unwrap();
     }
 
@@ -862,7 +1002,7 @@ mod tests {
         let ts_offset = ls.identity().full_len();
         wire[ts_offset] ^= 0xFF;
 
-        let back = LeaseSet2::from_buffer(&wire).unwrap();
+        let back = LeaseSet2::from_buffer(&wire, 1_700_000_000).unwrap();
         assert!(back.verify(&wire).is_err());
     }
 }

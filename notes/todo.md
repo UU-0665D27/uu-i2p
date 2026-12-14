@@ -3946,3 +3946,76 @@ grep -n "IsOfflineSignature\|GetOfflineSignature\|Sign (" -B4 -A12 \
   /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Identity.h /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Identity.cpp
 grep -rn "dont_sign\|FLAG_NO_ACK\|ack_through" -B6 -A12 src/stream.rs tests/stream.rs
 ```
+
+# Итерация 2026-12-14 (57): общий модуль offline-подписи и `LeaseSet2` с `OFFLINE_KEYS`
+
+## Что сделано
+
+- Новый модуль `src/offline_signature.rs` — единая реализация
+  `ProcessOfflineSignature` (`LeaseSet.h:204-220`) для всех объектов:
+  `TransientVerifier` (тип ключа + публичный ключ), трейт
+  `OfflineSignatureVerifier` (у `IdentityEx` — долговременный ключ, у
+  `TransientVerifier` — blinded/transient), `parse_offline_signature`.
+  Streaming-путь (`src/streaming.rs`) переведён на него; собственные
+  копии типа и парсера удалены, поведение не менялось.
+- `parse_offline_signature` принимает `now_s: Option<u64>`: `None` —
+  срок не сверяется. Это нужно при повторном разборе уже принятого
+  объекта: i2pd разбирает `LeaseSet2` один раз и держит объект, поэтому
+  истечение offline-блока не делает ранее валидный LS2 невалидным.
+- `LeaseSet2::from_buffer(buf, now_s)` теперь **принимает**
+  `OFFLINE_KEYS`, как `LeaseSet2::ReadFromBuffer` (`LeaseSet.cpp:340-350`):
+  блок `expires | key_type | pubkey | signature` разбирается и
+  проверяется identity, хвостовая подпись — transient-ключом
+  (`VerifySignature (m_TransientVerifier, ...)`, `:365-374`). Просроченный
+  или битый блок — `Malformed` (`Offline signature failed`).
+- `LeaseSet2::from_cached_buffer(buf)` — разбор уже принятого объекта:
+  срок offline-блока не сверяется (см. выше). Используется в
+  `build_destination_garlic`, где i2pd берёт готовый объект из кэша.
+- `LeaseSet2` хранит сырой блок offline-подписи (`offline()`), поэтому
+  `to_buffer()` воспроизводит wire-формат байт-в-байт, а `verify()`
+  выбирает верификатор по наличию transient-ключа. Доступны
+  `is_offline_signed()`, `transient()`, `offline()`.
+- `Lsdb`: LS2 с `OFFLINE_KEYS` (type 3) сохраняется под ключом identity
+  destination'а, просроченный блок отвергается.
+- `Parse` API получил время: `LeaseSet2::from_buffer(..., now_s)`
+  проброшен через `lsdb::ParsedLs::parse(bytes, store_type, now_ms)` и
+  `router_context`.
+
+## Тесты и фаззинг
+
+- `tests/lease_set2.rs`: offline-подписанный LS2 разбирается,
+  проверяется transient-ключом, round-trip байт-в-байт, `from_cached_buffer`
+  игнорирует истёкший срок; просроченный блок — `Malformed`; подмена
+  подписи авторизации — `Malformed`; подпись identity вместо transient
+  не проходит; флаг `OFFLINE_KEYS` без блока — `Malformed` (как
+  `if (!m_TransientVerifier) return;`).
+- `tests/lsdb.rs`: LS2 c `OFFLINE_KEYS` сохраняется; просроченный блок
+  не попадает в хранилище.
+- `fuzz/fuzz_targets/LeaseSet2.rs`: время берётся из входа (флаг
+  offline-подписи); assert'ы «флаг `OFFLINE_KEYS` ⇔ transient-ключ»,
+  «подмена любого байта блока offline-подписи отвергается» (подпись
+  авторизации покрывает `expires | key_type | pubkey`), round-trip и
+  разбор из кэша. Прогон 90 с: 850 749 исполнений, 2543 новых пути,
+  `peak_rss_mb: 501`, артефактов нет.
+- `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test
+  --all-targets` — зелёные.
+
+## Не сделано
+
+- **Отправка** offline-подписей: у `I2PPrivateKeys` нет
+  `IsOfflineSignature`/`GetOfflineSignature`, builder `LeaseSet2` не
+  умеет подписывать transient-ключом (входящие уже проверяются).
+- `EncryptedLeaseSet2` (type 5) в `Lsdb` по-прежнему отвергается:
+  нужен внешний слой `ReadFromBufferEncrypted` (`LeaseSet.cpp:495-640`) —
+  blinded-ключ из `b33`/destination, флаги, offline-подпись поверх
+  blinded-верификатора, внешний ciphertext и подпись, без расшифровки
+  (флудфиллу не нужен ключ destination'а).
+
+## Грепы следующей итерации
+
+```sh
+grep -n "ReadFromBufferEncrypted\|m_BlindedPublicKey\|BlindPublicKey\|b33" -B6 -A20 \
+  /home/u_uu/Documents/o/code/c/I2PD/libi2pd/LeaseSet.cpp
+grep -n "EncryptedLeaseSet2\|MetaLeaseSet2" -B4 -A10 src/lsdb.rs src/database_store.rs src/lease_set2.rs
+grep -n "Blind\|blinded" -B4 -A12 src/ed25519.rs src/identity.rs src/signature.rs
+```

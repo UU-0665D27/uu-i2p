@@ -108,13 +108,28 @@ fn add_ri_to_netdb(ctx: &RouterContext, seed: u8, is_floodfill: bool) -> IdentHa
     let ntcp2 = I2PX25519Keys::generate();
     let iv = [seed; 16];
 
-    let cfg = RouterConfig::builder()
+    // `IsEligibleFloodfill` (`NetDb.cpp:290-296`) требует
+    // опубликованный адрес: без него объявленный флудфилл в набор не
+    // попадает. Не-флудфиллу достаточно любого RI.
+    let builder = RouterConfig::builder()
         .keys(keys)
         .ntcp2_keys(ntcp2, iv)
-        .listen_unpublished("127.0.0.1:0".parse().unwrap())
-        .floodfill(is_floodfill)
-        .build()
-        .expect("config");
+        .allow_reserved_advertise(true)
+        .floodfill(is_floodfill);
+    let cfg = if is_floodfill {
+        builder
+            .listen_published(
+                "127.0.0.1:9000".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+            )
+            .build()
+            .expect("config")
+    } else {
+        builder
+            .listen_unpublished("127.0.0.1:0".parse().unwrap())
+            .build()
+            .expect("config")
+    };
 
     let ri = cfg.build_router_info(1_700_000_000_000).expect("build ri");
 
@@ -2496,7 +2511,7 @@ fn manage_lease_sets_publishes_through_own_outbound() {
         "ответ — на лиз своего входящего"
     );
 
-    let ls = LeaseSet2::from_buffer(store.payload_raw()).expect("LeaseSet2");
+    let ls = LeaseSet2::from_buffer(store.payload_raw(), 1_700_000_000).expect("LeaseSet2");
     assert_eq!(ls.ident_hash(), &dest_hash);
     assert_eq!(ls.leases().len(), 1);
     assert_eq!(ls.leases()[0].tunnel_gateway, inbound_lease.gateway);

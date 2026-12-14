@@ -491,7 +491,7 @@ impl Poc {
                 continue;
             }
             let store = DatabaseStore::from_buffer(&clove.payload)?;
-            let ls = LeaseSet2::from_buffer(&store.payload_decoded()?)?;
+            let ls = LeaseSet2::from_buffer(&store.payload_decoded()?, u64::from(now_secs()))?;
             println!(
                 "  LeaseSet2 i2pd: {} lease(ов), expires={}s",
                 ls.leases().len(),
