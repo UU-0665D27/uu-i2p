@@ -1969,6 +1969,26 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
     #24 0x7f729ef20b2b in __GI___clone3 /usr/src/debug/glibc/glibc/misc/../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
 ```
 
+  Тот же заворот в **encrypted**-ветке (`LeaseSet.cpp:514`) подтверждён
+  живьём (2026-12-14, POC записи 49, опыт 9, `3.0.0-295-gc483ec40`):
+  под ключом, где лежал настоящий LS2 жертвы, ушёл тип 5 с
+  `published = 0xFFFF_FFFF` и `expires = 0xFFFF`. UBSan-стенд напечатал
+  отчёт (первый раз за процесс на этот адрес исходника), после чего
+  запись была стёрта:
+
+  ```text
+  NetDb: Store request: LeaseSet2 of type 5 for <F.ident base32>
+  libi2pd/LeaseSet.cpp:514:44: runtime error: unsigned integer overflow: 4294967295 + 65535 cannot be represented in type 'uint32_t' (aka 'unsigned int')
+      #0 … i2p::data::LeaseSet2::ReadFromBufferEncrypted … LeaseSet.cpp:514:44
+      #9 … i2p::data::NetDb::AddLeaseSet2 … NetDb.cpp:405:19
+  NetDb: Unpublished or expired or future LeaseSet2 received: <F.ident base32>
+  ```
+
+  А `DatabaseLookup` этого ключа после опыта 9 вернул
+  `DatabaseSearchReply` — записи нет. То есть заворот в
+  `ReadFromBufferEncrypted` не только помечает объект просроченным, но и
+  стирает чужую запись под любым store-ключом.
+
 ## 49. Floodfill не сверяет ключ `DatabaseStore` с identity `LeaseSet2` — выбивание чужого LS2 (категория: логика / netDb poisoning)
 
 - Файл: `libi2pd/NetDb.cpp`, `HandleDatabaseStoreMsg` → `AddLeaseSet2`
@@ -1988,7 +2008,7 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
   валидным LS2 от своего identity под чужим ключом store. Для типа 5
   ключ destination'а не нужен вовсе: `ReadFromBufferEncrypted` берёт
   blinded-ключ из самого буфера.
-- Последствие (проверено POC'ом на живом флудфилле, 7 опытов):
+- Последствие (проверено POC'ом на живом флудфилле, 9 опытов):
   - **занятие ключа**: LS2 атакующего ложится под ключ жертвы и
     отдаётся на `DatabaseLookup` этого ключа (`NetDb.cpp:1036-1046`).
     Настоящий LS2 под тем же ключом не сохраняется, пока его `published`
@@ -2030,6 +2050,16 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
     (`BlindedPublicKey::GetStoreHash`), а не identity destination'а,
     поэтому проверка «`ident == leaseSet->GetIdentHash ()`» для типа 5
     не годится: нужен blinded-ключ из внешнего слоя.
+  - **живое подтверждение типа 5** (опыты 8–9): под ключом жертвы с
+    настоящим LS2 кладётся валидный внешний слой типа 5, подписанный
+    blinded-ключом атакующего, с `published` на 10 минут **меньше**
+    (`now - 600`). Условие `it->second->GetStoreType () != storeType`
+    (`NetDb.cpp:410-411`) входит в ветку без сравнения `published`;
+    `IsPublic () == true` (внешние флаги не читаются), поэтому
+    `m_LeaseSets[ident] = leaseSet` (`:418`) — lookup отдаёт 140-байтовый
+    тип 5 вместо LS2. Тот же слой с завернувшимся сроком (`published =
+    0xFFFF_FFFF`, `expires = 0xFFFF`) стирает запись (`erase`, `:424`) и
+    даёт UBSan-отчёт `LeaseSet.cpp:514` (запись 48).
 - Почему это веский повод чинить, а не «теоретический DoS»:
   1. ключ — публичный b32/ident; подпись жертвы не нужна, атакующий
      подписывает свой объект;
@@ -2079,7 +2109,12 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
   LS1 от A под `C.ident` → `LeaseSet added: <C.ident>`, lookup `C.ident`
   отдаёт `DatabaseStore` типа `LeaseSet` (788 байт); (7) wrapped с
   `published = 0xFFFF_FFFF` под `K` → «Unpublished or expired or future
-  LeaseSet2 received: <K>», lookup `K` → not found.
+  LeaseSet2 received: <K>», lookup `K` → not found; (8) **тип 5**:
+  настоящий LS2 под `D.ident`, затем внешний слой типа 5 (140 байт) с
+  `published = now - 600` под тем же ключом → `LeaseSet2 updated:
+  <D.ident>`, lookup отдаёт тип 5; (9) завернувшийся тип 5 под `F.ident`,
+  где лежал настоящий LS2 → UBSan `LeaseSet.cpp:514`, «Unpublished or
+  expired or future LeaseSet2 received», lookup `F.ident` → not found.
 
   Наблюдаемый лог (прогон 2026-12-14, `@747`, бинарник
   `3.0.0-295-gc483ec40`):
@@ -2133,9 +2168,17 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
   `VerifySignature`.
 - Фикс в i2pd: не исправлено на `3.0.0-301-g38bf40e0`.
 - Разбор/репро: чтение кода + тесты `tests/encrypted_lease_set2.rs`;
-  фаззинг `EncryptedLeaseSet2`. Отдельно можно отправить на флудфилл
-  подписанный тип 5 с `lenOuterCiphertext = 0` и запросить его
-  `DatabaseLookup`.
+  фаззинг `EncryptedLeaseSet2`; живой прогон — опыты 8–9 POC'а записи 49
+  (`examples/uu-i2p-poc-i2pd-netdb-key-mismatch.rs`, `3.0.0-295-gc483ec40`).
+  Внешний слой типа 5 (140 байт) под ключом чужого LS2:
+  `Store request: LeaseSet2 of type 5 for <key>` → `LeaseSet2 updated:
+  <key>`, `DatabaseLookup` вернул `DatabaseStore` типа 5 побайтово;
+  завернувшийся тип 5 (`published = 0xFFFF_FFFF`) стёр запись. Пустой
+  `lenOuterCiphertext = 0` на стенде отдельно не проверяли — его
+  приемлемость следует из ветки `key == nullptr` и теста
+  `empty_outer_ciphertext_is_accepted_like_i2pd`; живой прогон с
+  `ciphertext` = 32 байта подтверждает, что содержимое ciphertext'а
+  флудфилл вообще не смотрит.
 
 ## 51. AddLeaseSet: комментарий расходится с кодом, LeaseSet (тип 1) затирает LeaseSet2 (категория: логика / downgrade — наблюдение)
 

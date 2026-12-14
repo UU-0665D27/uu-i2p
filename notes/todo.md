@@ -4125,7 +4125,7 @@ identity из тела, `LeaseSet.cpp:368-369`), а ключ netDb — отде�
 `DatabaseStore` (`NetDb.cpp:816`), которое `AddLeaseSet2` не сверяет с
 `leaseSet->GetIdentHash ()`.
 
-## Что показал POC (7 опытов, все на живом стенде)
+## Что показал POC (9 опытов, все на живом стенде)
 
 1. LS2 poison (свой ключ A) под чужим store-ключом `K`: `LeaseSet2
    updated: <K>`, `DatabaseLookup K` отдаёт его байты.
@@ -4148,6 +4148,17 @@ identity из тела, `LeaseSet.cpp:368-369`), а ключ netDb — отде�
 7. `published = 0xFFFF_FFFF`, `expires = 0xFFFF` (заворот, запись 48) под
    `K`: `Unpublished or expired or future` → `m_LeaseSets.erase (ident)`,
    lookup `K` пуст. Чужая запись стёрта без подписи её ключом.
+8. **Тип 5 (`EncryptedLeaseSet2`) вытесняет чужой LS2**: под `D.ident`
+   кладётся настоящий LS2 жертвы, затем туда же — валидный внешний слой
+   типа 5 (140 байт), подписанный blinded-ключом A, с `published` на 10
+   минут **меньше**. Смена store type входит в ветку без сравнения
+   `published` (`NetDb.cpp:410-411`), `IsPublic () == true`, lookup
+   отдаёт тип 5 вместо LS2. Живой прогон подтвердил, что `GetIdentHash
+   ()` для типа 5 на флудфилле не нужен и не проверяется.
+9. **Тип 5 стирает запись заворотом**: `published = 0xFFFF_FFFF`,
+   `expires = 0xFFFF` во внешнем слое (`LeaseSet.cpp:514`) → UBSan
+   `unsigned integer overflow`, `IsExpired ()` истинно → `erase`. Под
+   `F.ident` лежал настоящий LS2 жертвы; после типа 5 lookup пуст.
 
 Почему это веский повод чинить, а не «теоретический DoS»:
 
@@ -4175,7 +4186,10 @@ identity из тела, `LeaseSet.cpp:368-369`), а ключ netDb — отде�
 ## Проверки
 
 - `cargo build/clippy --example uu-i2p-poc-i2pd-netdb-key-mismatch` — чисто;
-- `cargo fmt --check` — чисто.
+- `cargo fmt --check` — чисто;
+- живой прогон 9 опытов на флудфилле `3.0.0-295-gc483ec40`, лог в
+  `/tmp/opencode/poc-evict-t5.out`; тип 5 дополнительно дал UBSan-отчёт
+  `LeaseSet.cpp:514:44` (запись 48).
 
 ## Grep-выражения следующей итерации (записи 50–52)
 

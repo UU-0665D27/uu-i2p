@@ -127,6 +127,25 @@ expires   = 0xFFFF  (или любое > 0)
 `m_LeaseSets[ident] = leaseSet` (`NetDb.cpp:394`). **Гонки по `published`
 нет**: замена происходит всегда, если LS1 валиден.
 
+### Вариант E — замена типом 5 (`EncryptedLeaseSet2`)
+
+Собрать внешний слой типа 5: blinded-тип (RedDSA, 11), свой blinded-ключ,
+`published`/`expires`/`flags`, ciphertext (его содержимое флудфилл не
+смотрит) и подпись **своим** blinded-ключом. Отправить под ключ жертвы.
+
+`AddLeaseSet2` конструирует `LeaseSet2(storeType=5, buf, len, false)`
+(`NetDb.cpp:405`), `ReadFromBufferEncrypted (…, nullptr, …)` проверяет
+только внешнюю подпись по ключу **из буфера** (`LeaseSet.cpp:495-535`).
+`it->second->GetStoreType () != storeType` (`NetDb.cpp:410-411`) входит в
+ветку **без сравнения `published`**; флаги внешнего слоя не читаются,
+`IsPublic ()` остаётся `true`, поэтому объект кладётся под чужой ключ
+(`:418`). Вариант не требует ни `published` жертвы, ни типа 1 — только
+валидную внешнюю подпись.
+
+Тот же слой с `published = 0xFFFF_FFFF` и `expires = 0xFFFF` даёт
+заворот в 1970 (`LeaseSet.cpp:514`, баг 48), `IsExpired ()` истинно — и
+`AddLeaseSet2` **стирает** запись (`:424`).
+
 ---
 
 ## 3. Доставка
@@ -136,7 +155,7 @@ expires   = 0xFFFF  (или любое > 0)
 ```text
 I2NP DatabaseStore
   key        = <публичный ident/store hash жертвы>
-  store type = 3 (LS2) или 1 (LS1)
+  store type = 3 (LS2), 1 (LS1) или 5 (EncryptedLeaseSet2)
   payload    = <подписанный объект атакующего>
 ```
 
@@ -160,10 +179,12 @@ lookup-путь жертвы.
    - B: `m_LeaseSets[ident] = attacker_ls2` — под ключом жертвы лежит
      чужой LS2;
    - D: `m_LeaseSets[ident] = attacker_ls1` — под ключом жертвы лежит
-     чужой LS1.
+     чужой LS1;
+   - E: `m_LeaseSets[ident] = attacker_ls5` (или `erase`, если срок
+     завернулся) — под ключом жертвы лежит внешний слой типа 5.
 7. `DatabaseLookup` этого ключа:
    - A/C: `Requested LeaseSet not found` → `DatabaseSearchReply`;
-   - B/D: `DatabaseStore` с **чужим** объектом.
+   - B/D/E: `DatabaseStore` с **чужим** объектом.
 
 ---
 
@@ -239,6 +260,32 @@ POC дополнительно сверяет payload: в ответ на lookup
 под `K` → `Unpublished or expired or future LeaseSet2 received: <K>`,
 lookup `K` пуст; (5) стирание под `B.ident` уже описано выше.
 
+**Тип 5, живой прогон (опыты 8–9).** Под `D.ident` лежит настоящий LS2
+жертвы; затем туда же уходит внешний слой типа 5 (140 байт), подписанный
+blinded-ключом A, с `published = now - 600`:
+
+```text
+@747/debug - NetDb: Store request: LeaseSet2 of type 3 for <D.ident>
+@747/info  - NetDb: LeaseSet2 updated: <D.ident>                 <-- настоящий LS2 жертвы
+@747/debug - NetDb: Store request: LeaseSet2 of type 5 for <D.ident>
+@747/info  - NetDb: LeaseSet2 updated: <D.ident>                 <-- тип 5, published МЕНЬШЕ
+@747/debug - NetDb: Requested LeaseSet <D.ident> found            <-- lookup отдал тип 5
+```
+
+`DatabaseLookup` вернул `DatabaseStore` типа 5 (140 байт), побайтово
+равный отправленному. Завернувшийся тип 5 под `F.ident`, где тоже лежал
+настоящий LS2, дал UBSan-отчёт (стенд ASan+UBSan) и стёр запись:
+
+```text
+@747/debug - NetDb: Store request: LeaseSet2 of type 5 for <F.ident>
+@747 ... libi2pd/LeaseSet.cpp:514:44: runtime error: unsigned integer overflow: 4294967295 + 65535 cannot be represented in type 'uint32_t' (aka 'unsigned int')
+    #0 … ReadFromBufferEncrypted … LeaseSet.cpp:514:44
+    #9 … NetDb::AddLeaseSet2 … NetDb.cpp:405:19
+@747/warn  - NetDb: Unpublished or expired or future LeaseSet2 received: <F.ident>
+```
+
+После этого lookup `F.ident` — `DatabaseSearchReply` (записи нет).
+
 ---
 
 ## 7. Цепочка багов
@@ -247,7 +294,10 @@ lookup `K` пуст; (5) стирание под `B.ident` уже описано
   проверяется по identity из тела. Без 49 остальные звенья бесполезны.
 - **51 — усилитель.** `AddLeaseSet` заменяет LS2 на LS1 **безусловно**
   (`NetDb.cpp:394`). Это делает атаку детерминированной: не нужен
-  `published` жертвы, не нужна гонка.
+  `published` жертвы, не нужна гонка. Тип 5 (вариант E) даёт ту же
+  детерминированную замену через `AddLeaseSet2`: смена store type
+  обходит сравнение `published` (`NetDb.cpp:410-411`), а внешняя подпись
+  проверяется по ключу из буфера.
 - **48 — усилитель стирания.** Заворот `(published + expires) * 1000LL`
   позволяет стереть запись даже при `published` жертвы в будущем.
 - **52** — рядом, но для этой цепочки не обязателен: он про type 5 и
@@ -318,7 +368,11 @@ store, а клиентский слой
 
 - Живой прогон — на одном флудфилле, i2pd `3.0.0-295-gc483ec40`;
   ссылки на строки — по `3.0.0-301-g38bf40e0`.
-- Type-5-ветка проверена чтением кода, не живым прогоном.
+- Type-5-ветка проверена **живьём** (опыты 8–9): замена чужого LS2
+  внешним слоем типа 5 с меньшим `published`, отдача его на lookup и
+  стирание завернувшимся сроком (UBSan `LeaseSet.cpp:514`). Не проверяли
+  отдельно пустой `lenOuterCiphertext`: на стенде ciphertext был 32 байта,
+  и его содержимое флудфилл не смотрел.
 - MITM для сторонних клиентов не проверялся; для i2pd-клиента есть
   проверка `ident == key`, поэтому там DoS.
 - Подпись жертвы не подделывается ни в одном варианте.
@@ -328,5 +382,5 @@ store, а клиентский слой
 ## Связанное
 
 - `notes/i2pd-bugs.md` — 48, 49, 51, 52 (исходные записи и статусы).
-- `examples/uu-i2p-poc-i2pd-netdb-key-mismatch.rs` — POC на 7 опытов.
+- `examples/uu-i2p-poc-i2pd-netdb-key-mismatch.rs` — POC на 9 опытов.
 - `notes/todo.md` — итерация 59 (разбор и мотивация фикса).
