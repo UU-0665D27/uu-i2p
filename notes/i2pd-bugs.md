@@ -1969,12 +1969,13 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
     #24 0x7f729ef20b2b in __GI___clone3 /usr/src/debug/glibc/glibc/misc/../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
 ```
 
-## 49. Floodfill не сверяет ключ `DatabaseStore` с identity `LeaseSet2` (категория: логика / netDb poisoning)
+## 49. Floodfill не сверяет ключ `DatabaseStore` с identity `LeaseSet2` — выбивание чужого LS2 (категория: логика / netDb poisoning)
 
 - Файл: `libi2pd/NetDb.cpp`, `HandleDatabaseStoreMsg` → `AddLeaseSet2`
-  (`:885-900`, `:401-431`); так же у типа 1 — `AddLeaseSet` (`:362-398`).
-- Что не так: ключ store (`IdentHash ident (buf)`, первые 32 байта
-  `DatabaseStore`, `:421`) передаётся в `AddLeaseSet2` и становится ключом
+  (`:816`, `:898`, `:403-428`); так же у типа 1 — `AddLeaseSet`
+  (`:363-398`).
+- Что не так: ключ store (`IdentHash ident (buf + DATABASE_STORE_KEY_OFFSET)`,
+  `NetDb.cpp:816`) передаётся в `AddLeaseSet2` и становится ключом
   `m_LeaseSets`, но нигде не сверяется с identity самого LS2:
   `LeaseSet2` разбирает identity из тела и `ident` не получает, а
   `AddLeaseSet2` не сравнивает `leaseSet->GetIdentHash ()`
@@ -1987,33 +1988,76 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
   валидным LS2 от своего identity под чужим ключом store. Для типа 5
   ключ destination'а не нужен вовсе: `ReadFromBufferEncrypted` берёт
   blinded-ключ из самого буфера.
-- Последствие (все три ветки проверены POC'ом):
+- Последствие (проверено POC'ом на живом флудфилле, 7 опытов):
   - **занятие ключа**: LS2 атакующего ложится под ключ жертвы и
     отдаётся на `DatabaseLookup` этого ключа (`NetDb.cpp:1036-1046`).
     Настоящий LS2 под тем же ключом не сохраняется, пока его `published`
-    не больше (`NetDb.cpp:409-411`). Хранимая запись не может иметь
+    не больше (`NetDb.cpp:410-411`). Хранимая запись не может иметь
     `published` дальше `now + 12 мин` (иначе «Expiration time is from
-    future», `LeaseSet.cpp:474-478`), поэтому блокировка публикации —
+    future», `LeaseSet.cpp:460-464`), поэтому блокировка публикации —
     до ~12 минут, повторяемая;
-  - **стирание**: свой LS2 с `published = 0xFFFF_FFFF` и `expires > 0`
-    заворачивает сумму (запись 48, `LeaseSet.cpp:338`), срок становится
-    1970, проверку «из будущего» это проходит (она отсекает только
-    дальнее будущее). `published` больше лежащего → вход в ветку, а
-    `IsPublic () && !IsExpired ()` ложно → `m_LeaseSets.erase (ident)`
-    (`NetDb.cpp:417-424`): чужая запись удаляется;
+  - **выбивание** (опыт 5): под ключом жертвы (публичный b32/ident)
+    шлётся **свой** LS2, подписанный A, с `published = now + 600`,
+    `expires = 60` и флагом `UNPUBLISHED_LEASESET`. `published` больше
+    лежащего, `IsPublic ()` ложно → `m_LeaseSets.erase (ident)`
+    (`NetDb.cpp:417-424`): запись жертвы исчезает. Заворот из записи 48
+    для этого **не нужен** — достаточно обычного LS2 в пределах
+    12-минутного окна. Если у жертвы `published` в будущем (до
+    `now + 12 мин`), тот же эффект даёт `published = 0xFFFF_FFFF`
+    (опыт 7) или смена store type. Жертва может перепубликовать, но
+    атаку можно повторять; у флудфилла запись каждый раз стирается;
+  - **подмена на LS1 — цепочка 49+51** (опыт 6): под ключ жертвы
+    кладётся `LeaseSet` (тип 1), подписанный A. `AddLeaseSet` видит,
+    что лежит не тип 1, уходит в `else` и **безусловно** заменяет LS2
+    на LS1 (`m_LeaseSets[ident] = leaseSet`, `NetDb.cpp:394`) — без
+    сравнения `published` и без сверки identity с ключом. Проверено:
+    сначала настоящий LS2 жертвы под её ключом, затем LS1 атакующего
+    под тем же ключом → `LeaseSet added: <key>`, lookup отдаёт
+    `DatabaseStore` типа 1 (788 байт) с identity A. Это уже не гонка по
+    времени, а детерминированная замена: тип 1 специально обходит
+    `AddLeaseSet2` и его проверки;
   - **границы ущерба**: клиент i2pd сверяет identity с ключом и на
     вставке (`Destination.cpp:495`), и на обновлении (`:449-450`),
     поэтому подмены содержимого (MITM) нет — только отказ в разрешении
     адреса (netDb отдаёт мусор/пусто, пока жертва не перепубликует).
     «Заблокировать публикацию с `published = 0xFFFF_FFFF`» (как было
     записано раньше) неверно: такой LS2 истёк (1970) и не хранится,
-    он только стирает; блокировка — это первый пункт.
+    он только стирает; блокировка — это первый пункт;
+  - **тип 5 — отдельная ловушка для фикса**: на флудфилле
+    `ReadFromBufferEncrypted (buf, len, nullptr, …)` не расшифровывает
+    Layer 2 и не заполняет `m_Identity`; `GetIdentHash ()` там вообще
+    не инициализирован. Store-ключ типа 5 — это hash blinded-ключа
+    (`BlindedPublicKey::GetStoreHash`), а не identity destination'а,
+    поэтому проверка «`ident == leaseSet->GetIdentHash ()`» для типа 5
+    не годится: нужен blinded-ключ из внешнего слоя.
+- Почему это веский повод чинить, а не «теоретический DoS»:
+  1. ключ — публичный b32/ident; подпись жертвы не нужна, атакующий
+     подписывает свой объект;
+  2. одно сообщение `DatabaseStore` на флудфилл, без туннеля, без
+     состояния и без ожидания: повторил — снова выбил;
+  3. жертва не может ни опубликовать (блокировка по `published` до
+     ~12 мин), ни удержать запись (её LS2 стирается или заменяется
+     снова); блокировка и выбивание комбинируются;
+  4. страдают все, кто ещё не закэшировал LS2: lookup получает not
+     found или чужой объект, новые соединения к destination'у
+     невозможны; кэш клиента помогает только до истечения его lease;
+  5. `AddLeaseSet` (тип 1) делает замену **безусловной** — это не
+     гонка, а детерминированный захват ключа;
+  6. netDb-контракт «ключ = hash/store hash объекта» нарушается на
+     самом сервере; клиенты вынуждены защищаться сами (`ident == key`
+     в i2pd — защита клиента, а не флудфилла), а сторонний клиент,
+     доверяющий ключу, получит чужой LS — для него это уже MITM.
 - Наш код: сверки нет (`src/lsdb.rs` принимает LS2 под ключом store, как
   i2pd); клиентский слой
   (`src/router_context.rs::handle_destination_database_store`) проверяет
   `ident == key` и такой объект отбрасывает — mirror `Destination.cpp:495`.
+  Детерминированные зеркала в `tests/lsdb.rs`:
+  `unpublished_lease_set2_is_rejected_and_removes_old` (стирание) и
+  `lease_set1_replaces_lease_set2` (замена LS2 на LS1).
 - Фикс в i2pd: не исправлено на `3.0.0-301-g38bf40e0`; POC снят на
-  `3.0.0-295-gc483ec40`.
+  `3.0.0-295-gc483ec40`. Минимально: в `AddLeaseSet`/`AddLeaseSet2`
+  сверять `ident` с identity/store-hash объекта (для типа 5 — с hash'ем
+  blinded-ключа), а `AddLeaseSet` не должен заменять LS2 на LS1.
 - Разбор/репро: `examples/uu-i2p-poc-i2pd-netdb-key-mismatch.rs` — POC на
   живом флудфилле (обязателен `UU_I2P_FLOODFILL=1`, store должен прийти
   напрямую, не из туннеля). Запуск:
@@ -2029,16 +2073,30 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
   `K` отдаёт его байты; (2) lookup по identity poison'а → «not found»;
   (3) victim под `K` с меньшим `published` → lookup `K` всё ещё poison;
   (4) контроль: victim под своим identity → «updated» и отдаётся;
-  (5) wrapped с `published = 0xFFFF_FFFF` под `K` → «Unpublished or
-  expired or future LeaseSet2 received: <K>», lookup `K` → not found.
-  Наблюдаемый лог:
+  (5) **настоящий victim LS2 под своим `B.ident`** → `Unpublished or
+  expired or future LeaseSet2 received: <B.ident>`, lookup `B.ident` →
+  not found; (6) **цепочка 49+51**: настоящий LS2 под `C.ident`, затем
+  LS1 от A под `C.ident` → `LeaseSet added: <C.ident>`, lookup `C.ident`
+  отдаёт `DatabaseStore` типа `LeaseSet` (788 байт); (7) wrapped с
+  `published = 0xFFFF_FFFF` под `K` → «Unpublished or expired or future
+  LeaseSet2 received: <K>», lookup `K` → not found.
+
+  Наблюдаемый лог (прогон 2026-12-14, `@747`, бинарник
+  `3.0.0-295-gc483ec40`):
 
   ```text
-  @747/debug - NetDb: Store request: LeaseSet2 of type 3 for t2menq...
-  @747/info  - NetDb: LeaseSet2 updated: t2menq...               <-- poison, K != identity
-  @747/debug - NetDb: Requested LeaseSet <A.ident> not found
-  @747/info  - NetDb: LeaseSet2 updated: x6c6we...               <-- контроль victim
-  @747/warn  - NetDb: Unpublished or expired or future LeaseSet2 received: t2menq...
+  @747/debug - NetDb: Store request: LeaseSet2 of type 3 for <K base32>
+  @747/info  - NetDb: LeaseSet2 updated: <K base32>              <-- poison, K != identity
+  @747/debug - NetDb: Requested LeaseSet not found for <A.ident base32>
+  @747/info  - NetDb: LeaseSet2 updated: <B.ident base32>        <-- опыт 4: victim под своим ключом
+  @747/debug - NetDb: Store request: LeaseSet2 of type 3 for <B.ident base32>
+  @747/warn  - NetDb: Unpublished or expired or future LeaseSet2 received: <B.ident base32>  <-- опыт 5
+  @747/debug - NetDb: Requested LeaseSet not found for <B.ident base32>
+  @747/info  - NetDb: LeaseSet2 updated: <C.ident base32>        <-- опыт 6: victim2 LS2
+  @747/debug - NetDb: Store request: LeaseSet for <C.ident base32>
+  @747/info  - NetDb: LeaseSet added: <C.ident base32>           <-- опыт 6: LS1 от A
+  @747/debug - NetDb: DatabaseLookup for <C.ident base64> received flags=4
+  @747/debug - NetDb: Requested LeaseSet <C.ident base64> found  <-- lookup отдал LS1
   ```
 
 ## 50. EncryptedLeaseSet2: не проверяет длину ciphertext'а и игнорирует флаги внешнего слоя (категория: логика / netDb poisoning — наблюдение)
@@ -2094,7 +2152,12 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
 - Наш код: `Lsdb::is_newer_than` повторяет поведение, тест
   `lease_set1_replaces_lease_set2` (`tests/lsdb.rs`).
 - Фикс в i2pd: не исправлено на `3.0.0-301-g38bf40e0`.
-- Разбор/репро: чтение кода + тест; живой стенд не поднимали.
+- Разбор/репро: чтение кода + тест; на живом стенде подтверждено
+  опытом 6 POC'а записи 49
+  (`examples/uu-i2p-poc-i2pd-netdb-key-mismatch.rs`): настоящий LS2
+  жертвы под её ключом, затем LS1 атакующего под тем же ключом →
+  `NetDb: LeaseSet added: <key>`, а `DatabaseLookup` отдаёт
+  `DatabaseStore` типа 1 (788 байт) с чужим identity.
 
 ## 52. EncryptedLeaseSet2 принимает любой Verifier, а не только blindable-тип (категория: логика / спека — наблюдение)
 
