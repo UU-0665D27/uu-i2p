@@ -167,6 +167,44 @@ mod tests {
 
     // ---- parse ---------------------------------------------------------
 
+    /// LS2 с заданными `published`/`expires`: builder собирает и подписывает,
+    /// `from_buffer` проверяет только разбор (подпись сверяется отдельно
+    /// в `verify`), поэтому байт достаточно.
+    fn ls2_with_timestamps(published: u32, expires: u16) -> Vec<u8> {
+        let keys = I2PPrivateKeys::generate_default().unwrap();
+        LeaseSet2::builder()
+            .published_timestamp(published)
+            .expires(expires)
+            .add_lease(lease(0x11))
+            .build(&keys)
+            .unwrap()
+            .to_buffer()
+            .unwrap()
+    }
+
+    #[test]
+    fn parse_published_plus_expires_at_u32_max() {
+        // Граница: сумма ровно `u32::MAX` ещё влезает в 32-битный
+        // беззнаковый тип, заворот начинается со следующего значения.
+        let buf = ls2_with_timestamps(u32::MAX - 3600, 3600);
+        let ls = LeaseSet2::from_buffer(&buf, 1_700_000_000).unwrap();
+        assert_eq!(ls.expiration_time_ms(), u64::from(u32::MAX) * 1000);
+    }
+
+    #[test]
+    fn parse_published_plus_expires_overflow_is_numeric_range() {
+        // i2pd `LeaseSet.cpp:338`: `(published + expires) * 1000LL`
+        // считается в 32-битном беззнаковом типе и заворачивается по
+        // модулю 2^32 (`0xFFFFFFFF + 0xFFFF` → `0xFFFE`, срок 1970).
+        // Мы заворот не повторяем, а поднимаем `NumericRange`
+        // (`AGENTS.md`, «Числовые конверсии»).
+        let buf = ls2_with_timestamps(u32::MAX, u16::MAX);
+        assert!(matches!(
+            LeaseSet2::from_buffer(&buf, 1_700_000_000),
+            Err(I2PError::NumericRange { .. })
+        ));
+    }
+
     #[test]
     fn parse_minimal() {
         let buf = basic_ls2(&[lease(0x11)]);

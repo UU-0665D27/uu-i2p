@@ -33,7 +33,10 @@
 //! - `AddLeaseSet` (тип 1): обновляем, только если в хранилище не
 //!   `LeaseSet2`, и по времени истечения (`NetDb.cpp:363-397`);
 //! - срок жизни `LeaseSet` (тип 1) — максимум `end_date` его lease'ов
-//!   (`LeaseSet.cpp:168`); у `LeaseSet2` — `(published + expires) * 1000`.
+//!   (`LeaseSet.cpp:168`); у `LeaseSet2` — `(published + expires) * 1000`,
+//!   причём сумма проверяется на влезание в `u32`: в i2pd она
+//!   заворачивается по модулю 2^32 (`LeaseSet.cpp:338`, запись 48 в
+//!   `notes/i2pd-bugs.md`), у нас — `I2PError::NumericRange`.
 //!
 //! # Чего нет
 //!

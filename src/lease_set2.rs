@@ -52,6 +52,7 @@ use crate::endian::{read_u16_be, read_u32_be};
 use crate::error::{I2PError, Result};
 use crate::identity::IdentityEx;
 use crate::lease::{LEASE2_SIZE, Lease, MAX_NUM_LEASES};
+use crate::numeric::narrow;
 use crate::offline_signature::{TransientVerifier, parse_offline_signature};
 use crate::private_keys::I2PPrivateKeys;
 use crate::router_info::param;
@@ -118,6 +119,9 @@ impl LeaseSet2 {
     /// # Errors
     ///
     /// - [`Error::InvalidLength`] — буфер короче ожидаемого;
+    /// - [`Error::NumericRange`] — `published + expires` не влезает в
+    ///   `u32` (в i2pd `LeaseSet.cpp:338` эта сумма заворачивается по
+    ///   модулю 2^32, теряя значение);
     /// - [`Error::Malformed`] — `num_leases` вне `1..=16`, или
     ///   `properties` не парсятся;
     /// - [`Error::Malformed`] — offline-подпись просрочена, не
@@ -153,6 +157,20 @@ impl LeaseSet2 {
 
         let (published_timestamp, expires, flags, consumed) = parse_ls2_header(&buf[offset..])?;
         offset += consumed;
+
+        // i2pd `LeaseSet.cpp:338`:
+        // `SetExpirationTime ((m_PublishedTimestamp + expires)*1000LL)`.
+        // `uint16_t` повышается до `int` и затем приводится к
+        // `unsigned int`, поэтому сумма считается в 32-битном беззнаковом
+        // типе и заворачивается по модулю 2^32, теряя значение
+        // (`published + expires >= 2^32`). Такой заворот в Rust не
+        // повторяем: поднимаем `NumericRange` до вызывающего/фаззера
+        // (`AGENTS.md`, «Числовые конверсии»), потому что это ровно тот
+        // вход, на котором i2pd усекает срок.
+        narrow::<u32, _>(
+            "leaseset2: published + expires",
+            u64::from(published_timestamp) + u64::from(expires),
+        )?;
 
         // i2pd `ProcessOfflineSignature` (`LeaseSet.cpp:343-348`):
         // просроченная/битая offline-подпись делает LS2 невалидным.
@@ -379,6 +397,13 @@ impl LeaseSet2 {
     }
 
     /// Абсолютное время истечения в миллисекундах.
+    ///
+    /// i2pd считает `(published + expires) * 1000` (`LeaseSet.cpp:338`).
+    /// У разобранного `LeaseSet2` сумма уже проверена [`Self::from_buffer`]
+    /// на влезание в `u32`, поэтому честный `u64`-расчёт здесь совпадает
+    /// с i2pd; заворачивающийся вход до этого объекта не доходит
+    /// (`NumericRange`). Builder может собрать такой LS2 для тестов и
+    /// POC — у него срок считается по тем же правилам, без заворота.
     #[must_use]
     pub const fn expiration_time_ms(&self) -> u64 {
         (self.published_timestamp as u64 + self.expires as u64) * 1000

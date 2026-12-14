@@ -1859,36 +1859,159 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
   равен `I2NP_MESSAGE_EXPIRATION_TIMEOUT` = 8000 мс, размерная проверка
   повторяет `len + size < I2NP_MAX_MESSAGE_SIZE`.
 
-## 48. `LeaseSet2`: `(published + expires) * 1000LL` переполняет `int` (категория: UB / числовая конверсия)
+## 48. `LeaseSet2`: `(published + expires) * 1000LL` заворачивается по модулю 2^32 (категория: числовая конверсия / потеря значения)
 
-- Файл: `libi2pd/LeaseSet.cpp`, `LeaseSet2::ReadFromBuffer`
-  (`:337`), плюс такой же расчёт в `LeaseSet2::Update` (`:306-312`).
-- Что не так: `SetExpirationTime ((m_PublishedTimestamp + expires)*1000LL)`.
-  `m_PublishedTimestamp` — `uint32_t`, `expires` — `uint16_t`, оба
-  повышаются до `int` (32-битный знаковый), и сумма выполняется **до**
-  умножения на `1000LL`. При `published + expires >= 2^31` это знаковое
-  переполнение: формально UB, на практике сумма уходит в отрицательное
-  `int`, и после умножения на `long long` `m_ExpirationTime` становится
-  отрицательным (то есть «истёк»).
-- Триггер: `LeaseSet2` в `DatabaseStore` с `published timestamp >=
-  0x8000_0000` (например, специально сформированный LS2 от пира или
-  фаззер). Проверка `offset + 8 > len` такие значения не отсекает.
-- Последствие: в ASan/UBSan-сборке (`i2pd_asan_ubsan_*`) — отчёт
-  `signed integer overflow`; в обычной — `m_ExpirationTime` отрицателен,
-  такой LS2 считается просроченным и не сохраняется, хотя сама запись
-  формально валидна. Для честных LS2 (`published` ≈ текущее время)
-  недостижимо.
-- Наш код: `LeaseSet2::expiration_time_ms` считает
-  `(u64::from(published) + u64::from(expires)) * 1000`, то есть без
-  переполнения. Повторять UB не нужно (`AGENTS.md`, правило о числовых
-  конверсиях: у нас значение остаётся в диапазоне, ошибку не поднимаем,
-  потому что усечения/знаковости в i2pd здесь формально нет — только UB).
-  Записано как наблюдение.
+- Файл: `libi2pd/LeaseSet.cpp`, `LeaseSet2::ReadFromBuffer` (`:338`) и
+  тот же расчёт в `LeaseSet2::ReadFromBufferEncrypted` (`:514`), то есть
+  достижимо и через обычный LS2 (store type 3), и через encrypted LS2
+  (store type 5; `NetDb.cpp:405` вызывает конструктор с `key == nullptr`).
+- Что не так:
+
+  ```cpp
+  m_PublishedTimestamp = bufbe32toh (buf + offset); offset += 4;  // seconds
+  uint16_t expires = bufbe16toh (buf + offset); offset += 2;      // seconds
+  SetExpirationTime ((m_PublishedTimestamp + expires)*1000LL);     // :338
+  ```
+
+  `uint16_t` повышается до `int`, а затем приводится к `unsigned int`
+  (обычные арифметические преобразования: `int` не вмещает весь диапазон
+  `uint32_t`), поэтому сумма считается в 32-битном **беззнаковом** типе и
+  заворачивается по модулю 2^32. Это не UB стандарта C++ (поэтому
+  `-fsanitize=signed-integer-overflow` молчит), но `uu_build.au.sh`
+  собирает i2pd с `-fsanitize=unsigned-integer-overflow`, и такой вход
+  даёт `runtime error`. К `1000LL` уходит уже завернувшаяся сумма:
+  `m_ExpirationTime` (`uint64_t`) получает маленькое значение.
+- Триггер: `DatabaseStore` (store type 3 или 5) с валидно подписанным
+  LS2, у которого `published + expires >= 2^32`. Например
+  `published = 0xFFFF_FFFF`, `expires = 0xFFFF`: сумма `0xFFFE`,
+  `m_ExpirationTime = 65_534_000` мс — 2 января 1970.
+- Последствие:
+  - `LeaseSet2::IsExpired` (`LeaseSet.cpp:246-251`) сравнивает срок с
+    текущим временем, поэтому LS2 считается просроченным:
+    `NetDb::AddLeaseSet2` (`NetDb.cpp:405-428`) пишет «Unpublished or
+    expired or future LeaseSet2 received» и **удаляет** запись по этому
+    ключу (`m_LeaseSets.erase (ident)`), если присланный `published`
+    больше сохранённого или store type отличается. Такой LS2 не только
+    не сохраняется — он вытесняет уже лежащий в netDb LS2 с тем же
+    ключом.
+  - Проверки в том же `ReadFromBuffer` считают без заворота и такой вход
+    не отсекают: `GetExpirationTime() > ts + 12*60*1000` — ложь
+    (завернувшийся срок в 1970), `ts > m_PublishedTimestamp*1000LL +
+    12*60*1000` — ложь (`published` в 2106). «Срок» и проверка
+    «published из будущего» живут в разных системах счисления.
+  - Для честных LS2 (`published` ≈ сейчас, `expires` ≤ часа) недостижимо.
+- Наш код: `LeaseSet2::from_buffer` проверяет сумму
+  `u64::from(published) + u64::from(expires)` через `numeric::narrow` и
+  возвращает `I2PError::NumericRange` — заворот не повторяется, ошибка
+  поднимается до вызывающего/фаззера (`AGENTS.md`, «Числовые
+  конверсии»). У принятого LS2 сумма всегда влезает в `u32`, поэтому
+  `expiration_time_ms` совпадает с i2pd. Граница и переполнение покрыты
+  `tests/lease_set2.rs` (`parse_published_plus_expires_*`), инвариант
+  «принятый LS2 не заворачивается» — в `fuzz/fuzz_targets/LeaseSet2.rs`.
 - Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
-- Разбор/репро: наш фаззер `fuzz/fuzz_targets/LeaseSet2.rs` подаёт
-  произвольный `published`; поведение `expiration_time_ms` покрыто
-  `tests/lease_set2.rs`.
+- Разбор/репро: `examples/uu-i2p-poc-i2pd-lease-set2-timestamp-wrap.rs`.
+  Стенд обязан быть флудфиллом (`NetDb.cpp:879-884`), а `DatabaseStore`
+  должен прийти **напрямую**, не из туннеля: LS-store с
+  `msg->from != nullptr` i2pd молча пропускает (`NetDb.cpp:885`), прямой
+  I2NP по SSU2 приходит с `from == nullptr`. Запуск:
 
+  ```sh
+  UU_I2P_FLOODFILL=1 ./run-ssu2.sh 2>&1 | tee /tmp/opencode/i2pd-ssu2.log
+  UU_I2P_LIVE_RI=~/.local/opt/i2pd-uu/datadir/router.info \
+  UU_I2P_LIVE_SSU2=127.0.0.1:12345 \
+      cargo run --example uu-i2p-poc-i2pd-lease-set2-timestamp-wrap
+  ```
+
+  Наблюдаемое (i2pd `3.0.0-295-gc483ec40`, `i2pd_build_asan_ubsan_*`):
+  завернувшийся LS2 отвергнут, контрольный с теми же ключами и
+  нормальными `published`/`expires` сохранён и отдан на lookup. UBSan
+  печатает отчёт один раз на адрес исходника за процесс, поэтому при
+  повторном прогоне на том же стенде строки `runtime error` уже нет —
+  для чистого отчёта стенд перезапускают.
+
+  ```text
+  @245/debug - NetDb: Store request: LeaseSet2 of type 3 for xg2u7wusdtcowtbjsmwbgj577d6paqiwiloitepofryvnd5yabxq
+  <отчёт UBSan, ниже>
+  @245/warn  - NetDb: Unpublished or expired or future LeaseSet2 received: xg2u7wusdtcowtbjsmwbgj577d6paqiwiloitepofryvnd5yabxq
+  @245/debug - NetDb: Requested LeaseSet not found for xg2u7wusdtcowtbjsmwbgj577d6paqiwiloitepofryvnd5yabxq
+  @245/info  - NetDb: LeaseSet2 updated: xg2u7wusdtcowtbjsmwbgj577d6paqiwiloitepofryvnd5yabxq   <-- контрольный
+  @245/debug - NetDb: Requested LeaseSet <key> found                                                  <-- контрольный lookup
+  ```
+
+```
+libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 4294967295 + 65535 cannot be represented in type 'uint32_t' (aka 'unsigned int')
+    #0 0x561963cd146c in i2p::data::LeaseSet2::ReadFromBuffer(unsigned char const*, unsigned long, std::shared_ptr<i2p::data::LocalDestination>, bool, bool) /home/u_uu/Documents/o/code/c/I2PD/libi2pd/LeaseSet.cpp:338:44
+    #1 0x561963ccc89a in i2p::data::LeaseSet2::LeaseSet2(unsigned char, unsigned char const*, unsigned long, bool, std::shared_ptr<i2p::data::LocalDestination>, unsigned short) /home/u_uu/Documents/o/code/c/I2PD/libi2pd/LeaseSet.cpp:295:4
+    #2 0x561963d5e74b in void std::_Construct<i2p::data::LeaseSet2, unsigned char&, unsigned char const*&, int&, bool>(i2p::data::LeaseSet2*, unsigned char&, unsigned char const*&, int&, bool&&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_construct.h:133:38
+    #3 0x561963d5e63d in void std::allocator_traits<std::allocator<void>>::construct<i2p::data::LeaseSet2, unsigned char&, unsigned char const*&, int&, bool>(std::allocator<void>&, i2p::data::LeaseSet2*, unsigned char&, unsigned char const*&, int&, bool&&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/alloc_traits.h:845:4
+    #4 0x561963d5e63d in std::_Sp_counted_ptr_inplace<i2p::data::LeaseSet2, std::allocator<void>, (__gnu_cxx::_Lock_policy)2>::_Sp_counted_ptr_inplace<unsigned char&, unsigned char const*&, int&, bool>(std::allocator<void>, unsigned char&, unsigned char const*&, int&, bool&&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/shared_ptr_base.h:671:4
+    #5 0x561963d5e4c6 in std::__shared_count<(__gnu_cxx::_Lock_policy)2>::__shared_count<i2p::data::LeaseSet2, std::allocator<void>, unsigned char&, unsigned char const*&, int&, bool>(i2p::data::LeaseSet2*&, std::_Sp_alloc_shared_tag<std::allocator<void>>, unsigned char&, unsigned char const*&, int&, bool&&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/shared_ptr_base.h:1038:6
+    #6 0x561963d5e3e9 in std::__shared_ptr<i2p::data::LeaseSet2, (__gnu_cxx::_Lock_policy)2>::__shared_ptr<std::allocator<void>, unsigned char&, unsigned char const*&, int&, bool>(std::_Sp_alloc_shared_tag<std::allocator<void>>, unsigned char&, unsigned char const*&, int&, bool&&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/shared_ptr_base.h:1813:14
+    #7 0x561963d5e361 in std::shared_ptr<i2p::data::LeaseSet2>::shared_ptr<std::allocator<void>, unsigned char&, unsigned char const*&, int&, bool>(std::_Sp_alloc_shared_tag<std::allocator<void>>, unsigned char&, unsigned char const*&, int&, bool&&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/shared_ptr.h:463:4
+    #8 0x561963d48390 in std::shared_ptr<i2p::data::LeaseSet2> std::make_shared<i2p::data::LeaseSet2, unsigned char&, unsigned char const*&, int&, bool>(unsigned char&, unsigned char const*&, int&, bool&&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/shared_ptr.h:1065:14
+    #9 0x561963d1b3e7 in i2p::data::NetDb::AddLeaseSet2(i2p::data::Tag<32ul> const&, unsigned char const*, int, unsigned char) /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp:405:19
+    #10 0x561963d100a5 in i2p::data::NetDb::HandleDatabaseStoreMsg(std::shared_ptr<i2p::I2NPMessage const>) /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp:898:16
+    #11 0x561963d0cda5 in i2p::data::NetDb::Run() /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp:150:9
+    #12 0x561963d5c6d1 in void std::__invoke_impl<void, void (i2p::data::NetDb::*&)(), i2p::data::NetDb*&>(std::__invoke_memfun_deref, void (i2p::data::NetDb::*&)(), i2p::data::NetDb*&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/invoke.h:76:14
+    #13 0x561963d5c61c in std::__invoke_result<void (i2p::data::NetDb::*&)(), i2p::data::NetDb*&>::type std::__invoke<void (i2p::data::NetDb::*&)(), i2p::data::NetDb*&>(void (i2p::data::NetDb::*&)(), i2p::data::NetDb*&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/invoke.h:98:14
+    #14 0x561963d5c5d9 in void std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>::__call<void, 0ul>(std::tuple<>&&, std::_Index_tuple<0ul>) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/functional:541:11
+    #15 0x561963d5c572 in void std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>::operator()<void>() /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/functional:685:17
+    #16 0x561963d5c534 in void std::__invoke_impl<void, std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>>(std::__invoke_other, std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>&&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/invoke.h:63:14
+    #17 0x561963d5c4f4 in std::__invoke_result<std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>>::type std::__invoke<std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>>(std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>&&) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/invoke.h:98:14
+    #18 0x561963d5c4cc in void std::thread::_Invoker<std::tuple<std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>>>::_M_invoke<0ul>(std::_Index_tuple<0ul>) /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/std_thread.h:303:13
+    #19 0x561963d5c4a4 in std::thread::_Invoker<std::tuple<std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>>>::operator()() /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/std_thread.h:310:11
+    #20 0x561963d5c368 in std::thread::_State_impl<std::thread::_Invoker<std::tuple<std::_Bind<void (i2p::data::NetDb::* (i2p::data::NetDb*))()>>>>::_M_run() /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/std_thread.h:255:13
+    #21 0x7f729f2ea858 in execute_native_thread_routine /usr/src/debug/gcc/gcc-build/x86_64-pc-linux-gnu/libstdc++-v3/src/c++11/../../../../../gcc/libstdc++-v3/src/c++11/thread.cc:105:18
+    #22 0x561963891366 in asan_thread_start(void*) (/home/u_uu/Documents/o/code/c/I2PD/i2pd_build_asan_ubsan_3.0.0-295-gc483ec40+0x2002366) (BuildId: ba083dc75071f8e337e71d1c75818cabf774ea58)
+    #23 0x7f729ee98041 in start_thread /usr/src/debug/glibc/glibc/nptl/pthread_create.c:454:8
+    #24 0x7f729ef20b2b in __GI___clone3 /usr/src/debug/glibc/glibc/misc/../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+```
+
+## 49. Floodfill не сверяет ключ `DatabaseStore` с identity `LeaseSet2` (категория: логика / netDb poisoning — наблюдение)
+
+- Файл: `libi2pd/NetDb.cpp`, `HandleDatabaseStoreMsg` → `AddLeaseSet2`
+  (`:885-900`, `:401-428`); так же у типа 1 — `AddLeaseSet` (`:362-398`).
+- Что не так: ключ store (`IdentHash ident (buf)`, первые 32 байта
+  `DatabaseStore`) передаётся в `AddLeaseSet2` и становится ключом
+  `m_LeaseSets`, но нигде не сверяется с identity самого LS2:
+  `LeaseSet2` разбирает identity из тела и `ident` не получает, а
+  `AddLeaseSet2` не сравнивает `leaseSet->GetIdentHash ()` с `ident`.
+- Триггер: прямой `DatabaseStore` (флудфилл, `msg->from == nullptr`) с
+  LS2, подписанным **своим** identity, но с чужим ключом store. Подпись
+  валидна (её проверяет сам LS2 по встроенной identity), ключ — любой.
+  Для типа 5 ключ destination'а не нужен вовсе: `ReadFromBufferEncrypted`
+  берёт blinded-ключ из самого буфера.
+- Последствие:
+  - запись ложится в netDb под чужим ключом и отдаётся на
+    `DatabaseLookup` этого ключа (`NetDb.cpp:1036-1046`), то есть мусор в
+    кэше;
+  - при `published` больше сохранённого (или другом store type) чужой
+    LS2 заменяется или удаляется без всякой авторизации по ключу
+    (`AddLeaseSet2`, ветка `IsExpired() → m_LeaseSets.erase (ident)`,
+    `NetDb.cpp:419-424`);
+  - отравой с `published = 0xFFFF_FFFF` можно заблокировать публикацию
+    настоящего LS2: его `published` всегда меньше, поэтому условие
+    обновления (`:409-410`) не выполняется и запись не заменяется.
+- Наш код: сверки нет (`src/lsdb.rs` принимает LS2 под ключом store, как
+  i2pd).
+- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
+- Разбор/репро: POC'ом не воспроизводили, путь проверен чтением кода.
+  Отдельная итерация: LS2 под случайным ключом + `DatabaseLookup` этого
+  ключа; затем `published = 0xFFFF_FFFF` под ключом настоящего LS2 и
+  повторная публикация нормального LS2.
+
+## Шаблон новой записи
+
+```markdown
+## N. Краткое имя (категория: crash / DoS / OOB / логика)
+
+- Файл: `...`, функция.
+- Что не так: ...
+- Триггер: ...
+- Последствие: ...
+- Фикс в i2pd: `хеш` или «не исправлено на `7ab983ac`».
+- Разбор/репро: ссылка.
+```
 ## Шаблон новой записи
 
 ```markdown

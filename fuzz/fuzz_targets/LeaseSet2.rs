@@ -34,9 +34,32 @@ fuzz_target!(|data: &[u8]| {
 
     // Разбор `LeaseSet2` (type 3) из произвольных байт. Паники,
     // выходы за границы и бесконечные циклы здесь — баги парсера.
+    //
+    // `NumericRange` на разборе — это записанная находка (запись 48 в
+    // `notes/i2pd-bugs.md`): i2pd на `LeaseSet.cpp:338` заворачивает
+    // `published + expires` по модулю 2^32, а наш парсер такой вход
+    // отвергает по правилу AGENTS.md. Инвариант «принятый LS2 не
+    // заворачивается» проверяется ниже на успешном разборе.
     let Ok(lease_set) = LeaseSet2::from_buffer(data, now_s) else {
         return;
     };
+
+    // Сумма из `LeaseSet.cpp:338` влезает в 32-битный беззнаковый тип:
+    // иначе `from_buffer` вернул бы `NumericRange`.
+    assert!(
+        u64::from(lease_set.published_timestamp()) + u64::from(lease_set.expires())
+            <= u64::from(u32::MAX),
+        "LeaseSet2: принят LS2, у которого published + expires заворачивается в u32"
+    );
+
+    // i2pd сравнивает `published` из будущего по честному умножению
+    // (`m_PublishedTimestamp*1000LL`), поэтому у принятого LS2 срок,
+    // посчитанный из полей, обязан совпадать с `expiration_time_ms`.
+    assert_eq!(
+        (u64::from(lease_set.published_timestamp()) + u64::from(lease_set.expires())) * 1000,
+        lease_set.expiration_time_ms(),
+        "LeaseSet2: expiration_time_ms расходится с (published + expires) * 1000"
+    );
 
     // Флаг и transient-ключ ставятся вместе: разбор без флага не может
     // оставить ключ, а с флагом — не может его потерять.
