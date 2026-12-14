@@ -1924,7 +1924,9 @@ exists`, затем `Streaming: Process seqn=2, flags=2` и ASan-трейс.
 
   Наблюдаемое (i2pd `3.0.0-295-gc483ec40`, `i2pd_build_asan_ubsan_*`):
   завернувшийся LS2 отвергнут, контрольный с теми же ключами и
-  нормальными `published`/`expires` сохранён и отдан на lookup. UBSan
+  нормальными `published`/`expires` сохранён и отдан на lookup. Стирание
+  чужой записи этим же входом (другой store-ключ) подтверждено POC'ом
+  записи 49 (`uu-i2p-poc-i2pd-netdb-key-mismatch`, опыт 5). UBSan
   печатает отчёт один раз на адрес исходника за процесс, поэтому при
   повторном прогоне на том же стенде строки `runtime error` уже нет —
   для чистого отчёта стенд перезапускают.
@@ -1967,38 +1969,77 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
     #24 0x7f729ef20b2b in __GI___clone3 /usr/src/debug/glibc/glibc/misc/../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
 ```
 
-## 49. Floodfill не сверяет ключ `DatabaseStore` с identity `LeaseSet2` (категория: логика / netDb poisoning — наблюдение)
+## 49. Floodfill не сверяет ключ `DatabaseStore` с identity `LeaseSet2` (категория: логика / netDb poisoning)
 
 - Файл: `libi2pd/NetDb.cpp`, `HandleDatabaseStoreMsg` → `AddLeaseSet2`
-  (`:885-900`, `:401-428`); так же у типа 1 — `AddLeaseSet` (`:362-398`).
+  (`:885-900`, `:401-431`); так же у типа 1 — `AddLeaseSet` (`:362-398`).
 - Что не так: ключ store (`IdentHash ident (buf)`, первые 32 байта
-  `DatabaseStore`) передаётся в `AddLeaseSet2` и становится ключом
+  `DatabaseStore`, `:421`) передаётся в `AddLeaseSet2` и становится ключом
   `m_LeaseSets`, но нигде не сверяется с identity самого LS2:
   `LeaseSet2` разбирает identity из тела и `ident` не получает, а
-  `AddLeaseSet2` не сравнивает `leaseSet->GetIdentHash ()` с `ident`.
+  `AddLeaseSet2` не сравнивает `leaseSet->GetIdentHash ()`
+  (`LeaseSet.h:237`) с `ident`. Подпись при этом проверяется по identity
+  **из тела** (`LeaseSet.cpp:368-369`, `:383-395`), то есть атакующему
+  достаточно подписать **свой** LS2 своим ключом и выбрать чужой
+  store-ключ. Возражение «чужой LS2 нельзя подписать» верно только про
+  содержимое; ключ netDb — отдельное, неаутентифицированное поле.
 - Триггер: прямой `DatabaseStore` (флудфилл, `msg->from == nullptr`) с
-  LS2, подписанным **своим** identity, но с чужим ключом store. Подпись
-  валидна (её проверяет сам LS2 по встроенной identity), ключ — любой.
-  Для типа 5 ключ destination'а не нужен вовсе: `ReadFromBufferEncrypted`
-  берёт blinded-ключ из самого буфера.
-- Последствие:
-  - запись ложится в netDb под чужим ключом и отдаётся на
-    `DatabaseLookup` этого ключа (`NetDb.cpp:1036-1046`), то есть мусор в
-    кэше;
-  - при `published` больше сохранённого (или другом store type) чужой
-    LS2 заменяется или удаляется без всякой авторизации по ключу
-    (`AddLeaseSet2`, ветка `IsExpired() → m_LeaseSets.erase (ident)`,
-    `NetDb.cpp:419-424`);
-  - отравой с `published = 0xFFFF_FFFF` можно заблокировать публикацию
-    настоящего LS2: его `published` всегда меньше, поэтому условие
-    обновления (`:409-410`) не выполняется и запись не заменяется.
+  валидным LS2 от своего identity под чужим ключом store. Для типа 5
+  ключ destination'а не нужен вовсе: `ReadFromBufferEncrypted` берёт
+  blinded-ключ из самого буфера.
+- Последствие (все три ветки проверены POC'ом):
+  - **занятие ключа**: LS2 атакующего ложится под ключ жертвы и
+    отдаётся на `DatabaseLookup` этого ключа (`NetDb.cpp:1036-1046`).
+    Настоящий LS2 под тем же ключом не сохраняется, пока его `published`
+    не больше (`NetDb.cpp:409-411`). Хранимая запись не может иметь
+    `published` дальше `now + 12 мин` (иначе «Expiration time is from
+    future», `LeaseSet.cpp:474-478`), поэтому блокировка публикации —
+    до ~12 минут, повторяемая;
+  - **стирание**: свой LS2 с `published = 0xFFFF_FFFF` и `expires > 0`
+    заворачивает сумму (запись 48, `LeaseSet.cpp:338`), срок становится
+    1970, проверку «из будущего» это проходит (она отсекает только
+    дальнее будущее). `published` больше лежащего → вход в ветку, а
+    `IsPublic () && !IsExpired ()` ложно → `m_LeaseSets.erase (ident)`
+    (`NetDb.cpp:417-424`): чужая запись удаляется;
+  - **границы ущерба**: клиент i2pd сверяет identity с ключом и на
+    вставке (`Destination.cpp:495`), и на обновлении (`:449-450`),
+    поэтому подмены содержимого (MITM) нет — только отказ в разрешении
+    адреса (netDb отдаёт мусор/пусто, пока жертва не перепубликует).
+    «Заблокировать публикацию с `published = 0xFFFF_FFFF`» (как было
+    записано раньше) неверно: такой LS2 истёк (1970) и не хранится,
+    он только стирает; блокировка — это первый пункт.
 - Наш код: сверки нет (`src/lsdb.rs` принимает LS2 под ключом store, как
-  i2pd).
-- Фикс в i2pd: не исправлено на `3.0.0-295-gc483ec40`.
-- Разбор/репро: POC'ом не воспроизводили, путь проверен чтением кода.
-  Отдельная итерация: LS2 под случайным ключом + `DatabaseLookup` этого
-  ключа; затем `published = 0xFFFF_FFFF` под ключом настоящего LS2 и
-  повторная публикация нормального LS2.
+  i2pd); клиентский слой
+  (`src/router_context.rs::handle_destination_database_store`) проверяет
+  `ident == key` и такой объект отбрасывает — mirror `Destination.cpp:495`.
+- Фикс в i2pd: не исправлено на `3.0.0-301-g38bf40e0`; POC снят на
+  `3.0.0-295-gc483ec40`.
+- Разбор/репро: `examples/uu-i2p-poc-i2pd-netdb-key-mismatch.rs` — POC на
+  живом флудфилле (обязателен `UU_I2P_FLOODFILL=1`, store должен прийти
+  напрямую, не из туннеля). Запуск:
+
+  ```sh
+  UU_I2P_FLOODFILL=1 ./run-ssu2.sh 2>&1 | tee /tmp/opencode/i2pd-ssu2.log
+  UU_I2P_LIVE_RI=~/.local/opt/i2pd-uu/datadir/router.info \
+  UU_I2P_LIVE_SSU2=127.0.0.1:12345 \
+      cargo run --example uu-i2p-poc-i2pd-netdb-key-mismatch
+  ```
+
+  Опыты: (1) poison под чужим `K` → `LeaseSet2 updated: <K>`, lookup
+  `K` отдаёт его байты; (2) lookup по identity poison'а → «not found»;
+  (3) victim под `K` с меньшим `published` → lookup `K` всё ещё poison;
+  (4) контроль: victim под своим identity → «updated» и отдаётся;
+  (5) wrapped с `published = 0xFFFF_FFFF` под `K` → «Unpublished or
+  expired or future LeaseSet2 received: <K>», lookup `K` → not found.
+  Наблюдаемый лог:
+
+  ```text
+  @747/debug - NetDb: Store request: LeaseSet2 of type 3 for t2menq...
+  @747/info  - NetDb: LeaseSet2 updated: t2menq...               <-- poison, K != identity
+  @747/debug - NetDb: Requested LeaseSet <A.ident> not found
+  @747/info  - NetDb: LeaseSet2 updated: x6c6we...               <-- контроль victim
+  @747/warn  - NetDb: Unpublished or expired or future LeaseSet2 received: t2menq...
+  ```
 
 ## 50. EncryptedLeaseSet2: не проверяет длину ciphertext'а и игнорирует флаги внешнего слоя (категория: логика / netDb poisoning — наблюдение)
 

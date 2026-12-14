@@ -4106,3 +4106,50 @@ grep -n "ReadFromBufferEncrypted" -A140 /home/u_uu/Documents/o/code/c/I2PD/libi2
 grep -rn "requested_blinded\|handle_destination_database_store\|RemoteLeaseSet" -B4 -A10 src/lease_set_requests.rs src/router_context.rs
 grep -rn "BlindedPublicKey\|blinded" -B3 -A8 src/*.rs | head -60
 ```
+
+# Итерация 2026-12-14 (59): POC записи 49 — ключ `DatabaseStore` не связан с identity `LeaseSet2`
+
+## Статус
+
+Сделано: `examples/uu-i2p-poc-i2pd-netdb-key-mismatch.rs`, прогон на живом
+флудфилле i2pd `3.0.0-295-gc483ec40`; запись 49 в `notes/i2pd-bugs.md`
+обновлена (репро + исправлена формулировка про блокировку).
+
+## Зачем
+
+На вопрос из #dev «как можно вытеснить чужой LS2, если его подпись не
+пройдёт»: подпись ставится **своим** identity (i2pd проверяет её по
+identity из тела, `LeaseSet.cpp:368-369`), а ключ netDb — отдельное поле
+`DatabaseStore` (`NetDb.cpp:421`), которое `AddLeaseSet2` не сверяет с
+`leaseSet->GetIdentHash ()`.
+
+## Что показал POC (5 опытов, все на живом стенде)
+
+1. LS2 poison (свой ключ A) под чужим store-ключом `K`: `LeaseSet2
+   updated: <K>`, `DatabaseLookup K` отдаёт его байты.
+2. Lookup по `A.ident` — not found: индекс только по store-ключу.
+3. `victim` (ключи B, `published = now`) под `K`: poison с `published =
+   now + 600` не заменяется — настоящий LS2 не публикуется (до ~12 мин,
+   дальше «Expiration time is from future» не пускает, `LeaseSet.cpp:474-478`).
+4. Контроль: `victim` под своим `B.ident` — сохраняется и отдаётся.
+5. `published = 0xFFFF_FFFF`, `expires = 0xFFFF` (заворот, запись 48) под
+   `K`: `Unpublished or expired or future` → `m_LeaseSets.erase (ident)`,
+   lookup `K` пуст. Чужая запись стёрта без подписи её ключом.
+
+Клиенты i2pd такой объект отвергают (`Destination.cpp:495`, `:449-450`),
+поэтому это DoS разрешения адреса, а не MITM. Наш клиентский слой
+(`router_context::handle_destination_database_store`) ведёт себя так же.
+
+## Проверки
+
+- `cargo build/clippy --example uu-i2p-poc-i2pd-netdb-key-mismatch` — чисто;
+- `cargo fmt --check` — чисто.
+
+## Grep-выражения следующей итерации (записи 50–52)
+
+```sh
+grep -n "MapLeaseSetKeys\|GetIdentHash () == \|GetIdentHash () !=" -B4 -A8 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/NetDb.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp
+grep -n "lenOuterCiphertext" -B4 -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/LeaseSet.cpp
+grep -n "CreateVerifier (blindedKeyType)" -B6 -A6 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/LeaseSet.cpp
+grep -rn "new_lease_set_typed\|EncryptedLeaseSet2\|store_lease_set" -B3 -A8 src/router_context.rs src/database_store.rs
+```
