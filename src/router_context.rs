@@ -18,14 +18,16 @@
 //!   собственные туннели строит [`TunnelPool`] из netDb
 //!   ([`Self::enable_tunnel_pool`]), но `TunnelGateway` и доставка в
 //!   `Tunnel`/`Router` — ещё шаг 3b;
-//! - **`EncryptedLeaseSet2`/`MetaLeaseSet2`** — тела не разбираем,
-//!   флудфилл отвечает [`StoreHandling::NotStorable`] (i2pd тип 7 тоже
-//!   отвергает, тип 5 — принимает);
+//! - **`EncryptedLeaseSet2`** — флудфилл принимает внешний слой без
+//!   расшифровки Layer 2 (как i2pd с `key == nullptr`), см.
+//!   [`crate::encrypted_lease_set2::EncryptedLeaseSet2`];
+//! - **`MetaLeaseSet2`** — тела не разбираем, [`StoreHandling::NotStorable`]
+//!   (i2pd тип 7 тоже отвергает);
 //! - **туннельная доставка** ответов и приём `DatabaseLookup` с
 //!   `reply_tunnel_id` — шаг 3b; сейчас всё уходит напрямую
 //!   отправителю.
 //!
-//! `LeaseSet`'ы типов 1/3 живут в [`crate::lsdb::Lsdb`] — вторая
+//! `LeaseSet`'ы типов 1/3/5 живут в [`crate::lsdb::Lsdb`] — вторая
 //! половина netDb флудфилла; RI — в [`crate::netdb::NetDb`].
 //!
 //! Пул NTCP2-сессий вместе с accept-loop живёт в
@@ -127,8 +129,8 @@ pub enum StoreHandling {
     /// собственный LS (i2pd «Own remote `LeaseSet` dropped»,
     /// `Destination.cpp:507-510`) или неизвестный тип.
     LeaseSetDropped(IdentHash),
-    /// Такой `store_type` мы не храним (`EncryptedLeaseSet2`,
-    /// `MetaLeaseSet2`, неизвестный).
+    /// Такой `store_type` мы не храним (`MetaLeaseSet2`, `RouterInfo`
+    /// в destination-слое, неизвестный).
     NotStorable(StoreType),
 }
 
@@ -2354,12 +2356,14 @@ impl RouterContext {
     ///   `NetDb::AddRouterInfo` (`NetDb.cpp:255-361`); недостижимые RI
     ///   (нет валидных адресов, чужой `netId`, нет `router.version`)
     ///   отбрасывает [`NetDb::add_router_info`];
-    /// - `LeaseSet` (тип 1) и `LeaseSet2` (тип 3) → если мы флудфилл,
-    ///   проверяет и кладёт в [`crate::lsdb::Lsdb`]; не флудфилл —
-    ///   [`StoreHandling::LeaseSetIgnored`], как i2pd («Not Floodfill,
-    ///   `LeaseSet` store request ignored»);
-    /// - `EncryptedLeaseSet2`/`MetaLeaseSet2` — [`StoreHandling::NotStorable`]:
-    ///   их тела мы не разбираем.
+    /// - `LeaseSet` (тип 1), `LeaseSet2` (тип 3) и `EncryptedLeaseSet2`
+    ///   (тип 5) → если мы флудфилл, проверяет и кладёт в
+    ///   [`crate::lsdb::Lsdb`]; не флудфилл — [`StoreHandling::LeaseSetIgnored`],
+    ///   как i2pd («Not Floodfill, `LeaseSet` store request ignored»).
+    ///   У типа 5 разбирается только внешний слой: Layer 2 флудфиллу
+    ///   недоступен (`LeaseSet.cpp:527-615`);
+    /// - `MetaLeaseSet2` — [`StoreHandling::NotStorable`]: i2pd его тоже
+    ///   отвергает.
     ///
     /// Ответ `DeliveryStatus` на `reply_token` и пересылку дальше
     /// (flood) делает [`crate::router::Router`]: контекст ничего не
@@ -2541,7 +2545,10 @@ impl RouterContext {
     /// Ветка `LeaseSet` из [`Self::handle_database_store`].
     fn store_lease_set(&mut self, ds: &DatabaseStore) -> Result<StoreHandling> {
         let key = ds.key;
-        if !matches!(ds.store_type, StoreType::LeaseSet | StoreType::LeaseSet2) {
+        if !matches!(
+            ds.store_type,
+            StoreType::LeaseSet | StoreType::LeaseSet2 | StoreType::EncryptedLeaseSet2
+        ) {
             debug!(
                 key = %key.to_base32(),
                 store_type = ?ds.store_type,

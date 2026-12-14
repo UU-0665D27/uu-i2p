@@ -12,6 +12,7 @@ pub mod ecies_destination;
 pub mod ecies_ratchet;
 pub mod ed25519;
 pub mod elligator;
+pub mod encrypted_lease_set2;
 pub mod endian;
 pub mod error;
 pub mod family;
@@ -119,6 +120,7 @@ pub use ecies_destination::{EciesGarlicDestination, HandleResult};
 pub use ecies_ratchet::{
     LeaseSetAttachment, RatchetSession, SessionState, symmetric_tag, unwrap_symmetric_message,
 };
+pub use encrypted_lease_set2::EncryptedLeaseSet2;
 pub use error::{I2PError, Result};
 pub use garlic::{Delivery, GarlicClove, parse_garlic_payload, serialize_garlic_payload};
 pub use garlic_block::{

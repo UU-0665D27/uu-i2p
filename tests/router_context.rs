@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use uu_i2p::{
     DatabaseLookup, DatabaseSearchReply, DatabaseStore, I2PError, I2PTag, I2PX25519Keys,
-    I2npMessage, IdentHash, Lease, LeaseSet2, ReplyInstruction, RouterConfig, RouterContext,
-    StoreHandling, StoreType, TunnelDataHandling,
+    I2npMessage, IdentHash, Lease, LeaseSet2, NETDB_STORE_TYPE_ENCRYPTED_LEASESET2,
+    ReplyInstruction, RouterConfig, RouterContext, StoreHandling, StoreType, TunnelDataHandling,
     ecies_destination::EciesGarlicDestination,
     garlic_body::GarlicBody,
     i2np::I2npMessageType,
@@ -89,6 +89,43 @@ fn signed_lease_set2_store(expires_in: u16) -> (IdentHash, DatabaseStore) {
     (
         key,
         DatabaseStore::new_lease_set2(key, ls.to_buffer().expect("ls2 bytes")),
+    )
+}
+
+/// Внешний слой `EncryptedLeaseSet2` (тип 5) с валидной подписью.
+///
+/// `trailing` — мусор после подписи: i2pd отбрасывает его
+/// (`SetBufferLen`, `LeaseSet.cpp:709-712`).
+fn signed_encrypted_lease_set2_store(
+    expires_in: u16,
+    trailing: usize,
+) -> (IdentHash, DatabaseStore) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let published = u32::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs(),
+    )
+    .expect("seconds fit u32");
+    let blinded = I2PPrivateKeys::generate_default().expect("blinded");
+    let mut body = Vec::new();
+    body.extend_from_slice(&11u16.to_be_bytes()); // RedDSA
+    body.extend_from_slice(&blinded.public().signing_public_key().expect("key"));
+    body.extend_from_slice(&published.to_be_bytes());
+    body.extend_from_slice(&expires_in.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes()); // flags
+    body.extend_from_slice(&32u16.to_be_bytes()); // outer ciphertext
+    body.extend_from_slice(&[0xCC; 32]);
+    let mut signed = vec![NETDB_STORE_TYPE_ENCRYPTED_LEASESET2];
+    signed.extend_from_slice(&body);
+    body.extend_from_slice(&blinded.sign(&signed).expect("sign"));
+    body.extend(std::iter::repeat_n(0xEE, trailing));
+    let key = IdentHash::from_array([0x6B; 32]);
+    (
+        key,
+        DatabaseStore::new_lease_set_typed(key, StoreType::EncryptedLeaseSet2, body)
+            .expect("store"),
     )
 }
 
@@ -1546,18 +1583,54 @@ fn floodfill_rejects_tampered_lease_set2() {
 }
 
 #[test]
-fn floodfill_does_not_store_encrypted_lease_set2() {
+fn floodfill_stores_encrypted_lease_set2() {
+    // i2pd `AddLeaseSet2` с `key == nullptr` разбирает внешний слой и
+    // урезает буфер до подписи (`LeaseSet.cpp:546-580`).
     let mut ctx = minimal_floodfill_ctx();
-    let key = ident(0x5A);
-    // Тело не важно: до разбора дело не дойдёт.
-    let store =
-        DatabaseStore::new_lease_set_typed(key, StoreType::EncryptedLeaseSet2, vec![0xAA; 32])
-            .unwrap();
+    let (key, store) = signed_encrypted_lease_set2_store(600, 0);
 
     assert_eq!(
         ctx.handle_database_store(&store.to_buffer().unwrap())
             .unwrap(),
-        StoreHandling::NotStorable(StoreType::EncryptedLeaseSet2)
+        StoreHandling::LeaseSetInserted(key)
+    );
+    assert_eq!(ctx.lsdb_len(), 1);
+    assert_eq!(
+        ctx.lsdb()
+            .get(&key, now_ms_plus(0))
+            .expect("entry")
+            .store_type(),
+        StoreType::EncryptedLeaseSet2
+    );
+}
+
+#[test]
+fn floodfill_drops_encrypted_lease_set2_trailing_bytes() {
+    let mut ctx = minimal_floodfill_ctx();
+    let (key, store) = signed_encrypted_lease_set2_store(600, 7);
+    let full_len = store.payload_len();
+
+    assert_eq!(
+        ctx.handle_database_store(&store.to_buffer().unwrap())
+            .unwrap(),
+        StoreHandling::LeaseSetInserted(key)
+    );
+    let stored = ctx.lsdb().get(&key, now_ms_plus(0)).expect("entry").bytes();
+    assert_eq!(stored.len(), full_len - 7);
+}
+
+#[test]
+fn floodfill_does_not_store_meta_lease_set2() {
+    let mut ctx = minimal_floodfill_ctx();
+    let key = ident(0x5A);
+    // Тело не важно: i2pd тип 7 отвергает ещё в `ReadFromBuffer`.
+    let store =
+        DatabaseStore::new_lease_set_typed(key, StoreType::MetaLeaseSet2, vec![0xAA; 32]).unwrap();
+
+    assert_eq!(
+        ctx.handle_database_store(&store.to_buffer().unwrap())
+            .unwrap(),
+        StoreHandling::NotStorable(StoreType::MetaLeaseSet2)
     );
     assert_eq!(ctx.lsdb_len(), 0);
 }

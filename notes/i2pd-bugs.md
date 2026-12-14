@@ -2000,18 +2000,81 @@ libi2pd/LeaseSet.cpp:338:44: runtime error: unsigned integer overflow: 429496729
   ключа; затем `published = 0xFFFF_FFFF` под ключом настоящего LS2 и
   повторная публикация нормального LS2.
 
-## Шаблон новой записи
+## 50. EncryptedLeaseSet2: не проверяет длину ciphertext'а и игнорирует флаги внешнего слоя (категория: логика / netDb poisoning — наблюдение)
 
-```markdown
-## N. Краткое имя (категория: crash / DoS / OOB / логика)
+- Файл: `libi2pd/LeaseSet.cpp`, `LeaseSet2::ReadFromBufferEncrypted`
+  (`:495-616`), ветка `key == nullptr` (`NetDb.cpp:403-431` создаёт
+  объект без ключа destination'а).
+- Что не так:
+  - `lenOuterCiphertext` (`:527-528`) не сверяется с `len`: `offset +=
+    lenOuterCiphertext` (`:530`) может уйти за конец буфера, и это ловится
+    только косвенно — `VerifySignature` требует `signatureOffset +
+    sigLen <= len` (`:385`). При `lenOuterCiphertext = 0` объект с
+    валидной подписью проходит; проверка `lenOuterCiphertext >= 32` есть
+    только в ветке расшифровки (`:536`), до которой флудфилл не доходит;
+  - флаги `UNPUBLISHED_LEASESET`/`PUBLISHED_ENCRYPTED` во внешнем слое
+    не читаются: `m_IsPublic` остаётся `true` (`LeaseSet.h:194`), поэтому
+    `IsPublic()` не мешает хранению (`NetDb.cpp:413`). «Непубличный»
+    encrypted LS2 флудфилл хранит и отдаёт на lookup;
+  - проверки границ непоследовательны: `offset + blindedKeyLen >= len`
+    (`:506`) и `offset + 8 >= len` (`:510`) требуют лишний байт, а
+    `offset + 2 > len` (`:527`) — нет. На корректных входах разницы нет.
+- Триггер: подписанный тип 5 с `lenOuterCiphertext = 0` (или с мусором
+  в ciphertext) под любым ключом store.
+- Последствие: netDb poisoning (вместе с записью 49) — мусорная запись
+  под чужим ключом, которую ни один destination не расшифрует; на lookup
+  она возвращается (`NetDb.cpp:1042`).
+- Наш код: `src/encrypted_lease_set2.rs` повторяет разбор и тоже
+  принимает пустой ciphertext (тест
+  `empty_outer_ciphertext_is_accepted_like_i2pd`); выход `offset` за
+  границу отвергаем на разборе (`InvalidLength`), i2pd — через
+  `VerifySignature`.
+- Фикс в i2pd: не исправлено на `3.0.0-301-g38bf40e0`.
+- Разбор/репро: чтение кода + тесты `tests/encrypted_lease_set2.rs`;
+  фаззинг `EncryptedLeaseSet2`. Отдельно можно отправить на флудфилл
+  подписанный тип 5 с `lenOuterCiphertext = 0` и запросить его
+  `DatabaseLookup`.
 
-- Файл: `...`, функция.
-- Что не так: ...
-- Триггер: ...
-- Последствие: ...
-- Фикс в i2pd: `хеш` или «не исправлено на `7ab983ac`».
-- Разбор/репро: ссылка.
-```
+## 51. AddLeaseSet: комментарий расходится с кодом, LeaseSet (тип 1) затирает LeaseSet2 (категория: логика / downgrade — наблюдение)
+
+- Файл: `libi2pd/NetDb.cpp`, `NetDb::AddLeaseSet` (`:363-398`).
+- Что не так: ветка обновления входит только если лежащая запись — тип 1
+  (`it->second->GetStoreType () == NETDB_STORE_TYPE_LEASESET`), а
+  комментарий `// we update only is existing LeaseSet is not LeaseSet2`
+  (`:370`) не соответствует ни коду, ни грамматике. Если лежит
+  `LeaseSet2`, управление уходит в `else`, где создаётся новый `LeaseSet`
+  и **безусловно** заменяет `LeaseSet2` (`m_LeaseSets[ident] = leaseSet`,
+  `:394`). Обратного правила («LS2 не заменяется на LS1») нет.
+- Триггер: `DatabaseStore` с типом 1 и валидной подписью по тому же
+  ключу, где уже лежит LS2; ключ store с identity не сверяется —
+  запись 49.
+- Последствие: откат destination'а с LS2 на устаревший LS1; далее
+  `HandleDatabaseLookupMsg` отдаёт LS1, пока его не вытеснит новый LS2.
+- Наш код: `Lsdb::is_newer_than` повторяет поведение, тест
+  `lease_set1_replaces_lease_set2` (`tests/lsdb.rs`).
+- Фикс в i2pd: не исправлено на `3.0.0-301-g38bf40e0`.
+- Разбор/репро: чтение кода + тест; живой стенд не поднимали.
+
+## 52. EncryptedLeaseSet2 принимает любой Verifier, а не только blindable-тип (категория: логика / спека — наблюдение)
+
+- Файл: `libi2pd/LeaseSet.cpp:503`,
+  `i2p::data::IdentityEx::CreateVerifier` (`Identity.cpp:395-424`).
+- Что не так: blinded signature type берётся из буфера и передаётся в
+  `CreateVerifier`, который умеет DSA/ECDSA/GOST/EdDSA/RedDSA. Blinding
+  (proposal 123) определён для EdDSA/RedDSA, но i2pd не проверяет, что
+  тип blindable: внешний слой, подписанный, например, ECDSA-ключом,
+  пройдёт проверку и будет храниться флудфиллом.
+- Триггер: тип 5 с `blindedKeyType` 1/2/3/4/6 и подписью соответствующим
+  ключом.
+- Последствие: нарушение спеки на стороне флудфилла; для нас —
+  `Unsupported`, потому что ECDSA/DSA/GOST не реализованы.
+- Наш код: `EncryptedLeaseSet2::from_buffer` отвергает не-blindable типы
+  (`SigningKeyType::is_blindable`), тест
+  `non_blindable_signing_type_is_unsupported`.
+- Фикс в i2pd: не исправлено на `3.0.0-301-g38bf40e0`.
+- Разбор/репро: чтение кода; подписать внешний слой ECDSA-ключом и
+  отправить `DatabaseStore` на флудфилл.
+
 ## Шаблон новой записи
 
 ```markdown

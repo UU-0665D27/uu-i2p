@@ -7,8 +7,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use uu_i2p::{
-    ENCRYPTION_KEY_SIZE, I2PError, I2PTag, IdentHash, LEASE_ENDDATE_THRESHOLD_MS, Lease, LeaseSet,
-    LeaseSet2, Lsdb, LsdbOutcome, MAX_LS_BUFFER_SIZE, StoreType, private_keys::I2PPrivateKeys,
+    ENCRYPTION_KEY_SIZE, I2PError, I2PTag, IdentHash, LEASE_ENDDATE_THRESHOLD_MS,
+    LEASESET2_FLAG_UNPUBLISHED_LEASESET, Lease, LeaseSet, LeaseSet2, Lsdb, LsdbOutcome,
+    MAX_LS_BUFFER_SIZE, NETDB_STORE_TYPE_ENCRYPTED_LEASESET2, StoreType,
+    private_keys::I2PPrivateKeys,
 };
 
 fn now_ms() -> u64 {
@@ -91,6 +93,34 @@ fn signed_offline_lease_set2(
     out.extend_from_slice(&signature);
 
     (*ident.ident_hash(), out)
+}
+
+/// Внешний слой `EncryptedLeaseSet2` (тип 5) с валидной подписью.
+///
+/// Ключ хранилища в i2pd — blinded destination hash, но `AddLeaseSet2`
+/// его с identity не сверяет (запись 49 в `notes/i2pd-bugs.md`),
+/// поэтому для `Lsdb` ключ безразличен.
+fn signed_encrypted_lease_set2(
+    published: u32,
+    expires: u16,
+    flags: u16,
+    trailing: usize,
+) -> (IdentHash, Vec<u8>) {
+    let blinded = I2PPrivateKeys::generate_default().expect("blinded key");
+    let mut out = Vec::new();
+    // RedDSA (11): i2pd проверяет его тем же Ed25519-верификатором.
+    out.extend_from_slice(&11u16.to_be_bytes());
+    out.extend_from_slice(&blinded.public().signing_public_key().expect("ключ"));
+    out.extend_from_slice(&published.to_be_bytes());
+    out.extend_from_slice(&expires.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&32u16.to_be_bytes()); // outer ciphertext
+    out.extend_from_slice(&[0xCC; 32]);
+    let mut signed = vec![NETDB_STORE_TYPE_ENCRYPTED_LEASESET2];
+    signed.extend_from_slice(&out);
+    out.extend_from_slice(&blinded.sign(&signed).expect("sign"));
+    out.extend(std::iter::repeat_n(0xEE_u8, trailing));
+    (*blinded.public().ident_hash(), out)
 }
 
 /// Подписанный `LeaseSet` (тип 1).
@@ -296,12 +326,8 @@ fn router_info_type_is_rejected() {
 }
 
 #[test]
-fn encrypted_and_meta_are_unsupported() {
-    for store_type in [
-        StoreType::EncryptedLeaseSet2,
-        StoreType::MetaLeaseSet2,
-        StoreType::Unknown(9),
-    ] {
+fn meta_and_unknown_are_unsupported() {
+    for store_type in [StoreType::MetaLeaseSet2, StoreType::Unknown(9)] {
         let mut db = Lsdb::new();
         let r = db.insert(
             I2PTag::from_array([1; 32]),
@@ -314,6 +340,195 @@ fn encrypted_and_meta_are_unsupported() {
             "{store_type:?}: {r:?}"
         );
     }
+}
+
+#[test]
+fn encrypted_lease_set2_insert_and_get() {
+    let mut db = Lsdb::new();
+    let now = now_ms();
+    let (key, bytes) = signed_encrypted_lease_set2(now_secs(), 600, 0, 0);
+
+    let outcome = db
+        .insert(key, StoreType::EncryptedLeaseSet2, bytes.clone(), now)
+        .expect("insert");
+    assert_eq!(outcome, LsdbOutcome::Inserted);
+    assert_eq!(db.len(), 1);
+    assert_eq!(db.total_bytes(), bytes.len());
+
+    let entry = db.get(&key, now).expect("entry");
+    assert_eq!(entry.store_type(), StoreType::EncryptedLeaseSet2);
+    assert_eq!(entry.bytes(), bytes.as_slice());
+    assert_eq!(entry.published_ms(), u64::from(now_secs()) * 1000);
+    assert_eq!(
+        entry.expires_ms(),
+        u64::from(now_secs() + 600) * 1000,
+        "срок — (published + expires) * 1000"
+    );
+}
+
+#[test]
+fn encrypted_lease_set2_trailing_bytes_are_dropped() {
+    // i2pd `SetBufferLen (offset)` (`LeaseSet.cpp:576-580`): в netDb и на
+    // ответ на lookup идёт только подписанная часть с подписью.
+    let mut db = Lsdb::new();
+    let now = now_ms();
+    let trailing = 9;
+    let (key, bytes) = signed_encrypted_lease_set2(now_secs(), 600, 0, trailing);
+
+    let outcome = db
+        .insert(key, StoreType::EncryptedLeaseSet2, bytes.clone(), now)
+        .expect("insert");
+    assert_eq!(outcome, LsdbOutcome::Inserted);
+
+    let stored = db.get(&key, now).expect("entry").bytes();
+    assert_eq!(stored.len(), bytes.len() - trailing);
+    assert_eq!(stored, &bytes[..stored.len()]);
+}
+
+#[test]
+fn encrypted_lease_set2_ignores_unpublished_flag() {
+    // Внешний слой i2pd флаг `UNPUBLISHED_LEASESET` не читает
+    // (`LeaseSet.cpp:519-520`), поэтому `IsPublic()` остаётся `true` и
+    // такой объект хранится.
+    let mut db = Lsdb::new();
+    let now = now_ms();
+    let (key, bytes) =
+        signed_encrypted_lease_set2(now_secs(), 600, LEASESET2_FLAG_UNPUBLISHED_LEASESET, 0);
+
+    let outcome = db
+        .insert(key, StoreType::EncryptedLeaseSet2, bytes, now)
+        .expect("insert");
+    assert_eq!(outcome, LsdbOutcome::Inserted);
+}
+
+#[test]
+fn encrypted_lease_set2_bad_signature_is_rejected() {
+    let mut db = Lsdb::new();
+    let now = now_ms();
+    let (key, mut bytes) = signed_encrypted_lease_set2(now_secs(), 600, 0, 0);
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+
+    let r = db.insert(key, StoreType::EncryptedLeaseSet2, bytes, now);
+    assert!(matches!(r, Err(I2PError::Malformed(_))), "{r:?}");
+    assert!(db.is_empty());
+}
+
+#[test]
+fn different_store_type_replaces_older_published() {
+    // `AddLeaseSet2` (`NetDb.cpp:407-411`): другой store type — уже
+    // повод заменить запись, даже если published меньше.
+    let mut db = Lsdb::new();
+    let now = now_ms();
+    let (key, bytes5) = signed_encrypted_lease_set2(now_secs(), 600, 0, 0);
+    assert_eq!(
+        db.insert(key, StoreType::EncryptedLeaseSet2, bytes5, now)
+            .expect("insert type 5"),
+        LsdbOutcome::Inserted
+    );
+
+    let older = now_secs() - 100;
+    let (_, bytes3) = signed_lease_set2(older, 600, now + 600_000);
+    assert_eq!(
+        db.insert(key, StoreType::LeaseSet2, bytes3, now)
+            .expect("insert type 3"),
+        LsdbOutcome::Updated,
+        "тип 3 обязан вытеснить тип 5"
+    );
+    assert_eq!(
+        db.get(&key, now).expect("entry").store_type(),
+        StoreType::LeaseSet2
+    );
+}
+
+#[test]
+fn expired_encrypted_lease_set2_erases_entry_of_other_type() {
+    // Ветка `IsExpired() → m_LeaseSets.erase (ident)` (`NetDb.cpp:419-424`)
+    // срабатывает и на входящем типе 5: он «другой», поэтому не Stale.
+    let mut db = Lsdb::new();
+    let now = now_ms();
+    let (key, bytes3) = signed_lease_set2(now_secs(), 600, now + 600_000);
+    assert_eq!(
+        db.insert(key, StoreType::LeaseSet2, bytes3, now)
+            .expect("insert type 3"),
+        LsdbOutcome::Inserted
+    );
+
+    // published в прошлом, expires = 0 → срок уже истёк.
+    let (_, bytes5) = signed_encrypted_lease_set2(now_secs() - 5, 0, 0, 0);
+    assert_eq!(
+        db.insert(key, StoreType::EncryptedLeaseSet2, bytes5, now)
+            .expect("insert expired type 5"),
+        LsdbOutcome::Rejected
+    );
+    assert!(db.is_empty(), "истёкший тип 5 обязан стереть запись");
+}
+
+#[test]
+fn encrypted_lease_set2_lives_through_expiration_timestamp() {
+    // i2pd `IsExpired()` — это `ts > m_ExpirationTime`
+    // (`LeaseSet.cpp:246-251`), поэтому ровно в отметке истечения запись
+    // ещё живая и отдаётся на lookup (`NetDb.cpp:1042`).
+    let mut db = Lsdb::new();
+    let (key, bytes) = signed_encrypted_lease_set2(now_secs() - 600, 600, 0, 0);
+    let expires = u64::from(now_secs()) * 1000;
+
+    assert_eq!(
+        db.insert(key, StoreType::EncryptedLeaseSet2, bytes, expires)
+            .expect("insert"),
+        LsdbOutcome::Inserted
+    );
+    assert!(
+        db.get(&key, expires).is_some(),
+        "в точке равенства i2pd ещё не считает запись истёкшей"
+    );
+    assert!(db.get(&key, expires + 1).is_none());
+}
+
+#[test]
+fn lease_set1_lives_through_expiration_timestamp() {
+    // `m_ExpirationTime` типа 1 — `max(end_date) + LEASE_ENDDATE_THRESHOLD`,
+    // и `IsExpired()` так же Inclusive; но на разборе lease с
+    // `now_s >= end_date + THRESHOLD` уже отбрасывается
+    // (`LeaseSet.cpp:163-167`), поэтому вставить запись в точке равенства
+    // нельзя.
+    let mut db = Lsdb::new();
+    let now = now_ms();
+    let keys = I2PPrivateKeys::generate_default().expect("keys");
+    let key = *keys.public().ident_hash();
+    let end_date = now + 600_000;
+    let expires = end_date + LEASE_ENDDATE_THRESHOLD_MS;
+
+    let bytes = signed_lease_set1(&keys, &[lease(8, end_date)]);
+    assert_eq!(
+        db.insert(key, StoreType::LeaseSet, bytes, now)
+            .expect("insert"),
+        LsdbOutcome::Inserted
+    );
+    assert!(
+        db.get(&key, expires).is_some(),
+        "`IsExpired()` в точке равенства ложно"
+    );
+    assert!(db.get(&key, expires + 1).is_none());
+
+    // В том же хранилище запись не «новее» (срок тот же) — `Stale`
+    // (i2pd `AddLeaseSet`: «LeaseSet is older»). Отдельное хранилище
+    // проверяет сам разбор: lease в точке равенства уже отброшен.
+    let bytes = signed_lease_set1(&keys, &[lease(8, end_date)]);
+    assert_eq!(
+        db.insert(key, StoreType::LeaseSet, bytes, expires)
+            .expect("insert at equality"),
+        LsdbOutcome::Stale
+    );
+    let mut fresh = Lsdb::new();
+    let bytes = signed_lease_set1(&keys, &[lease(8, end_date)]);
+    assert_eq!(
+        fresh
+            .insert(key, StoreType::LeaseSet, bytes, expires)
+            .expect("insert at equality into empty"),
+        LsdbOutcome::Rejected,
+        "i2pd отбрасывает lease в точке end_date + THRESHOLD"
+    );
 }
 
 #[test]
@@ -374,7 +589,11 @@ fn expired_lease_set1_is_rejected() {
 }
 
 #[test]
-fn lease_set1_does_not_replace_lease_set2() {
+fn lease_set1_replaces_lease_set2() {
+    // i2pd `AddLeaseSet` (`NetDb.cpp:383-395`): если лежит не тип 1,
+    // запись создаётся заново и затирает `LeaseSet2`. Комментарий в i2pd
+    // («we update only is existing LeaseSet is not LeaseSet2») расходится
+    // с кодом — запись 51 в `notes/i2pd-bugs.md`.
     let mut db = Lsdb::new();
     let now = now_ms();
     let keys = I2PPrivateKeys::generate_default().expect("keys");
@@ -384,20 +603,19 @@ fn lease_set1_does_not_replace_lease_set2() {
         .expect("ls2")
         .to_buffer()
         .expect("ls2 bytes");
-    db.insert(key, StoreType::LeaseSet2, ls2.clone(), now)
+    db.insert(key, StoreType::LeaseSet2, ls2, now)
         .expect("insert ls2");
 
     let ls1 = signed_lease_set1(&keys, &[lease(6, now + 600_000)]);
     assert_eq!(
         db.insert(key, StoreType::LeaseSet, ls1, now)
             .expect("insert ls1"),
-        LsdbOutcome::Stale
+        LsdbOutcome::Updated
     );
     assert_eq!(
         db.get(&key, now).expect("entry").store_type(),
-        StoreType::LeaseSet2
+        StoreType::LeaseSet
     );
-    assert_eq!(db.get(&key, now).expect("entry").bytes(), ls2.as_slice());
 }
 
 #[test]

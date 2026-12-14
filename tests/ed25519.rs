@@ -59,6 +59,23 @@ mod tests {
         assert!(!v.is_valid(msg, &sig[..10]));
     }
 
+    #[test]
+    fn zero_public_key_and_zero_signature_are_rejected() {
+        // Найдено фаззингом `EncryptedLeaseSet2`: нулевые blinded-ключ и
+        // подпись — это точки малого порядка (`A` и `R` порядка 4,
+        // `S = 0`), на части сообщений они проходят «обычный» `verify`
+        // из `ed25519-dalek`. i2pd проверяет через `OpenSSL
+        // ED25519_verify`, который такой вход отвергает (проверено
+        // отдельной программой), поэтому нам нужен `verify_strict`.
+        let verifier = I2PVerifier::new(&[0u8; PUBLIC_KEY_LEN]).expect("ключ декодируется");
+        let mut msg = vec![5u8];
+        msg.extend_from_slice(&[0u8; 44]);
+        let sig = [0u8; SIGNATURE_LEN];
+
+        assert!(verifier.verify(&msg, &sig).is_err());
+        assert!(!verifier.is_valid(&msg, &sig));
+    }
+
     // ---- key handling --------------------------------------------------
 
     #[test]

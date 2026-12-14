@@ -22,7 +22,6 @@
 //! - `RedDSA` (type 11) — используется только в blinded `LeaseSet2`,
 //!   отдельный модуль.
 
-use ed25519_dalek::Verifier as _;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 
 use crate::error::{I2PError, Result};
@@ -72,6 +71,13 @@ impl I2PVerifier {
 
     /// Проверяет подпись над сообщением.
     ///
+    /// Используется `verify_strict`, а не `verify`: «обычный» `verify`
+    /// у `ed25519-dalek` принимает точки малого порядка, а i2pd проверяет
+    /// через `OpenSSL ED25519_verify`, который такой вход отвергает.
+    /// Найдено фаззингом `EncryptedLeaseSet2`: нулевые ключ и подпись
+    /// (`A` и `R` порядка 4, `S = 0`) проходили обычный `verify` на части
+    /// сообщений; отдельная программа с OpenSSL те же байты отвергает.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidLength`], если `signature.len() != 64`.
@@ -84,7 +90,7 @@ impl I2PVerifier {
             })?;
         let sig = Signature::from_bytes(&sig_bytes);
         self.inner
-            .verify(msg, &sig)
+            .verify_strict(msg, &sig)
             .map_err(|_| I2PError::Malformed("ed25519: signature verification failed"))
     }
 

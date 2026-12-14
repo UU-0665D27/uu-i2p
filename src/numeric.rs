@@ -156,6 +156,11 @@ pub mod tags {
     pub const BUILD_REPLY_CLOVE_EXPIRATION_SECONDS: NumericRangeTag =
         NumericRangeTag::new(18, "build reply clove: expiration seconds");
 
+    /// `EncryptedLeaseSet2`: `published + expires` → `u32`
+    /// (`LeaseSet.cpp:514`, та же находка, что у типа 3).
+    pub const ENCRYPTED_LEASESET2_PUBLISHED_PLUS_EXPIRES: NumericRangeTag =
+        NumericRangeTag::new(19, "encrypted leaseset2: published + expires");
+
     /// Все метки реестра — для тестов и фаззинг-целей.
     pub const ALL: &[NumericRangeTag] = &[
         LEASE_END_DATE_SECONDS,
@@ -176,6 +181,7 @@ pub mod tags {
         LOCAL_DESTINATION_PUBLISHED_TIMESTAMP,
         LOCAL_DESTINATION_EXPIRES,
         BUILD_REPLY_CLOVE_EXPIRATION_SECONDS,
+        ENCRYPTED_LEASESET2_PUBLISHED_PLUS_EXPIRES,
     ];
 }
 

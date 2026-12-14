@@ -38,13 +38,16 @@
 //!   заворачивается по модулю 2^32 (`LeaseSet.cpp:338`, запись 48 в
 //!   `notes/i2pd-bugs.md`), у нас — `I2PError::NumericRange`.
 //!
+//! - `EncryptedLeaseSet2` (тип 5): принимается внешним слоем
+//!   ([`crate::encrypted_lease_set2::EncryptedLeaseSet2`]), Layer 2 не
+//!   разбирается — флудфиллу destination-ключ неизвестен
+//!   (`LeaseSet.cpp:527-615`). Байты урезаются до `buffer_len`:
+//!   i2pd делает `SetBufferLen (offset)` и отдаёт на lookup ровно это.
+//!
 //! # Чего нет
 //!
-//! - `EncryptedLeaseSet2` (тип 5) и `MetaLeaseSet2` (тип 7): у нас нет
-//!   разбора их тел. i2pd тип 5 принимает (`ReadFromBufferEncrypted`),
-//!   тип 7 сам отвергает («Store type 7 is not supported»). Наш отказ
-//!   для обоих — `Error::Unsupported`, см.
-//!   `// TODO(floodfill): разбор EncryptedLeaseSet2 (тип 5).`
+//! - `MetaLeaseSet2` (тип 7): i2pd сам его отвергает («Store type 7 is
+//!   not supported», `LeaseSet.cpp:359`), наш отказ — `Error::Unsupported`.
 //! - точного аналога пула памяти i2pd (`m_LeasesPool`, `CleanUpMt`):
 //!   вместо него — грубый предел [`MAX_LSDB_BYTES`] с вытеснением
 //!   самой близкой к истечению записи. См.
@@ -57,6 +60,7 @@ use tracing::{debug, warn};
 use crate::{
     IdentHash,
     database_store::StoreType,
+    encrypted_lease_set2::EncryptedLeaseSet2,
     error::{I2PError, Result},
     lease_set::LeaseSet,
     lease_set2::LeaseSet2,
@@ -124,6 +128,18 @@ impl LsdbEntry {
     pub const fn expires_ms(&self) -> u64 {
         self.expires_ms
     }
+
+    /// Истекла ли запись на момент `now_ms` (i2pd `LeaseSet::IsExpired`).
+    ///
+    /// Все типы: `ts > m_ExpirationTime` (`LeaseSet.cpp:246-251`), то есть
+    /// при равенстве запись ещё живая. Строгая граница у типа 1 — только
+    /// на разборе: lease с `now_s >= end_date + LEASE_ENDDATE_THRESHOLD`
+    /// уже не считается (`LeaseSet.cpp:165-172`), но `m_ExpirationTime`
+    /// всё равно `max(end_date) + LEASE_ENDDATE_THRESHOLD`.
+    #[must_use]
+    pub const fn is_expired_at(&self, now_ms: u64) -> bool {
+        self.expires_ms < now_ms
+    }
 }
 
 /// Хранилище `LeaseSet`'ов флудфилла (i2pd `NetDb::m_LeaseSets`).
@@ -168,12 +184,13 @@ impl Lsdb {
     ///
     /// Просроченные записи не отдаём, даже если уборка
     /// ([`Self::expire`]) ещё не проходила: i2pd проверяет
-    /// `!leaseSet->IsExpired ()` прямо в `HandleDatabaseLookupMsg`.
+    /// `!leaseSet->IsExpired ()` прямо в `HandleDatabaseLookupMsg`
+    /// (`NetDb.cpp:1042`).
     #[must_use]
     pub fn get(&self, key: &IdentHash, now_ms: u64) -> Option<&LsdbEntry> {
         self.entries
             .get(key)
-            .filter(|entry| entry.expires_ms > now_ms)
+            .filter(|entry| !entry.is_expired_at(now_ms))
     }
 
     /// Удаляет запись (например, если пришла истёкшая версия).
@@ -192,14 +209,15 @@ impl Lsdb {
     ///
     /// - [`I2PError::InvalidLength`] — `bytes` длиннее
     ///   [`MAX_LS_BUFFER_SIZE`] (i2pd отбрасывает такие с ошибкой);
-    /// - ошибки разбора/проверки подписи [`LeaseSet::from_buffer`] и
-    ///   [`LeaseSet2::from_buffer`];
-    /// - [`I2PError::Unsupported`] — тип 5/7: разбора их тела у нас нет.
+    /// - ошибки разбора/проверки подписи [`LeaseSet::from_buffer`],
+    ///   [`LeaseSet2::from_buffer`] и
+    ///   [`EncryptedLeaseSet2::from_buffer`];
+    /// - [`I2PError::Unsupported`] — тип 7: i2pd его тоже отвергает.
     pub fn insert(
         &mut self,
         key: IdentHash,
         store_type: StoreType,
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
         now_ms: u64,
     ) -> Result<LsdbOutcome> {
         if bytes.len() > MAX_LS_BUFFER_SIZE {
@@ -210,6 +228,10 @@ impl Lsdb {
         }
 
         let parsed = ParsedLs::parse(&bytes, store_type, now_ms)?;
+        // i2pd `SetBufferLen (offset)` (`LeaseSet.cpp:610-615`): у типа 5
+        // в буфере остаётся только подписанная часть с подписью, хвост
+        // отбрасывается. Типы 1/3 держат весь буфер.
+        bytes.truncate(parsed.stored_len);
         debug!(
             key = %key.to_base32(),
             ?store_type,
@@ -220,7 +242,7 @@ impl Lsdb {
         );
 
         if let Some(existing) = self.entries.get(&key)
-            && !parsed.is_newer_than(existing)
+            && !parsed.is_newer_than(store_type, existing)
         {
             debug!(
                 key = %key.to_base32(),
@@ -232,8 +254,8 @@ impl Lsdb {
         }
 
         // i2pd `AddLeaseSet2`: unpublished/expired версия не просто
-        // игнорируется, а стирает старую запись.
-        if !parsed.storable(now_ms) {
+        // игнорируется, а стирает старую запись (`NetDb.cpp:417-424`).
+        if !parsed.storable(store_type, now_ms) {
             warn!(
                 key = %key.to_base32(),
                 ?store_type,
@@ -317,12 +339,15 @@ impl Lsdb {
     }
 }
 
-/// Разобранные метаданные `LeaseSet` — общее для типа 1 и 3.
+/// Разобранные метаданные `LeaseSet` — общее для типов 1, 3 и 5.
 struct ParsedLs {
     published_ms: u64,
     expires_ms: u64,
-    /// `false` — `LeaseSet2` с флагом `UNPUBLISHED_LEASESET`.
+    /// `false` — `LeaseSet2` с флагом `UNPUBLISHED_LEASESET`. У типа 5
+    /// i2pd этот флаг не читает, поэтому здесь всегда `true`.
     public: bool,
+    /// Сколько байт из входа попадает в хранилище (`GetBufferLen`).
+    stored_len: usize,
 }
 
 impl ParsedLs {
@@ -349,6 +374,7 @@ impl ParsedLs {
                     published_ms: 0,
                     expires_ms,
                     public: true,
+                    stored_len: bytes.len(),
                 })
             }
             StoreType::LeaseSet2 => {
@@ -358,10 +384,26 @@ impl ParsedLs {
                     published_ms: u64::from(ls.published_timestamp()) * 1000,
                     expires_ms: ls.expiration_time_ms(),
                     public: !ls.is_unpublished(),
+                    stored_len: bytes.len(),
                 })
             }
-            StoreType::EncryptedLeaseSet2 | StoreType::MetaLeaseSet2 => Err(I2PError::Unsupported(
-                "lsdb: EncryptedLeaseSet2/MetaLeaseSet2 пока не разбираем",
+            StoreType::EncryptedLeaseSet2 => {
+                // Внешний слой: флудфиллу destination-ключ неизвестен,
+                // Layer 2 не разбирается (`LeaseSet.cpp:527-615`).
+                let ls = EncryptedLeaseSet2::from_buffer(bytes, now_ms / 1000)?;
+                ls.verify(bytes)?;
+                Ok(Self {
+                    published_ms: u64::from(ls.published_timestamp()) * 1000,
+                    expires_ms: ls.expiration_time_ms(),
+                    // `IsPublic()` у типа 5 остаётся `true`: флаги
+                    // `UNPUBLISHED_LEASESET`/`PUBLISHED_ENCRYPTED` в этом
+                    // слое i2pd не читает (`LeaseSet.h:194`).
+                    public: true,
+                    stored_len: ls.buffer_len(),
+                })
+            }
+            StoreType::MetaLeaseSet2 => Err(I2PError::Unsupported(
+                "lsdb: MetaLeaseSet2 (тип 7) i2pd тоже отвергает",
             )),
             StoreType::RouterInfo | StoreType::Unknown(_) => {
                 Err(I2PError::Malformed("lsdb: insert с не-LeaseSet store_type"))
@@ -370,23 +412,36 @@ impl ParsedLs {
     }
 
     /// Правила обновления (i2pd `AddLeaseSet`/`AddLeaseSet2`).
-    const fn is_newer_than(&self, existing: &LsdbEntry) -> bool {
-        match existing.store_type {
+    ///
+    /// Смотрим на **входящий** тип, как `NetDb::HandleDatabaseStoreMsg`:
+    /// тип 1 идёт в `AddLeaseSet`, всё остальное — в `AddLeaseSet2`.
+    fn is_newer_than(&self, store_type: StoreType, existing: &LsdbEntry) -> bool {
+        match store_type {
+            // `AddLeaseSet` (`NetDb.cpp:363-397`): обновляем только
+            // лежащий тип 1 и только если срок истечения стал больше;
+            // над другим типом запись создаётся заново.
             StoreType::LeaseSet => {
-                // Тип 1 обновляется только по времени истечения, и
-                // только если лежит такой же тип 1.
-                self.expires_ms > existing.expires_ms
+                existing.store_type != StoreType::LeaseSet || self.expires_ms > existing.expires_ms
             }
-            _ => {
-                // `LeaseSet2`: i2pd сравнивает published timestamp
-                // (и считает «другим» любой другой store_type).
-                self.published_ms > existing.published_ms
-            }
+            // `AddLeaseSet2` (`NetDb.cpp:405-411`): другой store type —
+            // уже повод заменить, иначе сравниваем published timestamp.
+            _ => existing.store_type != store_type || self.published_ms > existing.published_ms,
         }
     }
 
-    /// Можно ли хранить: не `unpublished` и ещё не истёк.
-    const fn storable(&self, now_ms: u64) -> bool {
-        self.public && self.expires_ms > now_ms
+    /// Можно ли хранить запись на момент `now_ms`.
+    ///
+    /// У типа 1 флага `UNPUBLISHED` нет, а `ReadFromBuffer` сам отбрасывает
+    /// lease с `now_s >= end_date + LEASE_ENDDATE_THRESHOLD`, поэтому здесь
+    /// остаётся только строгая проверка срока. У типов 3 и 5 i2pd требует
+    /// `IsPublic() && !IsExpired()`, а `IsExpired()` — это
+    /// `ts > m_ExpirationTime`, то есть равенство ещё допустимо
+    /// (`LeaseSet.cpp:246-251`, `NetDb.cpp:411`).
+    const fn storable(&self, store_type: StoreType, now_ms: u64) -> bool {
+        if matches!(store_type, StoreType::LeaseSet) {
+            self.expires_ms > now_ms
+        } else {
+            self.public && self.expires_ms >= now_ms
+        }
     }
 }

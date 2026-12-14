@@ -187,3 +187,10 @@ name = "SessionConfirmed"
 path = "fuzz_targets/SessionConfirmed.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "EncryptedLeaseSet2"
+path = "fuzz_targets/EncryptedLeaseSet2.rs"
+test = false
+doc = false
+bench = false

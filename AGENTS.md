@@ -24,6 +24,11 @@ cargo clippy --all-targets                     # линты в Cargo.toml, см.
   тесты и примеры тоже. Чинить код, а не глушить линты общим `#[allow]`.
 - `tests/timestamp.rs::adjust_time_offset_is_cumulative` изредка падает при
   параллельном прогоне (общий глобальный офсет) — перезапускать файл отдельно.
+- Такие же редкие падения только под параллельной нагрузкой (loopback-
+  рукопожатие не успевает в таймаут) — перезапускать файл отдельно:
+  `tests/ntcp2_pool.rs::{pool_connect_send_recv,pool_resends_router_info,pool_close_sends_termination_and_emits_disconnected}`,
+  `tests/ntcp2.rs::tokio_bob_sends_router_info_in_first_frame`,
+  `tests/lsdb.rs::{insert_lease_set2_and_get,expire_removes_before_formal_deadline}`.
 
 ## Тестирование через фаззинг
 

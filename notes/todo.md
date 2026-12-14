@@ -4019,3 +4019,90 @@ grep -n "ReadFromBufferEncrypted\|m_BlindedPublicKey\|BlindPublicKey\|b33" -B6 -
 grep -n "EncryptedLeaseSet2\|MetaLeaseSet2" -B4 -A10 src/lsdb.rs src/database_store.rs src/lease_set2.rs
 grep -n "Blind\|blinded" -B4 -A12 src/ed25519.rs src/identity.rs src/signature.rs
 ```
+
+# Итерация 2026-12-14 (58): `EncryptedLeaseSet2` (тип 5) — внешний слой без расшифровки
+
+## Статус
+
+Сделано: `src/encrypted_lease_set2.rs`, приём типа 5 в `Lsdb`, фаззинг-цель
+`EncryptedLeaseSet2`, тесты; попутно исправлены `Lsdb::is_newer_than`,
+граница срока и найденный фаззингом баг Ed25519.
+
+## Что сделано
+
+- `LeaseSet2::ReadFromBufferEncrypted` (`LeaseSet.cpp:495-616`) разбирает
+  два слоя. Флудфиллу destination-ключ неизвестен: конструктор с
+  `key == nullptr` (`NetDb.cpp:403-431`) ограничивается внешним слоем и в
+  `else`-ветке делает `SetBufferLen (offset + signature_len)`
+  (`LeaseSet.cpp:610-615`). Повторили ровно это, Layer 2 не трогаем.
+- Внешний слой: `blinded_sig_type(2) | blinded_pubkey(len по типу) |
+  published(4) | expires(2) | flags(2) | [offline-блок] |
+  lenOuterCiphertext(2) | ciphertext | signature`.
+- Подпись покрывает `store_type(5) || тело до signature` (как у типа 3,
+  `LeaseSet.cpp:383-395`); проверяется transient-ключом, если выставлен
+  `OFFLINE_KEYS` (`:516-526`), иначе blinded-ключом. Offline-блок
+  авторизует blinded-ключ, а не identity
+  (`ProcessOfflineSignature (blindedVerifier, …)`).
+- Заворот `(published + expires) * 1000LL` в `:514` — та же находка, что
+  запись 48: у нас `NumericRange` с меткой
+  `tags::ENCRYPTED_LEASESET2_PUBLISHED_PLUS_EXPIRES` (id 19).
+- Флаги `UNPUBLISHED_LEASESET`/`PUBLISHED_ENCRYPTED` в этом слое i2pd не
+  читает: `m_IsPublic` остаётся `true` (`LeaseSet.h:194`), поэтому тип 5
+  хранится как публичный — mirror.
+- `Lsdb`: тип 5 принимается, байты урезаются до `buffer_len` (i2pd отдаёт
+  `GetBuffer ()/GetBufferLen ()`); тип 7 по-прежнему `Unsupported`
+  («Store type 7 is not supported», `LeaseSet.cpp:359`).
+- Правило обновления исправлено: `is_newer_than` смотрит на **входящий**
+  store type, как `HandleDatabaseStoreMsg`; `AddLeaseSet2` заменяет
+  запись при другом store type или большем `published`
+  (`NetDb.cpp:410-411`), `AddLeaseSet` (тип 1) — только лежащий тип 1 и
+  по сроку, иначе создаёт запись заново (`NetDb.cpp:363-398`).
+- Граница срока приведена к i2pd: `IsExpired()` — это `ts >
+  m_ExpirationTime` (`LeaseSet.cpp:246-251`), поэтому равенство ещё живое
+  (`LsdbEntry::is_expired_at`); у типа 1 lease на разборе отбрасывается
+  при `ts >= end_date + LEASE_ENDDATE_THRESHOLD` (`:165`), поэтому
+  `storable` для него строгий.
+- `router_context`: тип 5 проходит в `Lsdb`, `NotStorable` остаётся
+  только у типа 7.
+
+## Найдено фаззингом (баг в uu_i2p, не в i2pd)
+
+`EncryptedLeaseSet2` принял объект с нулевыми blinded-ключом и подписью:
+`ed25519-dalek::VerifyingKey::verify` допускает точки малого порядка, а
+i2pd через `OpenSSL ED25519_verify` такой вход отвергает (проверено
+отдельной C-программой). Перешли на `verify_strict`; регресс-тест
+`tests/ed25519.rs::zero_public_key_and_zero_signature_are_rejected`,
+минимизированный вход — в `fuzz/corpus/EncryptedLeaseSet2/`.
+
+## Записи в `notes/i2pd-bugs.md`
+
+50 (`EncryptedLeaseSet2`: длина ciphertext'а и флаги внешнего слоя),
+51 (`AddLeaseSet` затирает LS2 типом 1), 52 (принимается любой
+`Verifier`, а не только blindable).
+
+## Тестируемый шов
+
+`EncryptedLeaseSet2::from_buffer(bytes, now_s)` / `from_cached_buffer` /
+`verify(bytes)` / `buffer_len()` — без сокетов, времени и глобального
+состояния; `Lsdb::insert` того же типа; фаззинг-цель
+`EncryptedLeaseSet2` (инварианты: урезание буфера идемпотентно,
+`expiration_time_ms` согласован с полями, флаг/transient синхронны,
+подмена подписанной части ломает проверку).
+
+## Проверки
+
+- `cargo fmt --check`, `cargo clippy --all-targets`,
+  `cargo test --all-targets` — зелёные;
+- фаззинг `EncryptedLeaseSet2` 120 с: 583 511 исполнений, 1350 новых
+  путей, peak RSS 462 MB, артефактов нет (после фикса Ed25519
+  минимизированные входы прогнаны по одному — не падают).
+
+## Grep-выражения следующей итерации (клиентский слой, Layer 2)
+
+```sh
+grep -n "HandleDatabaseStoreMessage" -A120 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp
+grep -n "requestedBlindedKey" -B8 -A12 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.cpp /home/u_uu/Documents/o/code/c/I2PD/libi2pd/Destination.h
+grep -n "ReadFromBufferEncrypted" -A140 /home/u_uu/Documents/o/code/c/I2PD/libi2pd/LeaseSet.cpp
+grep -rn "requested_blinded\|handle_destination_database_store\|RemoteLeaseSet" -B4 -A10 src/lease_set_requests.rs src/router_context.rs
+grep -rn "BlindedPublicKey\|blinded" -B3 -A8 src/*.rs | head -60
+```
